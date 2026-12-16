@@ -43,8 +43,8 @@ jobs:
             targets: x86_64-apple-darwin
           - runner: macos-26
             targets: aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
-    # Use an Intel Mac on reruns if ARM64 runners are unavailable.
-    runs-on: ${{ matrix.runner == 'macos-26' && github.run_attempt > 1 && 'macos-26-intel' || matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
