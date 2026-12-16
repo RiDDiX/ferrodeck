@@ -1,0 +1,74 @@
+import { LightEdge, Theme, Mono, Artwork } from "controls.slint";
+import { Marquee } from "marquee.slint";
+
+export component DeckDisplay inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> info;
+    in property <image> art;
+    in property <string> time;
+    in property <float> left;
+    in property <float> right;
+    in property <bool> active;
+    callback toggle-time;
+    private property <bool> large: self.width >= 464px && self.height >= 68px;
+    private property <bool> small: self.width < 344px || self.height < 52px;
+    private property <length> cover: large ? 52px : small ? 28px : 36px;
+    private property <length> clock: max(digits.preferred-width, large ? 120px : small ? 60px : 88px);
+    background: @linear-gradient(180deg, #112026ee, #06090aef);
+    LightEdge { inset: 8px; }
+    border-radius: 8px;
+    border-color: Theme.line;
+    border-width: Theme.hair(1px);
+    Artwork { x: 8px; width: root.cover; height: root.cover; cover: root.art; }
+    VerticalLayout {
+        x: root.cover + 20px;
+        width: parent.width - self.x - root.clock - 16px;
+        height: root.cover;
+        alignment: center;
+        Marquee {
+            text: root.title; active: root.active;
+            color: Theme.display-text; background: Theme.display;
+            font-size: 15px; font-weight: 600; height: 20px;
+        }
+        if !root.small : Marquee {
+            text: root.subtitle; active: root.active;
+            color: Theme.display-dim; background: Theme.display;
+            font-size: 12px; height: 16px;
+        }
+        if root.large : Marquee {
+            text: root.info; active: root.active;
+            color: Theme.display-dim; background: Theme.display;
+            font-size: 11px; height: 16px;
+        }
+    }
+    Rectangle {
+        x: parent.width - self.width - 8px;
+        width: root.clock; height: root.cover;
+        digits := Mono {
+            y: 0px;
+            height: root.small ? parent.height : root.large ? 32px : 24px;
+            text: root.time;
+            width: parent.width;
+            font-size: root.large ? 26px : root.small ? 15px : 19px;
+            font-weight: 700;
+            color: Theme.display-text;
+            horizontal-alignment: TextHorizontalAlignment.right;
+        }
+        TouchArea { clicked => { root.toggle-time(); } }
+        if !root.small : Rectangle {
+            height: root.large ? 16px : 12px;
+            y: parent.height - self.height;
+            for row in 2 : Rectangle {
+                height: (parent.height - 2px) / 2;
+                y: row * (self.height + 2px);
+                for i in (root.large ? 20 : 14) : Rectangle {
+                    x: parent.width - (root.large ? 20 : 14) * 6px + i * 6px;
+                    width: 4px;
+                    background: (row == 0 ? root.left : root.right) * (root.large ? 20 : 14) > i
+                        ? (i >= (root.large ? 18 : 12) ? #f0b94f : #62d2c1) : Theme.segment;
+                }
+            }
+        }
+    }
+}

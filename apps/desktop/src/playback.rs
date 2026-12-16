@@ -1,0 +1,720 @@
+use ferrodeck_audio::{Player, Prepared};
+use ferrodeck_cache::Cache;
+use ferrodeck_core::{Queue, clock};
+use ferrodeck_playlists::Track as Entry;
+use ferrodeck_providers::{Book, Session, Track, Transfer};
+use slint::{ComponentHandle, SharedString};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, Weak,
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
+    thread,
+    time::Duration,
+};
+
+use crate::{
+    PlayerWindow,
+    media::{Metadata, local},
+};
+
+pub enum Command {
+    Files(Vec<PathBuf>),
+    Connected(&'static str, Session, Vec<Track>),
+    Browse(&'static str),
+    Disconnect(&'static str),
+    Playlist(String, Vec<Entry>, usize),
+    Chapter(i32),
+    Select(i32),
+    Toggle,
+    Skip(i32),
+    Seek(f32),
+    Volume(f32),
+    Eq([f32; 10], f32),
+    Mode(bool, bool),
+    Deck(bool),
+    Visible(bool),
+    Loaded(Transfer, Result<Box<Loaded>, String>),
+    Cover(Transfer, image::RgbaImage),
+    Close,
+}
+
+struct Library {
+    name: &'static str,
+    session: Session,
+    tracks: Vec<Track>,
+    scope: String,
+}
+
+impl Library {
+    fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.tracks.iter().map(|t| Entry {
+            provider: self.scope.clone(),
+            id: t.id.clone(),
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            album: t.album.clone(),
+            ..Default::default()
+        })
+    }
+}
+
+struct Reading {
+    session: Session,
+    id: String,
+    book: Book,
+    saved: u64,
+}
+
+pub struct Loaded {
+    input: Prepared,
+    meta: Metadata,
+    seekable: bool,
+    paused: bool,
+    book: Option<Book>,
+}
+
+impl Loaded {
+    fn prepare(
+        session: &Session,
+        track: &Track,
+        transfer: &Transfer,
+        seconds: Option<f64>,
+        paused: bool,
+        cache: &Cache,
+        previous: Option<Book>,
+    ) -> Result<Box<Self>, String> {
+        let scope = session.cache_scope();
+        let book = previous.or_else(|| session.book(&track.id).ok().flatten());
+        let start = seconds.unwrap_or_else(|| book.as_ref().map_or(0., |b| b.resume));
+        let (input, mime, seekable) = Prepared::cached(cache, &scope, &track.id, start, || {
+            let stream = session.stream(&track.id, transfer.clone())?;
+            Ok((
+                stream.byte_len(),
+                stream.supports_ranges(),
+                stream.mime().to_owned(),
+                stream,
+            ))
+        })
+        .map_err(|error| {
+            if transfer.failed() {
+                "Audio stream interrupted. Play the track again.".to_string()
+            } else {
+                error
+            }
+        })?;
+        let meta = Metadata::server(track, &mime);
+        Ok(Box::new(Self {
+            input,
+            meta,
+            seekable,
+            book,
+            paused,
+        }))
+    }
+}
+
+struct Playback {
+    ui: slint::Weak<PlayerWindow>,
+    tx: Weak<Sender<Command>>,
+    player: Player,
+    queue: Queue,
+    cache: Cache,
+    files: Vec<Entry>,
+    libraries: Vec<Library>,
+    catalog: Arc<Mutex<Vec<Entry>>>,
+    active: Arc<Vec<Entry>>,
+    visible_list: Arc<Vec<Entry>>,
+    reading: Option<Reading>,
+    positions: Sender<(Session, String, f64, f64)>,
+    deck: bool,
+    visible: bool,
+    transfer: Option<Transfer>,
+    last_position: u64,
+    monitoring: bool,
+}
+
+impl Playback {
+    fn update(&self, f: impl FnOnce(PlayerWindow) + Send + 'static) {
+        let _ = self.ui.upgrade_in_event_loop(f);
+    }
+
+    fn browse(&mut self, source: &str, entries: Vec<Entry>) {
+        self.visible_list = Arc::new(entries);
+        let source = source.to_owned();
+        let list = self.visible_list.clone();
+        let catalog = self.catalog.clone();
+        self.update(move |ui| {
+            let names: Vec<SharedString> = list
+                .iter()
+                .map(|t| {
+                    if t.artist.is_empty() {
+                        t.title.clone()
+                    } else {
+                        format!("{}  ·  {}", t.title, t.artist)
+                    }
+                    .into()
+                })
+                .collect();
+            *catalog.lock().unwrap() = list.as_ref().clone();
+            ui.set_queue_name(source.into());
+            ui.set_titles(names.as_slice().into());
+            ui.set_current(-1);
+        });
+    }
+
+    fn current_row(&self) -> i32 {
+        if Arc::ptr_eq(&self.active, &self.visible_list) {
+            self.queue.current().map_or(-1, |i| i as i32)
+        } else {
+            -1
+        }
+    }
+
+    fn remote(&self, index: usize) -> Option<(&Library, Track)> {
+        let t = self.active.get(index)?;
+        let lib = self.libraries.iter().find(|l| l.scope == t.provider)?;
+        let track = lib
+            .tracks
+            .iter()
+            .find(|track| track.id == t.id)
+            .cloned()
+            .or_else(|| {
+                let mut track = lib.session.saved_track(&t.provider, &t.id)?;
+                track.title.clone_from(&t.title);
+                track.artist.clone_from(&t.artist);
+                track.album.clone_from(&t.album);
+                Some(track)
+            })?;
+        Some((lib, track))
+    }
+
+    fn save_position(&mut self, force: bool) {
+        let Some(reading) = &mut self.reading else {
+            return;
+        };
+        let Some(duration) = self.player.duration().filter(|d| *d > 0.) else {
+            return;
+        };
+        let pos = if self.player.finished() && !self.transfer.as_ref().is_some_and(Transfer::failed)
+        {
+            duration
+        } else {
+            self.player.position().min(duration)
+        };
+        let sec = pos as u64;
+        if sec != reading.saved && (force || sec.abs_diff(reading.saved) >= 15) {
+            reading.saved = sec;
+            let _ =
+                self.positions
+                    .send((reading.session.clone(), reading.id.clone(), pos, duration));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.save_position(true);
+        self.reading = None;
+        if let Some(transfer) = self.transfer.take() {
+            transfer.cancel();
+        }
+        self.player.stop();
+        self.monitoring = false;
+        self.last_position = u64::MAX;
+        self.update(|ui| {
+            ui.set_track(Default::default());
+            ui.set_chapters(Default::default());
+            ui.set_current(-1);
+            ui.set_total("–:––".into());
+            ui.set_seekable(false);
+            ui.set_message("".into());
+        });
+    }
+
+    fn play(&mut self, index: usize) {
+        if !self.active[index].provider.is_empty() {
+            self.stream(index, None, false);
+        } else {
+            self.clear();
+            let path = Path::new(&self.active[index].path);
+            let meta = Metadata::read(path);
+            let error = self.player.open(path).err();
+            self.show_track(meta, true, error);
+        }
+    }
+
+    fn stream(&mut self, index: usize, seconds: Option<f64>, paused: bool) {
+        let previous = seconds.and_then(|_| self.reading.as_ref().map(|r| r.book.clone()));
+        self.clear();
+        let Some((lib, track)) = self.remote(index) else {
+            self.update(|ui| ui.set_message("Connect the source or match the track again.".into()));
+            return;
+        };
+        let session = lib.session.clone();
+        let cache = self.cache.clone();
+        let row = self.current_row();
+        let transfer = Transfer::default();
+        self.transfer = Some(transfer.clone());
+        let tx = self.tx.clone();
+        self.update(move |ui| {
+            ui.set_current(row);
+            ui.set_message("Loading track…".into());
+        });
+        thread::spawn(move || {
+            let result = Loaded::prepare(
+                &session, &track, &transfer, seconds, paused, &cache, previous,
+            );
+            let Some(command) = tx.upgrade() else { return };
+            let ready = result.is_ok();
+            if transfer.cancelled()
+                || command
+                    .send(Command::Loaded(transfer.clone(), result))
+                    .is_err()
+                || !ready
+            {
+                return;
+            }
+            // Start playback before fetching artwork.
+            if let Some(id) = track.cover_id
+                && let Ok(data) = cache.cover(&session.cache_scope(), &id, || session.cover(&id))
+                && !transfer.cancelled()
+                && let Some(image) = crate::media::decode_art(&data)
+            {
+                let _ = command.send(Command::Cover(transfer, image));
+            }
+        });
+    }
+
+    fn show_track(&mut self, meta: Metadata, seekable: bool, error: Option<String>) {
+        self.monitoring = self.player.playing();
+        let duration = self.player.duration().filter(|d| *d > 0.);
+        let source = self
+            .queue
+            .current()
+            .and_then(|i| self.remote(i))
+            .map_or("Local", |(l, _)| l.name);
+        let index = self.current_row();
+        self.update(move |ui| {
+            ui.set_current(index);
+            ui.set_track(meta.view(source));
+            ui.set_total(
+                duration
+                    .map(|d| clock(d.round() as u64))
+                    .unwrap_or_else(|| "–:––".into())
+                    .into(),
+            );
+            ui.set_seekable(seekable && duration.is_some());
+            ui.set_message(error.unwrap_or_default().into());
+        });
+    }
+
+    fn advance(&mut self, backwards: bool, manual: bool) {
+        if let Some(index) = self.queue.advance(backwards, manual) {
+            self.play(index);
+        }
+    }
+
+    fn dispatch(&mut self, command: Command) {
+        match command {
+            Command::Files(paths) => {
+                if paths.is_empty() {
+                    return;
+                }
+                self.files = paths.iter().map(|p| local(p)).collect();
+                self.browse("", self.files.clone());
+                self.update(|ui| ui.set_page(0));
+                self.dispatch(Command::Select(0));
+            }
+            Command::Connected(name, session, tracks) => {
+                let scope = session.cache_scope();
+                self.libraries.push(Library {
+                    name,
+                    session,
+                    tracks,
+                    scope,
+                });
+                self.dispatch(Command::Browse(name));
+            }
+            Command::Browse(name) => {
+                if let Some(lib) = self.libraries.iter().find(|lib| lib.name == name) {
+                    self.browse(name, lib.entries().collect());
+                }
+            }
+            Command::Disconnect(name) => {
+                if let Some(index) = self.libraries.iter().position(|lib| lib.name == name) {
+                    let lib = self.libraries.remove(index);
+                    if self
+                        .queue
+                        .current()
+                        .is_some_and(|i| self.active[i].provider == lib.scope)
+                    {
+                        self.clear();
+                        self.queue.replace(0);
+                        self.active = Arc::default();
+                    }
+                    if self.visible_list.iter().any(|t| t.provider == lib.scope) {
+                        self.browse("", self.files.clone());
+                    }
+                    let weak = self.ui.clone();
+                    thread::spawn(move || {
+                        if lib.session.logout().is_err() {
+                            let _ = weak.upgrade_in_event_loop(|ui| {
+                                ui.set_message(
+                                    "Disconnected locally. Could not sign out on the server."
+                                        .into(),
+                                )
+                            });
+                        }
+                    });
+                }
+            }
+            Command::Playlist(name, tracks, start) => {
+                let catalog: Vec<_> = self
+                    .files
+                    .iter()
+                    .cloned()
+                    .chain(self.libraries.iter().flat_map(Library::entries))
+                    .collect();
+                let mut selected = 0;
+                let mut resolved = vec![];
+                let len = tracks.len();
+                for (i, t) in tracks.into_iter().enumerate() {
+                    if i == start {
+                        selected = resolved.len();
+                    }
+                    if !t.path.is_empty() && Path::new(&t.path).is_file() {
+                        resolved.push(t);
+                    } else if let Some(track) = t.resolve(&catalog) {
+                        resolved.push(track.clone());
+                    } else if self.libraries.iter().any(|lib| {
+                        lib.scope == t.provider
+                            && lib.session.saved_track(&t.provider, &t.id).is_some()
+                    }) {
+                        resolved.push(t);
+                    } else if i == start {
+                        self.update(|ui| {
+                            ui.set_message(
+                                "Track unavailable. Open the file or connect the source.".into(),
+                            )
+                        });
+                        return;
+                    }
+                }
+                if selected >= resolved.len() {
+                    return;
+                }
+                let skipped = len - resolved.len();
+                self.browse(&name, resolved);
+                self.update(|ui| ui.set_page(0));
+                self.dispatch(Command::Select(selected as i32));
+                if skipped > 0 {
+                    self.update(move |ui| {
+                        ui.set_message(
+                            crate::tr(&ui, "Unavailable tracks: %1")
+                                .replace("%1", &skipped.to_string())
+                                .into(),
+                        )
+                    });
+                }
+            }
+            Command::Chapter(index) => {
+                if let Some(chapter) = self
+                    .reading
+                    .as_ref()
+                    .and_then(|r| r.book.chapters.get(index as usize))
+                    && let Some(i) = self.queue.current()
+                {
+                    self.stream(i, Some(chapter.start), !self.player.playing());
+                }
+            }
+            Command::Select(i) => {
+                if i < 0 || i as usize >= self.visible_list.len() {
+                    return;
+                }
+                if !Arc::ptr_eq(&self.active, &self.visible_list) {
+                    self.active = self.visible_list.clone();
+                    self.queue.replace(self.active.len());
+                }
+                self.queue.select(i as usize);
+                self.play(i as usize);
+            }
+            Command::Loaded(transfer, result) => {
+                if transfer.cancelled() {
+                    return;
+                }
+                match result {
+                    Ok(loaded) => {
+                        let Loaded {
+                            input,
+                            mut meta,
+                            seekable,
+                            book,
+                            paused,
+                        } = *loaded;
+                        let error = self.player.start(input, paused).err();
+                        if error.is_some() {
+                            transfer.cancel();
+                            self.transfer = None;
+                        }
+                        if error.is_none()
+                            && let Some(book) = book
+                            && let Some(i) = self.queue.current()
+                            && let Some((lib, track)) = self.remote(i)
+                        {
+                            let titles: Vec<String> = book
+                                .chapters
+                                .iter()
+                                .map(|c| format!("{}  ·  {}", clock(c.start as u64), c.title))
+                                .collect();
+                            self.reading = Some(Reading {
+                                session: lib.session.clone(),
+                                id: track.id.clone(),
+                                saved: book.resume as u64,
+                                book,
+                            });
+                            self.update(move |ui| {
+                                let model: Vec<_> =
+                                    titles.into_iter().map(SharedString::from).collect();
+                                ui.set_chapters(model.as_slice().into());
+                            });
+                        }
+                        meta.source_rate(self.player.sample_rate());
+                        self.show_track(meta, seekable, error);
+                    }
+                    Err(e) => {
+                        self.transfer = None;
+                        self.update(move |ui| ui.set_message(e.into()));
+                    }
+                }
+            }
+            Command::Cover(transfer, image) => {
+                self.update(move |ui| {
+                    if !transfer.cancelled() {
+                        let mut view = ui.get_track();
+                        view.tint = crate::media::tint(&image);
+                        view.cover = crate::media::artwork(image);
+                        ui.set_track(view);
+                    }
+                });
+            }
+            Command::Toggle => {
+                if let Some(index) = self.queue.current()
+                    && !self.active[index].provider.is_empty()
+                {
+                    if self.player.finished() {
+                        self.play(index);
+                        return;
+                    }
+                    if self.player.output_rate().is_none() {
+                        if self.player.sample_rate() != 0 {
+                            self.stream(index, Some(self.player.position()), false);
+                        } else if self.transfer.is_none() {
+                            self.play(index);
+                        }
+                        return;
+                    }
+                }
+                if self.player.sample_rate() != 0 {
+                    if let Err(e) = self.player.toggle() {
+                        self.update(move |ui| ui.set_message(e.into()));
+                    }
+                    self.monitoring = self.player.playing();
+                } else if let Some(index) = self.queue.current() {
+                    self.play(index);
+                } else {
+                    self.dispatch(Command::Select(0));
+                }
+            }
+            Command::Skip(delta) => self.advance(delta < 0, true),
+            Command::Seek(n) => {
+                if let Some(duration) = self.player.duration() {
+                    let seconds = f64::from(n.clamp(0., 1.)) * duration;
+                    if let Some(index) = self.queue.current()
+                        && !self.active[index].provider.is_empty()
+                    {
+                        if seconds >= duration {
+                            self.advance(false, true);
+                        } else {
+                            self.stream(index, Some(seconds), !self.player.playing());
+                        }
+                    } else if let Err(e) = self.player.seek(seconds) {
+                        self.update(move |ui| ui.set_message(e.into()));
+                    }
+                }
+            }
+            Command::Volume(v) => self.player.set_volume(v),
+            Command::Mode(shuffle, repeat) => self.queue.mode(shuffle, repeat),
+            Command::Deck(deck) => self.deck = deck,
+            Command::Visible(value) => self.visible = value,
+            Command::Eq(bands, preamp) => self.player.set_eq(bands, preamp),
+            Command::Close => unreachable!(),
+        }
+    }
+
+    fn tick(&mut self) {
+        self.save_position(!self.monitoring);
+        if !self.visible {
+            return;
+        }
+        let pos = self.player.position();
+        let chapter = self.reading.as_ref().map(|r| {
+            r.book
+                .chapters
+                .partition_point(|c| c.start <= pos)
+                .saturating_sub(1) as i32
+        });
+        let duration = self.player.duration().unwrap_or(0.);
+        let progress = if duration > 0. {
+            (pos / duration).min(1.) as f32
+        } else {
+            0.
+        };
+        let second = pos as u64;
+        let time = (second != self.last_position).then(|| {
+            (
+                clock(second),
+                format!("−{}", clock((duration - pos).ceil() as u64)),
+            )
+        });
+        self.last_position = second;
+        let rate = self.player.output_rate();
+        let playing = self.player.playing();
+        let [left, right] = if self.deck && playing {
+            self.player.peaks().map(meter)
+        } else {
+            [0.; 2]
+        };
+        self.update(move |ui| {
+            if let Some(index) = chapter
+                && ui.get_chapter_index() != index
+            {
+                ui.set_chapter_index(index);
+            }
+            if let Some(rate) = rate
+                && ui.get_rate() != rate as i32
+            {
+                ui.set_rate(rate as i32);
+                ui.invoke_refresh_eq();
+            }
+            if let Some((elapsed, remaining)) = time {
+                ui.set_elapsed(elapsed.into());
+                ui.set_remaining(remaining.into());
+            }
+            ui.set_progress(progress);
+            ui.set_playing(playing);
+            ui.set_left(left);
+            ui.set_right(right);
+        });
+    }
+}
+
+fn meter(peak: f32) -> f32 {
+    (1. + 20. * peak.log10() / 48.).clamp(0., 1.)
+}
+
+#[test]
+fn stereo_meter_uses_dbfs() {
+    assert_eq!(meter(0.), 0.);
+    assert_eq!(meter(1.), 1.);
+    assert!((meter(10f32.powf(-24. / 20.)) - 0.5).abs() < 1e-5);
+}
+
+pub fn start(
+    ui: &PlayerWindow,
+    cache: Cache,
+    catalog: Arc<Mutex<Vec<Entry>>>,
+) -> Arc<Sender<Command>> {
+    let (tx, rx) = mpsc::channel();
+    let tx = Arc::new(tx);
+    let sender = Arc::downgrade(&tx);
+    let weak = ui.as_weak();
+    let volume = ui.get_volume();
+    let (positions, updates) = mpsc::channel::<(Session, String, f64, f64)>();
+    let (flushed, done) = mpsc::channel();
+    let warning = ui.as_weak();
+    thread::spawn(move || {
+        for (session, id, seconds, duration) in updates {
+            if session.progress(&id, seconds, duration).is_err() {
+                let _ = warning.upgrade_in_event_loop(|ui| {
+                    ui.set_message("Could not save your listening position.".into())
+                });
+            }
+        }
+        let _ = flushed.send(());
+    });
+    let worker = thread::spawn(move || {
+        let mut p = Playback {
+            ui: weak,
+            tx: sender,
+            player: Player::default(),
+            queue: Queue::default(),
+            files: vec![],
+            cache,
+            catalog,
+            active: Arc::default(),
+            visible_list: Arc::default(),
+            libraries: vec![],
+            reading: None,
+            positions,
+            deck: false,
+            visible: true,
+            transfer: None,
+            last_position: u64::MAX,
+            monitoring: false,
+        };
+        p.player.set_volume(volume);
+        loop {
+            let message = if p.monitoring {
+                let interval = if !p.visible {
+                    500
+                } else if p.deck {
+                    100
+                } else {
+                    200
+                };
+                rx.recv_timeout(Duration::from_millis(interval))
+            } else {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match message {
+                Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => {
+                    p.save_position(true);
+                    if let Some(transfer) = p.transfer.take() {
+                        transfer.cancel();
+                    }
+                    // Save progress on close with a bounded wait if the network is down.
+                    drop(p.positions);
+                    let _ = done.recv_timeout(Duration::from_millis(750));
+                    break;
+                }
+                Ok(command) => p.dispatch(command),
+                Err(RecvTimeoutError::Timeout) => (),
+            }
+            if p.monitoring && p.player.finished() {
+                p.monitoring = false;
+                if p.transfer.as_ref().is_some_and(Transfer::failed) {
+                    p.update(|ui| {
+                        ui.set_message("Audio stream interrupted. Play the track again.".into())
+                    });
+                } else if p.player.device_failed() {
+                    p.update(|ui| ui.set_message("Output device unavailable.".into()));
+                } else {
+                    p.advance(false, false);
+                }
+            }
+            p.tick();
+        }
+    });
+    let worker = std::cell::RefCell::new(Some(worker));
+    ui.window().on_close_requested({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Command::Close);
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+    tx
+}

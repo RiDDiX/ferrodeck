@@ -1,0 +1,17 @@
+[package]
+name = "ferrodeck-provider-spotify"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+connect = ["dep:librespot-core", "dep:librespot-connect", "dep:librespot-playback", "dep:tokio", "dep:webbrowser", "dep:rodio", "dep:ferrodeck-providers"]
+
+[dependencies]
+ferrodeck-providers = { path = "../providers", optional = true }
+librespot-core = { version = "0.8", optional = true, default-features = false, features = ["rustls-tls-native-roots"] }
+librespot-playback = { version = "0.8", optional = true, default-features = false, features = ["rustls-tls-native-roots"] }
+librespot-connect = { version = "0.8", optional = true, default-features = false, features = ["rustls-tls-native-roots"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
+webbrowser = { version = "1", optional = true }
+rodio = { version = "0.23", default-features = false, features = ["playback"], optional = true }

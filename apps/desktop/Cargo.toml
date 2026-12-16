@@ -1,0 +1,38 @@
+[package]
+name = "ferrodeck-desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ferrodeck"
+path = "src/main.rs"
+
+[dependencies]
+sys-locale = "0.3"
+ferrodeck-audio = { path = "../../crates/audio" }
+ferrodeck-cache = { path = "../../crates/cache" }
+ferrodeck-core = { path = "../../crates/core" }
+ferrodeck-playlists = { path = "../../crates/playlists" }
+ferrodeck-providers = { path = "../../crates/providers" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+lofty = { version = "0.26", default-features = false }
+rfd = "0.18"
+webbrowser = "1"
+unicode-bidi = "0.3"
+slint = { version = "=1.18.1", default-features = false, features = [
+    "std", "compat-1-18", "backend-winit", "renderer-software",
+    "software-renderer-path", "software-renderer-systemfonts",
+    "accessibility", "unstable-winit-030",
+] }
+
+[build-dependencies]
+slint-build = "=1.18.1"
+
+[features]
+spotify = ["dep:ferrodeck-provider-spotify"]
+
+[dependencies.ferrodeck-provider-spotify]
+path = "../../crates/provider-spotify"
+features = ["connect"]
+optional = true

@@ -1,0 +1,96 @@
+import { I18n } from "i18n.slint";
+import { Theme, Button, Action } from "controls.slint";
+import { Marquee } from "marquee.slint";
+import { LineEdit } from "std-widgets.slint";
+
+export struct ZoneView {
+    id: string,
+    name: string,
+    track: string,
+    playing: bool,
+}
+
+export enum RemoteAction { refresh, previous, play, pause, next }
+
+export global RemotePanel {
+    in property <string> name;
+    in property <string> status;
+    in property <bool> busy;
+    in property <[ZoneView]> zones;
+    callback connect(string, string, string);
+    callback send(string, RemoteAction);
+    callback disconnect;
+}
+
+export component RemoteView inherits VerticalLayout {
+    in property <string> service;
+    in property <bool> active;
+    private property <bool> roon: service == "Roon Server";
+    private property <int> index;
+    private property <ZoneView> zone: RemotePanel.zones[max(0, min(index, RemotePanel.zones.length - 1))];
+    alignment: start; spacing: 8px;
+    if RemotePanel.name == "" : VerticalLayout {
+        spacing: 8px;
+        private property <string> service-name: root.service;
+        changed service-name => { address.text = ""; key.text = ""; }
+        address := LineEdit {
+            height: 34px;
+            placeholder-text: root.service == "Spotify" ? I18n.tr("Spotify client ID") : root.roon ? "192.168.1.10:9330" : root.service == "Volumio" ? "http://192.168.1.10" : "https://server.example";
+            accessible-label: root.service == "Spotify" ? I18n.tr("Spotify client ID") : I18n.tr("Address");
+        }
+        key := LineEdit {
+            visible: root.service == "Music Assistant"; height: self.visible ? 34px : 0px;
+            placeholder-text: I18n.tr("Profile token"); input-type: password; accessible-label: self.placeholder-text;
+        }
+        Button {
+            label: root.roon ? I18n.tr("Pair") : I18n.tr("Connect"); primary: true;
+            clicked => { RemotePanel.connect(root.service, address.text, key.text); key.text = ""; }
+        }
+    }
+    if RemotePanel.name == root.service && RemotePanel.zones.length > 0 : VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            height: 32px; spacing: 4px;
+            if RemotePanel.zones.length > 1 : Action {
+                label: I18n.tr("Previous zone"); icon: "M16 4 L8 12 L16 20";
+                clicked => { root.index = mod(root.index + RemotePanel.zones.length - 1, RemotePanel.zones.length); }
+            }
+            Marquee { active: root.active; text: root.zone.name; color: Theme.accent; background: Theme.panel; font-weight: 600; }
+            if RemotePanel.zones.length > 1 : Action {
+                label: I18n.tr("Next zone"); icon: "M8 4 L16 12 L8 20";
+                clicked => { root.index = mod(root.index + 1, RemotePanel.zones.length); }
+            }
+        }
+        Marquee { height: 22px; text: root.zone.track; active: root.active; color: Theme.text; background: Theme.panel; }
+        if !RemotePanel.busy : HorizontalLayout {
+            height: 32px; alignment: center; spacing: 10px;
+            Action {
+                label: I18n.tr("Previous track in zone"); solid: true; icon: "M4 4 H7 V20 H4 Z M20 4 V20 L8 12 Z";
+                clicked => { RemotePanel.send(root.zone.id, RemoteAction.previous); }
+            }
+            Action {
+                label: root.zone.playing ? I18n.tr("Pause zone") : I18n.tr("Play in zone"); primary: true; solid: true;
+                icon: root.zone.playing ? "M5 4 H10 V20 H5 Z M14 4 H19 V20 H14 Z" : "M6 3 L21 12 L6 21 Z";
+                clicked => { RemotePanel.send(root.zone.id, root.zone.playing ? RemoteAction.pause : RemoteAction.play); }
+            }
+            Action {
+                label: I18n.tr("Next track in zone"); solid: true; icon: "M17 4 H20 V20 H17 Z M4 4 L16 12 L4 20 Z";
+                clicked => { RemotePanel.send(root.zone.id, RemoteAction.next); }
+            }
+        }
+    }
+    if RemotePanel.name != "" : HorizontalLayout {
+        spacing: 4px;
+        if RemotePanel.name == root.service && !RemotePanel.busy : Button {
+            label: I18n.tr("Refresh"); selected: true;
+            clicked => { RemotePanel.send("", RemoteAction.refresh); }
+        }
+        Button {
+            label: RemotePanel.busy ? I18n.tr("Cancel") : RemotePanel.name == root.service ? I18n.tr("Disconnect") : I18n.arg("Disconnect %1", RemotePanel.name);
+            selected: true; clicked => { RemotePanel.disconnect(); }
+        }
+    }
+    if I18n.tr(RemotePanel.status) != "" && (RemotePanel.name == "" || root.service == RemotePanel.name) : Text {
+        color: Theme.dim; font-size: 13px; wrap: word-wrap; text: I18n.tr(RemotePanel.status);
+    }
+}

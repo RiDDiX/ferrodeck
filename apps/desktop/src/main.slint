@@ -1,0 +1,392 @@
+export { I18n } from "i18n.slint";
+import { I18n } from "i18n.slint";
+import { Collections } from "collections.slint";
+export { CollectionState, CollectionAction } from "collections.slint";
+export { RemotePanel, RemoteAction, ZoneView } from "remote.slint";
+export { TextDirection } from "marquee.slint";
+import "../fonts/B612Mono-Regular.ttf";
+import "../fonts/B612Mono-Bold.ttf";
+import { AboutSlint, ComboBox, Palette } from "std-widgets.slint";
+import { LightEdge, Theme, Action, Button, Mono, Rail } from "controls.slint";
+import { Profile, Equalizer } from "equalizer.slint";
+import { DeckDisplay } from "deck.slint";
+import { NowPlaying, Library, ResultRow } from "library.slint";
+import { Source, Sources } from "sources.slint";
+import { Marquee, MarqueeTime } from "marquee.slint";
+
+export component PlayerWindow inherits Window {
+    in property <Profile> profile;
+    in property <NowPlaying> track;
+    in property <[string]> titles;
+    in property <[Source]> services;
+    in property <string> queue-name;
+    in property <int> current: -1;
+    in property <bool> playing;
+    in property <int> rate: 48000;
+    in property <float> progress;
+    in property <bool> seekable;
+    in property <string> elapsed: "0:00";
+    in property <string> total: "–:––";
+    in property <string> remaining;
+    in property <float> left;
+    in property <float> right;
+    in-out property <float> volume: 0.75;
+    in-out property <bool> repeat;
+    in-out property <bool> shuffled;
+    in-out property <bool> bypass;
+    in-out property <bool> deck;
+    in-out property <int> page;
+    in-out property <string> message;
+    in-out property <string> login-message;
+    in-out property <string> code;
+    in property <[bool]> connected;
+    in property <[string]> chapters;
+    in-out property <int> chapter-index;
+    callback chapter(int);
+    in-out property <string> pending;
+    in-out property <int> selected: -1;
+    in-out property <bool> motion: true;
+    in property <bool> visible-window: true;
+    callback resize(length, length);
+    callback open;
+    callback files([string]);
+    pure callback filter([string], string) -> [ResultRow];
+    callback refresh-eq;
+    callback browse(int);
+    callback toggle;
+    callback skip(int);
+    callback seek(float);
+    callback select(int);
+    callback set-volume(float);
+    callback adjust(int, float);
+    callback preset(int);
+    callback set-bypass(bool);
+    callback mode(bool, bool);
+    callback login(int, string, string, string);
+    callback external(int);
+    callback disconnect(int);
+    callback deck-changed(bool);
+    private property <bool> running: self.visible-window && self.motion;
+    private property <bool> compact: self.width < 640px;
+    private property <bool> eq: page == 2 && !deck;
+    private property <bool> show-remaining;
+    private property <physical-length> pixel: 1px;
+    private property <string> dimensions: "\{round(root.width / 1px)} x \{round(root.height / 1px)} / \{round(pixel / 1phx * 100)} %";
+    private property <length> full-width: 960px;
+    private property <length> full-height: 640px;
+    private property <length> deck-width: 480px;
+    private property <length> deck-height: 144px;
+    private property <length> margin: self.width >= 800px ? 24px : 12px;
+    private property <string> time: show-remaining && seekable ? remaining : elapsed;
+    title: "FerroDeck · " + (deck ? "Deck" : "Full") + " · " + dimensions;
+    min-width: deck ? 300px : 360px;
+    min-height: deck ? 112px : 480px;
+    max-height: deck ? 200px : 65535px;
+    preferred-width: deck ? 480px : 960px;
+    preferred-height: deck ? 144px : 640px;
+    background: Theme.base;
+    Rectangle {
+        private property <color> tint: root.track.tint.alpha > 0 ? root.track.tint : Theme.accent;
+        background: @linear-gradient(130deg, tint.with-alpha(Theme.light ? 0.07 : 0.14), tint.with-alpha(0) 84%);
+    }
+    forward-focus: shortcuts;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+
+    Timer {
+        running: root.running && MarqueeTime.requested;
+        private property <float> scale: root.pixel / 1phx;
+        interval: 30 * ceil(scale) / scale <= 40 ? 34ms : 50ms;
+        triggered => {
+            MarqueeTime.requested = false;
+            MarqueeTime.frame = !MarqueeTime.frame;
+        }
+    }
+
+    function show-size(w: length, h: length) {
+        shortcuts.focus();
+        if !deck { full-width = self.width; full-height = self.height; }
+        else { deck-width = self.width; deck-height = self.height; }
+        deck = h < 480px;
+        resize(w, h);
+    }
+    function switch-mode() {
+        if deck { show-size(full-width, full-height); }
+        else { show-size(deck-width, deck-height); }
+    }
+    function navigate(to: int) {
+        if deck { switch-mode(); }
+        if to == 3 && root.pending == "" { root.login-message = ""; }
+        page = to;
+        shortcuts.focus();
+    }
+    changed page => { shortcuts.focus(); }
+    changed deck => { deck-changed(deck); }
+
+    shortcuts := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.F1 { root.page = 2; root.show-size(640px, 480px); }
+            else if ev.text == Key.F2 { root.page = 2; root.show-size(360px, 480px); }
+            else if ev.text == Key.F3 { root.show-size(480px, 144px); }
+            else if ev.text == Key.F4 { root.show-size(360px, 128px); }
+            else if ev.text == Key.F5 { root.show-size(300px, 112px); }
+            else if ev.text == Key.Escape { root.message = ""; root.navigate(0); }
+            else if ev.text == "d" && ev.modifiers.control { root.switch-mode(); }
+            else if ev.text == "o" && (ev.modifiers.control || ev.modifiers.meta) { root.open(); }
+            else if ev.text == "p" && (ev.modifiers.control || ev.modifiers.meta) { root.navigate(5); }
+            else if ev.text == "," && (ev.modifiers.control || ev.modifiers.meta) { root.navigate(6); }
+            else if ev.text == "e" && ev.modifiers.control { root.navigate(root.eq ? 0 : 2); }
+            else if ev.text == Key.Space { root.toggle(); }
+            else { return reject; }
+            return accept;
+        }
+        if !root.deck && !root.eq : Rectangle {
+            y: 0px; height: 56px;
+            background: Theme.glass;
+            LightEdge { }
+            HorizontalLayout {
+                padding-left: root.margin; padding-right: root.margin; spacing: 4px;
+                if root.width >= 740px : HorizontalLayout {
+                    width: 146px; spacing: 8px;
+                    Rectangle {
+                        width: 25px;
+                        for i in 5 : Rectangle {
+                            width: 3px; x: i * 5px;
+                            height: [10px, 18px, 24px, 14px, 6px][i];
+                            background: Theme.accent;
+                        }
+                    }
+                    Text { text: "FerroDeck"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; }
+                }
+                for name[i] in [I18n.tr("Player"), root.compact ? I18n.tr("List") : I18n.tr("Queue"), "EQ", I18n.tr("Sources")] : Button {
+                    y: 12px; compact: root.compact; label: name; selected: root.page == i;
+                    clicked => { root.navigate(i); }
+                }
+                if root.width >= 480px : Button {
+                    y: 12px; compact: root.compact; label: I18n.tr("Playlists"); selected: root.page == 5;
+                    clicked => { root.navigate(5); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.width >= 480px : Action {
+                    y: 12px; label: I18n.tr("Open files"); icon: "M3 19 H21 V7 H11 L9 4 H3 Z M12 10 V16 M9 13 H15";
+                    clicked => { root.open(); }
+                }
+                if root.width < 480px : Action {
+                    y: 12px; label: I18n.tr("Playlists"); icon: "M2 5 H14 M2 10 H11 M2 15 H9 M18 17 V5 L22 8 M18 17 A3 3 0 1 1 12 17 A3 3 0 1 1 18 17";
+                    clicked => { root.navigate(5); }
+                }
+                Action {
+                    y: 12px; label: I18n.tr("Settings and help"); icon: "M3 5 H9 M13 5 H21 M3 12 H14 M18 12 H21 M3 19 H6 M10 19 H21 M9 3 H13 V7 H9 Z M14 10 H18 V14 H14 Z M6 17 H10 V21 H6 Z";
+                    clicked => { root.navigate(root.page == 4 ? 0 : 4); }
+                }
+            }
+        }
+        if !root.deck && !root.eq : Rectangle {
+            x: root.margin; y: 56px + root.margin;
+            width: parent.width - 2 * self.x;
+            height: parent.height - self.y - 88px - root.margin;
+            if root.page < 2 : Library {
+                track: root.track;
+                chapters: root.chapters;
+                chapter-index <=> root.chapter-index;
+                chapter(i) => { root.chapter(i); }
+                filter(list, query) => { return root.filter(list, query); }
+                titles: root.titles;
+                current: root.current;
+                show-list: root.page == 1;
+                active: root.running && root.message == "";
+                source: root.queue-name == "" ? I18n.tr("Queue") : root.queue-name;
+                select(i) => { root.select(i); root.navigate(0); }
+                sources => { root.navigate(3); }
+                open => { root.open(); }
+            }
+            if root.page == 3 : Sources {
+                services: root.services;
+                active: root.running && root.message == "";
+                selected <=> root.selected;
+                message: root.login-message;
+                code: root.code;
+                pending: root.pending;
+                connected: root.connected;
+                login(i, url, user, secret) => { root.login(i, url, user, secret); }
+                external(i) => { root.external(i); }
+                disconnect(i) => { root.disconnect(i); }
+                browse(i) => { root.browse(i); root.navigate(1); }
+            }
+            if root.page == 5 || root.page == 6 : Collections {
+                settings: root.page == 6;
+                active: root.visible-window;
+                current: root.current;
+                titles: root.titles;
+            }
+            if root.page == 4 : VerticalLayout {
+                alignment: center; spacing: 6px;
+                Text { text: "FerroDeck"; color: Theme.text; font-size: 22px; font-weight: 600; horizontal-alignment: center; }
+                Text {
+                    text: I18n.tr("Ctrl+O   Open files\nCtrl+D   Player / Deck     ·     Ctrl+E   EQ\nF1 – F2   EQ    ·    F3 – F5   Deck\nEsc   Back to player");
+                    color: Theme.dim; font-size: 13px; horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    Button { label: I18n.tr("Offline cache"); primary: true; clicked => { root.navigate(6); } }
+                    Button { label: root.motion ? I18n.tr("Scrolling on") : I18n.tr("Scrolling off"); selected: root.motion; clicked => { root.motion = !root.motion; } }
+                }
+                HorizontalLayout {
+                    alignment: center; spacing: 10px;
+                    Text { text: I18n.tr("Language"); color: Theme.text; vertical-alignment: center; }
+                    ComboBox {
+                        width: 155px;
+                        accessible-label: I18n.tr("Language");
+                        model: [I18n.tr("System"), "English", "Deutsch", "Русский"];
+                        current-index: I18n.selection;
+                        selected(value) => { I18n.choose(self.current-index); }
+                    }
+                }
+                AboutSlint { height: 94px; }
+            }
+        }
+        if root.eq : Rectangle {
+            width: root.compact ? parent.width : 616px;
+            height: root.compact ? parent.height : min(580px, parent.height - 60px);
+            background: Theme.glass;
+            LightEdge { }
+            border-radius: root.compact ? 0px : 8px;
+            HorizontalLayout {
+                y: 0px; height: 60px; padding-left: 12px; padding-right: 12px; spacing: 4px;
+                Action {
+                    y: 14px; label: I18n.tr("Back to player"); icon: "M14 5 L7 12 L14 19";
+                    clicked => { root.navigate(0); }
+                }
+                Text { text: root.compact ? "EQ" : I18n.tr("Equalizer"); color: Theme.text; font-size: 17px; font-weight: 600; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    y: 14px; label: root.bypass ? I18n.tr("Off") : I18n.tr("On"); selected: !root.bypass;
+                    clicked => { root.bypass = !root.bypass; root.set-bypass(root.bypass); }
+                }
+                Button { y: 14px; compact: root.compact; label: I18n.tr("Flat"); selected: root.profile.name == "Flat"; clicked => { root.preset(0); } }
+                Button { y: 14px; compact: root.compact; label: I18n.tr("Contour"); selected: root.profile.name == "Contour"; clicked => { root.preset(1); } }
+                Button { y: 14px; compact: root.compact; label: I18n.tr("Presence"); selected: root.profile.name == "Presence"; clicked => { root.preset(2); } }
+            }
+            Equalizer {
+                y: 60px; height: parent.height - 140px; width: parent.width - 48px;
+                compact: root.compact; profile: root.profile; sample-rate: root.rate;
+                adjust(band, gain) => { root.adjust(band, gain); }
+            }
+        }
+        if root.deck : DeckDisplay {
+            x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 76px;
+            title: root.track.title == "" ? "FerroDeck" : root.track.title;
+            subtitle: root.track.artist + (root.track.artist != "" && root.track.album != "" ? "  ·  " : "") + root.track.album;
+            info: I18n.tr(root.track.source) + "   " + root.track.format;
+            art: root.track.cover;
+            time: root.time;
+            left: root.left; right: root.right;
+            active: root.running && root.message == "";
+            toggle-time => { root.show-remaining = !root.show-remaining; }
+        }
+        Rectangle {
+            height: root.deck || root.eq ? 60px : 88px;
+            width: root.eq && !root.compact ? 616px : parent.width;
+            y: root.eq && !root.compact ? (parent.height + min(580px, parent.height - 60px)) / 2 - self.height : parent.height - self.height;
+            background: Theme.glass;
+            LightEdge { }
+            if !root.deck && !root.eq : HorizontalLayout {
+                y: 4px; height: 28px;
+                padding-left: 10px; padding-right: 10px; spacing: 8px;
+                Mono { width: 62px; text: root.time; TouchArea { clicked => { root.show-remaining = !root.show-remaining; } } }
+                Rail { label: I18n.tr("Position"); horizontal-stretch: 1; value: root.progress; enabled: root.seekable; change(v) => { root.seek(v); } }
+                Mono { width: 62px; text: root.total; }
+            }
+            if root.deck : Rail {
+                y: -8px; width: parent.width - 16px;
+                label: I18n.tr("Position"); value: root.progress; enabled: root.seekable;
+                change(v) => { root.seek(v); }
+            }
+            HorizontalLayout {
+                y: parent.height - (root.deck ? 40px : root.eq ? 46px : 48px);
+                height: 32px; spacing: 4px;
+                padding-left: root.deck ? 8px : 12px;
+                padding-right: self.padding-left;
+                if !root.deck : Rectangle {
+                    width: parent.width / 2 - 68px;
+                    if root.eq : Mono { x: 0px; horizontal-alignment: TextHorizontalAlignment.left; text: I18n.tr(root.profile.name); }
+                    if !root.eq && !root.compact : Marquee {
+                        text: root.track.title == "" ? I18n.tr("This device") : root.page == 0 ?
+                            I18n.tr(root.track.source) + "  ·  " + (root.playing ? I18n.tr("Playing") : I18n.tr("Paused")) : root.track.title;
+                        active: root.running && root.message == "";
+                        color: Theme.text; background: Theme.panel; font-weight: 600;
+                        x: 0px; width: parent.width - 78px;
+                    }
+                    if !root.eq : HorizontalLayout {
+                        width: 60px; x: parent.width - self.width - 4px; spacing: 4px;
+                        Action {
+                            label: root.shuffled ? I18n.tr("Shuffle off") : I18n.tr("Shuffle on");
+                            icon: "M3 6 H6 C11 6 13 18 18 18 H21 M17 14 L21 18 L17 22 M3 18 H6 C11 18 13 6 18 6 H21 M17 2 L21 6 L17 10";
+                            ink: root.shuffled ? Theme.accent : Theme.dim;
+                            clicked => { root.shuffled = !root.shuffled; root.mode(root.shuffled, root.repeat); }
+                        }
+                        Action {
+                            label: root.repeat ? I18n.tr("Repeat off") : I18n.tr("Repeat queue");
+                            icon: "M4 13 V9 Q4 6 7 6 H20 M16 2 L20 6 L16 10 M20 11 V15 Q20 18 17 18 H4 M8 14 L4 18 L8 22";
+                            ink: root.repeat ? Theme.accent : Theme.dim;
+                            clicked => { root.repeat = !root.repeat; root.mode(root.shuffled, root.repeat); }
+                        }
+                    }
+                }
+                Action {
+                    label: I18n.tr("Previous track"); solid: true;
+                    icon: "M4 4 H7 V20 H4 Z M20 4 V20 L8 12 Z";
+                    clicked => { root.skip(-1); }
+                }
+                Action {
+                    label: root.playing ? I18n.tr("Pause") : I18n.tr("Play");
+                    primary: true; solid: true; size: 24px;
+                    icon: root.playing ? "M5 4 H10 V20 H5 Z M14 4 H19 V20 H14 Z" : "M6 3 L21 12 L6 21 Z";
+                    clicked => { root.toggle(); }
+                }
+                Action {
+                    label: I18n.tr("Next track"); solid: true;
+                    icon: "M17 4 H20 V20 H17 Z M4 4 L16 12 L4 20 Z";
+                    clicked => { root.skip(1); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if parent.width >= 480px : Action {
+                    label: root.volume == 0 ? I18n.tr("Unmute") : I18n.tr("Mute");
+                    icon: root.volume == 0 ? "M3 9 H7 L13 4 V20 L7 15 H3 Z M16 9 L22 15 M16 15 L22 9" :
+                        "M3 9 H7 L13 4 V20 L7 15 H3 Z M16 8 Q20 12 16 16 M19 5 Q26 12 19 19";
+                    clicked => { root.volume = root.volume == 0 ? 0.75 : 0; root.set-volume(root.volume); }
+                }
+                Rail {
+                    width: parent.width < 480px ? 43px : parent.width < 600px ? 62px : 92px;
+                    value: root.volume; label: I18n.tr("Volume");
+                    change(v) => { root.volume = v; root.set-volume(v); }
+                }
+                if root.deck : Action {
+                    label: I18n.tr("Playlists"); icon: "M2 5 H14 M2 10 H11 M2 15 H9 M18 17 V5 L22 8 M18 17 A3 3 0 1 1 12 17 A3 3 0 1 1 18 17";
+                    clicked => { root.navigate(5); }
+                }
+                if root.deck : Action {
+                    label: I18n.tr("Equalizer"); icon: "M5 3 V6 M5 10 V21 M12 3 V14 M12 18 V21 M19 3 V4 M19 8 V21 M3 6 H7 V10 H3 Z M10 14 H14 V18 H10 Z M17 4 H21 V8 H17 Z";
+                    clicked => { root.navigate(2); }
+                }
+                if !root.deck || parent.width >= 340px : Action {
+                    label: Theme.light ? I18n.tr("Dark theme") : I18n.tr("Light theme"); size: 16px;
+                    icon: Theme.light ? "M21 14 A9 9 0 0 1 10 3 A9.5 9.5 0 1 0 21 14 Z"
+                        : "M12 7 A5 5 0 1 1 12 17 A5 5 0 1 1 12 7 M12 1 V4 M12 20 V23 M1 12 H4 M20 12 H23 M4 4 L6 6 M18 18 L20 20 M4 20 L6 18 M18 6 L20 4";
+                    clicked => { Theme.light = !Theme.light; Palette.color-scheme = Theme.light ? ColorScheme.light : ColorScheme.dark; }
+                }
+                Action {
+                    label: root.deck ? "Full" : "Deck";
+                    icon: root.deck ? "M3 9 V3 H9 M15 3 H21 V9 M21 15 V21 H15 M9 21 H3 V15" : "M2 5 H22 V19 H2 Z M5 10 H19 M5 14 H10";
+                    clicked => { root.switch-mode(); }
+                }
+            }
+        }
+        if root.message != "" : Rectangle {
+            y: root.deck ? 8px : parent.height - 144px; width: min(parent.width - 16px, 660px);
+            height: root.deck ? 36px : 52px;
+            background: Theme.hover; border-color: Theme.accent; border-width: 1px; border-radius: 6px;
+            Marquee { x: 8px; width: parent.width - 48px; text: I18n.tr(root.message); active: root.running; color: Theme.text; background: Theme.hover; }
+            Action { x: parent.width - 36px; label: I18n.tr("Close"); icon: "M6 6 L18 18 M18 6 L6 18"; clicked => { root.message = ""; } }
+        }
+    }
+}

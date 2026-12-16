@@ -1,0 +1,441 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main] # The release workflow runs the same checks on main.
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      MOBILE_BUILD: ${{ inputs.release_tag || 'test' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu aarch64-linux-android
+          - runner: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-gnu
+          - runner: windows-2025
+            targets: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            targets: aarch64-pc-windows-msvc
+          - runner: macos-26-intel
+            targets: x86_64-apple-darwin
+          - runner: macos-26
+            targets: aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
+    # Use an Intel Mac on reruns if ARM64 runners are unavailable.
+    runs-on: ${{ matrix.runner == 'macos-26' && github.run_attempt > 1 && 'macos-26-intel' || matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev xvfb xauth
+      - run: rustup toolchain install --no-self-update --no-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.runner }}-${{ matrix.targets }}
+          cache-bin: false
+      - name: Check translations
+        if: matrix.runner == 'ubuntu-24.04'
+        run: python3 scripts/check-translations.py
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Check the optional Spotify client
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          cargo test --locked -p ferrodeck-provider-spotify --features connect
+          cargo check --locked -p ferrodeck-desktop --features spotify
+      - name: Check Slint windows at 125% and 150% scaling
+        run: |
+          display=()
+          if [[ "$RUNNER_OS" == Linux ]]; then display=(xvfb-run -a); fi
+          for scale in 1.25 1.50; do
+            if [[ "$RUNNER_OS" == Linux ]]; then export WINIT_X11_SCALE_FACTOR="$scale"; fi
+            SLINT_SCALE_FACTOR=$scale "${display[@]}" cargo run --locked -p ferrodeck-desktop --example render
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rendering-${{ matrix.runner }}
+          path: target/rendering/*.png
+          if-no-files-found: error
+          overwrite: true
+      - name: Verify Xcode and both iOS SDKs
+        if: matrix.runner == 'macos-26'
+        run: |
+          xcodebuild -version
+          if [[ $(uname -m) == x86_64 ]]; then
+            rustup target add x86_64-apple-ios aarch64-apple-darwin
+            cargo test --workspace --locked --target aarch64-apple-darwin --no-run
+          fi
+          for sdk in iphoneos iphonesimulator; do
+            xcrun --sdk "$sdk" --show-sdk-version
+            test -d "$(xcrun --sdk "$sdk" --show-sdk-path)"
+          done
+      - name: Check core, audio and provider interfaces
+        run: |
+          for target in ${{ matrix.targets }}; do
+            case "$target" in
+              *-android)
+                bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+                export CC_aarch64_linux_android="$bin/aarch64-linux-android26-clang"
+                export AR_aarch64_linux_android="$bin/llvm-ar"
+                test -x "$CC_aarch64_linux_android"
+                test -x "$AR_aarch64_linux_android"
+                ;;
+            esac
+            rustup target add "$target"
+            cargo check --locked -p ferrodeck-core -p ferrodeck-provider-core -p ferrodeck-cache -p ferrodeck-playlists -p ferrodeck-audio -p ferrodeck-ffi --target "$target"
+          done
+      - name: Install the UniFFI generator
+        if: matrix.runner == 'ubuntu-24.04' || matrix.runner == 'macos-26'
+        run: cargo install uniffi --version 0.33.0 --locked --features cli --bin uniffi-bindgen --debug
+      - name: Build and test Android for ARM64
+        if: matrix.runner == 'ubuntu-24.04'
+        env:
+          ORG_GRADLE_PROJECT_FERRODECK_SPOTIFY_CLIENT_ID: ${{ vars.FERRODECK_SPOTIFY_CLIENT_ID }}
+          ORG_GRADLE_PROJECT_FERRODECK_TIDAL_CLIENT_ID: ${{ vars.FERRODECK_TIDAL_CLIENT_ID }}
+        run: |
+          scripts/mobile.sh android
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          archive="$RUNNER_TEMP/gradle.zip"
+          curl -fsSL --retry 3 https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o "$archive"
+          echo "f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6  $archive" | sha256sum -c
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          if [[ "$MOBILE_BUILD" != test ]]; then
+            export FERRODECK_VERSION_NAME="${MOBILE_BUILD#v}" FERRODECK_VERSION_CODE="$GITHUB_RUN_NUMBER"
+          fi
+          "$RUNNER_TEMP/gradle-8.11.1/bin/gradle" -p apps/android --no-daemon \
+            :app:testDebugUnitTest :app:lintDebug :app:assembleDebug \
+            :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.runner == 'ubuntu-24.04'
+        with:
+          name: android-unsigned
+          path: apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+          compression-level: 0
+      - name: Build iOS for devices and simulators
+        if: matrix.runner == 'macos-26'
+        env:
+          SPOTIFY_ID: ${{ vars.FERRODECK_SPOTIFY_CLIENT_ID }}
+          TIDAL_ID: ${{ vars.FERRODECK_TIDAL_CLIENT_ID }}
+        run: |
+          scripts/mobile.sh ios
+          swiftc apps/ios/Display.swift apps/ios/Tests/main.swift -o "$RUNNER_TEMP/check-display"
+          "$RUNNER_TEMP/check-display"
+          options=(-project apps/ios/FerroDeck.xcodeproj -scheme FerroDeck -configuration Release CODE_SIGNING_ALLOWED=NO)
+          options+=("FERRODECK_SPOTIFY_CLIENT_ID=$SPOTIFY_ID" "FERRODECK_TIDAL_CLIENT_ID=$TIDAL_ID")
+          if [[ "$MOBILE_BUILD" != test ]]; then
+            options+=("MARKETING_VERSION=${MOBILE_BUILD#v}" "CURRENT_PROJECT_VERSION=$GITHUB_RUN_NUMBER")
+          fi
+          xcodebuild "${options[@]}" -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/simulator" build
+          sim="$RUNNER_TEMP/simulator/Build/Products/Release-iphonesimulator/FerroDeck.app"
+          lipo "$sim/FerroDeck" -verify_arch "$(uname -m)"
+          codesign --force --sign - "$sim"
+          for model in iPhone iPad; do
+            device=$(xcrun simctl list devices available | grep "$model" | grep -Eo '[0-9A-Fa-f-]{36}' | tail -1)
+            xcrun simctl bootstatus "$device" -b
+            xcrun simctl install "$device" "$sim"
+            xcrun simctl launch "$device" app.ferrodeck.ios
+            sleep 20
+            xcrun simctl io "$device" screenshot "$model.png"
+            xcrun simctl terminate "$device" app.ferrodeck.ios
+            xcrun simctl shutdown "$device"
+          done
+          xcodebuild "${options[@]}" -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$PWD/FerroDeck.xcarchive" archive
+          app=FerroDeck.xcarchive/Products/Applications/FerroDeck.app
+          lipo "$app/FerroDeck" -verify_arch arm64
+          [[ $(plutil -extract CFBundleIdentifier raw "$app/Info.plist") == app.ferrodeck.ios ]]
+          [[ $(plutil -extract DTPlatformName raw "$app/Info.plist") == iphoneos ]]
+          test -s "$app/Assets.car"
+          tar -czf FerroDeck.xcarchive.tar.gz FerroDeck.xcarchive
+          mkdir dist
+          package="ferrodeck-$MOBILE_BUILD-ios-arm64-unsigned.ipa"
+          scripts/ios-ipa.py FerroDeck.xcarchive "dist/$package"
+          cd dist
+          shasum -a 256 -b "$package" > "$package.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.runner == 'macos-26'
+        with:
+          name: ios-archive
+          path: FerroDeck.xcarchive.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.runner == 'macos-26'
+        with:
+          name: simulator-ios
+          path: |
+            iPhone.png
+            iPad.png
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.runner == 'macos-26' && inputs.release_tag != ''
+        with:
+          name: ios-bindings
+          path: |
+            apps/ios/Generated/*.swift
+            apps/ios/Generated/*.h
+            apps/ios/Generated/module.modulemap
+            apps/ios/Generated/iphoneos/*.a
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.runner == 'macos-26'
+        with:
+          name: ios-unsigned
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  android:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-unsigned
+          path: apps/android/app/build/outputs/apk/release
+      - name: Sign the release APK
+        env:
+          TAG: ${{ inputs.release_tag || 'test' }}
+          ANDROID_KEYSTORE_BASE64: ${{ github.ref == 'refs/heads/main' && inputs.release_tag != '' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ github.ref == 'refs/heads/main' && inputs.release_tag != '' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ github.ref == 'refs/heads/main' && inputs.release_tag != '' && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ github.ref == 'refs/heads/main' && inputs.release_tag != '' && secrets.ANDROID_KEY_PASSWORD || '' }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          mkdir dist
+          package="ferrodeck-$TAG-android-arm64"
+          if [[ -z "$ANDROID_KEYSTORE_BASE64$ANDROID_KEYSTORE_PASSWORD$ANDROID_KEY_ALIAS$ANDROID_KEY_PASSWORD" ]]; then
+            scripts/android.sh --test "dist/$package-test.apk"
+          else
+            [[ "$GITHUB_REF" == refs/heads/main && "$TAG" != test ]]
+            scripts/android.sh "dist/$package.apk"
+          fi
+          cd dist
+          for apk in *.apk; do sha256sum -b "$apk" > "$apk.sha256"; done
+      - name: Launch the ARM64 package in the Android emulator
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          image='system-images;android-34;google_apis;x86_64'
+          yes | sdkmanager "emulator" "$image" >/dev/null
+          echo no | avdmanager create avd --name test --package "$image" --device pixel_6
+          sudo chown "$USER" /dev/kvm
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader -accel on &
+          trap 'adb emu kill || true' EXIT
+          timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 2; done'
+          adb shell input keyevent 82
+          adb shell getprop ro.product.cpu.abilist | grep arm64-v8a
+          adb install --abi arm64-v8a dist/*.apk
+          adb shell am start -W -n app.ferrodeck/.MainActivity
+          for _ in {1..10}; do
+            sleep 3
+            adb shell uiautomator dump /sdcard/check.xml &&
+              adb exec-out cat /sdcard/check.xml > check.xml &&
+              grep -q 'Choose music' check.xml && break
+          done
+          adb exec-out screencap -p > android.png
+          grep -q 'Choose music' check.xml || { adb logcat -d -b crash; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: emulator-android
+          path: android.png
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ferrodeck-${{ inputs.release_tag || 'test' }}-android-arm64
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  build:
+    needs: check
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            name: linux-amd64
+          - runner: ubuntu-24.04-arm
+            name: linux-arm64
+          - runner: windows-2025
+            name: windows-x86_64
+            machine: AMD64
+          - runner: windows-11-arm
+            name: windows-arm64
+            machine: ARM64
+          - runner: macos-26-intel
+            name: macos-universal
+    runs-on: ${{ matrix.runner }}
+    env:
+      TAG: ${{ inputs.release_tag || 'v0.1.0' }}
+      MACHINE: ${{ matrix.machine }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev xvfb xauth xdotool desktop-file-utils rpm libarchive-tools
+      - run: rustup toolchain install --no-self-update --no-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.runner }}-${{ matrix.name }}
+          cache-bin: false
+      - name: Prepare the package directory
+        run: |
+          echo "PACKAGE=ferrodeck-$TAG-${{ matrix.name }}" >> "$GITHUB_ENV"
+          mkdir dist
+      - name: Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p ferrodeck-desktop
+          scripts/linux-packages.sh "$TAG" "$(dpkg --print-architecture)" dist
+          sudo apt-get install -y --no-install-recommends ./dist/*.deb
+          cmp target/release/ferrodeck /usr/bin/ferrodeck
+          desktop-file-validate /usr/share/applications/ferrodeck.desktop
+          ldd /usr/bin/ferrodeck | awk '/not found/{missing=1} {print} END{exit missing}'
+          xvfb-run -a bash -e <<'SH'
+            ferrodeck &
+            pid=$!
+            trap "kill $pid || true" EXIT
+            timeout 30 xdotool search --sync --onlyvisible --name "^FerroDeck"
+            kill -0 "$pid"
+          SH
+          sudo apt-get purge -y ferrodeck
+          test ! -e /usr/bin/ferrodeck
+          check='ldd /usr/bin/ferrodeck | awk "/not found/{m=1} {print} END{exit m}"'
+          docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest bash -ec "dnf install -y -q /dist/*.rpm; $check"
+          # Arch Linux publishes container images for x86_64 only.
+          if [[ $(uname -m) == x86_64 ]]; then
+            docker run --rm -v "$PWD/dist:/dist:ro" archlinux:latest bash -ec "pacman -Syu --noconfirm -q; pacman -U --noconfirm /dist/*.pkg.tar.zst; $check"
+          fi
+      - name: Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $target = if ($env:MACHINE -eq 'AMD64') { 'x86_64-pc-windows-msvc' } else { 'aarch64-pc-windows-msvc' }
+          rustup target add $target
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo build --release --locked -p ferrodeck-desktop --target $target
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $portable = Join-Path $PWD "dist/$($env:PACKAGE)-portable.exe"
+          $setup = Join-Path $PWD "dist/$($env:PACKAGE)-setup.exe"
+          Copy-Item "target/$target/release/ferrodeck.exe" $portable
+          $pe = llvm-readobj --file-headers --coff-imports $portable
+          if ($LASTEXITCODE -or !($pe -match "Machine: IMAGE_FILE_MACHINE_$env:MACHINE ")) { throw 'Unexpected PE architecture' }
+          foreach ($line in $pe) {
+            if ($line -match '^\s*Name: ((?!api-ms-|ext-ms-).+\.dll)$' -and !(Test-Path "$env:SystemRoot/System32/$($Matches[1])")) {
+              throw "Missing DLL $line"
+            }
+          }
+          $arch = if ($env:MACHINE -eq 'AMD64') { 'x86_64' } else { 'arm64' }
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path $nsis) -and !(Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          if (!(Test-Path $nsis)) { $nsis = (Get-Command makensis -ErrorAction Stop).Source }
+          & $nsis /V3 /INPUTCHARSET UTF8 "/DARCH=$arch" "/DVERSION=$env:TAG" "/DPAYLOAD=$portable" "/DOUTPUT=$setup" scripts/windows.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = "$env:LOCALAPPDATA\Programs\FerroDeck"
+          if ((Start-Process $setup -ArgumentList '/S' -Wait -PassThru).ExitCode) { throw 'Installation failed' }
+          $exe = "$dir\ferrodeck.exe"
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash $portable).Hash) { throw 'The installed executable differs from the portable build' }
+          $standalone = Join-Path $env:RUNNER_TEMP (Split-Path $portable -Leaf)
+          Copy-Item $portable $standalone
+          foreach ($program in $exe, $standalone) {
+            $app = Start-Process $program -PassThru
+            try {
+              if (!$app.WaitForInputIdle(30000) -or $app.HasExited) { throw "No application window for $program" }
+              if ($program -eq $standalone -and !(Test-Path "$env:RUNNER_TEMP\FerroDeck-Data\Cache\fd.lock")) {
+                throw 'Missing portable data directory'
+              }
+            } finally {
+              if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+            }
+          }
+          if ((Start-Process "$dir\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru).ExitCode -or (Test-Path $exe)) {
+            throw 'Uninstallation failed'
+          }
+      - name: macOS Universal
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.2'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked -p ferrodeck-desktop --target aarch64-apple-darwin --target x86_64-apple-darwin
+          scripts/macos.sh "$TAG" "$GITHUB_RUN_NUMBER" "dist/$PACKAGE.dmg" "$RUNNER_TEMP/ferrodeck-macos.png"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: macos-dmg
+          path: ${{ runner.temp }}/ferrodeck-macos.png
+          if-no-files-found: error
+          overwrite: true
+      - name: SHA256
+        working-directory: dist
+        run: |
+          for file in *; do
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              shasum -a 256 -b "$file" > "$file.sha256"
+            else
+              sha256sum -b "$file" > "$file.sha256"
+            fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0

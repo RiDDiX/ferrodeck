@@ -1,0 +1,12 @@
+[package]
+name = "ferrodeck-cache"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ring = "0.17"
+hex = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

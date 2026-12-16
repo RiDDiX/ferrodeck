@@ -1,0 +1,214 @@
+import { I18n } from "i18n.slint";
+import { Theme, Mono, Action } from "controls.slint";
+
+export struct Profile {
+    name: string,
+    preamp: float,
+    bands: [float],
+    curve: string,
+}
+
+component Graph inherits Rectangle {
+    in property <string> curve;
+    height: 96px;
+    for label[i] in ["+12", "0", "−12"] : Mono {
+        x: 0px; y: i * 40px;
+        width: 28px; height: 16px;
+        text: label;
+    }
+    Rectangle {
+        x: 36px; y: 8px;
+        width: parent.width - 36px; height: 80px;
+        for i in 3 : Rectangle {
+            y: i * 40px; height: Theme.hair(1px);
+            background: i == 1 ? Theme.rail : Theme.line;
+        }
+        for i in 4 : Rectangle {
+            x: i * (parent.width - self.width) / 3;
+            width: Theme.hair(1px);
+            background: Theme.line;
+        }
+        Path {
+            commands: root.curve;
+            fit: fill;
+            viewbox-width: 95;
+            viewbox-height: 24;
+            stroke: Theme.accent;
+            stroke-width: max(2, round(2px / 1phx)) * 1phx;
+        }
+    }
+}
+
+component Fader inherits Rectangle {
+    in property <float> gain;
+    in property <string> label;
+    in property <bool> preamp;
+    in property <bool> horizontal;
+    in property <float> hz;
+    in property <int> sample-rate;
+    in property <bool> selected;
+    callback adjust(float);
+    callback navigate(int);
+    private property <bool> available: preamp || hz * 2 < sample-rate;
+    private property <float> span: preamp ? 36 : 24;
+    private property <float> zero: 12 / span;
+    private property <float> pos: (12 - gain) / span;
+    forward-focus: keys;
+    accessible-role: slider;
+    accessible-label: preamp ? I18n.tr("Preamp, dB") : I18n.arg("%1 Hz, dB", hz);
+    accessible-enabled: available;
+    accessible-orientation: horizontal ? Orientation.horizontal : Orientation.vertical;
+    accessible-description: available ? "" : I18n.arg("Unavailable at %1 Hz", sample-rate);
+    accessible-value: gain;
+    accessible-value-minimum: 12 - span;
+    accessible-value-maximum: 12;
+    accessible-value-step: 0.5;
+    accessible-action-increment => { set-gain(gain + 0.5); }
+    accessible-action-decrement => { set-gain(gain - 0.5); }
+    accessible-action-set-value(v) => { if v.is-float() { set-gain(v.to-float()); } }
+
+    function set-gain(db: float) {
+        let value = clamp(round(db * 2) / 2, 12 - span, 12);
+        if available && value != gain { adjust(value); }
+    }
+
+    changed selected => { if selected && !keys.has-focus { keys.focus(); } }
+    keys := FocusScope {
+        width: 0px;
+        focus-gained(_) => { root.navigate(0); }
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow { root.navigate(-1); }
+            else if event.text == Key.RightArrow { root.navigate(1); }
+            else if event.text == Key.UpArrow { root.set-gain(root.gain + 0.5); }
+            else if event.text == Key.DownArrow { root.set-gain(root.gain - 0.5); }
+            else if event.text == Key.PageUp { root.set-gain(root.gain + 3); }
+            else if event.text == Key.PageDown { root.set-gain(root.gain - 3); }
+            else if event.text == Key.Home { root.set-gain(0); }
+            else { return reject; }
+            return accept;
+        }
+    }
+    if keys.has-focus : Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent;
+        border-radius: 4px;
+    }
+    Mono {
+        accessible-role: none;
+        x: root.horizontal ? parent.width - 40px : 0px;
+        y: 0px;
+        width: root.horizontal ? 40px : parent.width;
+        height: root.horizontal ? parent.height : 16px;
+        color: root.gain == 0 ? Theme.dim : Theme.accent;
+        text: !root.available ? "–" : (root.gain < 0 ? "−" : root.gain > 0 ? "+" : "") + floor(abs(root.gain))
+            + I18n.decimal-separator + (abs(root.gain) == floor(abs(root.gain)) ? "0" : "5");
+    }
+    if !available : Text {
+        accessible-role: none;
+        text: I18n.arg("Off at\n%1\nHz", root.sample-rate);
+        color: Theme.dim;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    rail := Rectangle {
+        visible: root.available;
+        x: root.horizontal ? 52px : (parent.width - 4px) / 2;
+        y: root.horizontal ? (parent.height - 4px) / 2 : 28px;
+        height: root.horizontal ? 4px : parent.height - 56px;
+        width: root.horizontal ? parent.width - 104px : 4px;
+        background: Theme.rail;
+        Rectangle {
+            background: Theme.accent;
+            x: root.horizontal ? (1 - max(root.pos, root.zero)) * parent.width : 0px;
+            y: root.horizontal ? 0px : min(root.pos, root.zero) * parent.height;
+            height: root.horizontal ? 4px : abs(root.pos - root.zero) * parent.height;
+            width: root.horizontal ? abs(root.pos - root.zero) * parent.width : 4px;
+        }
+        Rectangle {
+            background: Theme.text;
+            width: root.horizontal ? 12px : 20px;
+            height: root.horizontal ? 20px : 12px;
+            x: root.horizontal ? (1 - root.pos) * parent.width - 6px : -8px;
+            y: root.horizontal ? -8px : root.pos * parent.height - 6px;
+            border-radius: 4px;
+        }
+    }
+    Mono {
+        accessible-role: none;
+        text: root.label;
+        x: 0px; y: parent.height - self.height;
+        width: root.horizontal ? 40px : parent.width;
+        height: root.horizontal ? parent.height : 16px;
+    }
+    TouchArea {
+        private property <float> start;
+        private property <bool> dragging;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                keys.focus();
+                self.dragging = false;
+                self.start = root.gain;
+            }
+        }
+        moved => {
+            if !self.pressed { return; }
+            let dx = self.mouse-x - self.pressed-x;
+            let dy = self.pressed-y - self.mouse-y;
+            let distance = root.horizontal ? dx : dy;
+            if !self.dragging {
+                if abs(distance) < 2px || abs(distance) < abs(root.horizontal ? dy : dx) { return; }
+                self.dragging = true;
+            }
+            let db = self.start + root.span * distance / (root.horizontal ? rail.width : rail.height);
+            root.set-gain(abs(db) <= 0.5 ? 0 : db);
+        }
+        double-clicked => { root.set-gain(0); }
+    }
+}
+
+export component Equalizer inherits Rectangle {
+    in property <Profile> profile;
+    in property <bool> compact;
+    in property <int> sample-rate: 48000;
+    callback adjust(int, float);
+    private property <int> focused: -2;
+    private property <bool> upper;
+    private property <length> column: compact ? self.width / 5 : 48px;
+    private property <int> offset: compact && upper ? 5 : 0;
+    if !compact : Graph { y: 0px; curve: root.profile.curve; }
+    if compact : HorizontalLayout {
+        y: 48px; height: 32px;
+        Text {
+            text: root.upper ? I18n.tr("1–16 kHz") : I18n.tr("31–500 Hz");
+            color: Theme.dim;
+            font-size: 14px;
+            vertical-alignment: center;
+        }
+        Action {
+            label: root.upper ? I18n.tr("Low frequencies") : I18n.tr("High frequencies");
+            icon: root.upper ? "M15 5 L8 12 L15 19" : "M9 5 L16 12 L9 19";
+            clicked => { root.upper = !root.upper; }
+        }
+    }
+    for i in (compact ? 6 : 11) : Fader {
+        private property <int> band: i == 0 ? -1 : i - 1 + root.offset;
+        preamp: i == 0;
+        horizontal: self.preamp && root.compact;
+        x: self.preamp ? 0px : parent.width - (root.compact ? 6 - i : 11 - i) * root.column;
+        y: root.compact ? (self.preamp ? 0px : 92px) : 116px;
+        width: self.horizontal ? parent.width : root.column;
+        height: self.horizontal ? 36px : parent.height - self.y;
+        gain: self.preamp ? root.profile.preamp : root.profile.bands[band];
+        label: self.preamp ? I18n.tr("Pre") : ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"][band];
+        hz: self.preamp ? 0 : 31.25 * pow(2, band);
+        sample-rate: root.sample-rate;
+        selected: root.focused == band;
+        adjust(value) => { root.adjust(band, value); }
+        navigate(direction) => {
+            let next = clamp(band + direction, -1, 9);
+            if root.compact && next >= 0 { root.upper = next >= 5; }
+            root.focused = next;
+        }
+    }
+}

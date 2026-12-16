@@ -1,0 +1,356 @@
+package app.ferrodeck
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.*
+import uniffi.ferrodeck_ffi.*
+import uniffi.ferrodeck_ffi.Transport
+
+@Composable
+internal fun LibraryScreen(player: PlayerService, initial: Int, dismiss: () -> Unit) {
+    var page by rememberSaveable { mutableIntStateOf(initial) }
+    var error by remember { mutableStateOf<Notice?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var library by remember { mutableStateOf<MusicLibrary?>(null) }
+    val scope = rememberCoroutineScope()
+    fun run(action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        error = null
+        scope.launch {
+            try { action() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = e.notice(R.string.operation_failed) }
+            finally { busy = false }
+        }
+    }
+    LaunchedEffect(player) { run { library = withContext(Dispatchers.IO) { player.library } } }
+    Dialog(dismiss, DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 12.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
+                        listOf(R.string.sources, R.string.playlists, R.string.cache).forEachIndexed { index, name ->
+                            TextButton(onClick = { page = index; error = null }, enabled = !busy && page != index) { Text(stringResource(name)) }
+                        }
+                    }
+                    TextButton(onClick = dismiss) { Text(stringResource(R.string.done)) }
+                }
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                error?.let { Text(it.localized(), color = MaterialTheme.colorScheme.error) }
+                library?.let { lib ->
+                    when (page) {
+                        0 -> Sources(player, lib, ::run, dismiss)
+                        1 -> Playlists(player, lib, ::run, dismiss)
+                        else -> CacheSettings(player, lib, ::run)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private typealias Run = (suspend () -> Unit) -> Unit
+
+@Composable
+private fun CacheSettings(player: PlayerService, lib: MusicLibrary, run: Run) {
+    var info by remember { mutableStateOf(lib.cacheInfo()) }
+    var custom by remember { mutableStateOf((info.limit / 1_000_000uL).toString()) }
+    var clear by remember { mutableStateOf(false) }
+    val playing = player.status?.playing == true
+    LaunchedEffect(playing) {
+        do {
+            info = withContext(Dispatchers.IO) { lib.cacheInfo() }
+            if (playing) delay(1000)
+        } while (playing)
+    }
+    fun set(limit: ULong, auto: Boolean = info.automatic) = run {
+        withContext(Dispatchers.IO) { lib.configureCache(limit, auto) }
+        info = lib.cacheInfo()
+        custom = limit.toString()
+    }
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.cache_title), style = MaterialTheme.typography.titleLarge)
+        Text(stringResource(R.string.cache_used,
+            (info.audio + info.covers).toDouble() / 1e6, info.audio.toDouble() / 1e6, info.covers.toDouble() / 1e6))
+        val limit = info.limit / 1_000_000uL
+        listOf(0, 256, 512, 1000, 2000, 5000, 10000).chunked(3).forEach { group ->
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (n in group) FilterChip(limit == n.toULong(), { set(n.toULong()) }, {
+                    Text(when {
+                        n == 0 -> stringResource(R.string.disabled)
+                        n < 1000 -> stringResource(R.string.size_mb, n)
+                        else -> stringResource(R.string.size_gb, n / 1000)
+                    })
+                })
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(custom, { custom = it }, Modifier.weight(1f), singleLine = true,
+                label = { Text(stringResource(R.string.custom_size)) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            TextButton(onClick = { custom.toULongOrNull()?.let { set(it) } }, enabled = validCacheSize(custom)) {
+                Text(stringResource(R.string.apply))
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.automatic_cache), Modifier.weight(1f))
+            Switch(info.automatic, { set(limit, it) }, enabled = limit > 0uL)
+        }
+        OutlinedButton(onClick = { clear = true }) { Text(stringResource(R.string.clear_cache)) }
+        if (clear) Confirm(stringResource(R.string.confirm_clear), { clear = false }) {
+            run { withContext(Dispatchers.IO) { lib.clearCache() }; info = lib.cacheInfo() }
+        }
+    }
+}
+
+internal fun validCacheSize(text: String) = text.toULongOrNull()?.let { it in 1uL..(ULong.MAX_VALUE / 1_000_000uL) } == true
+
+@Composable
+private fun Confirm(title: String, close: () -> Unit, yes: () -> Unit) {
+    AlertDialog(close, title = { Text(title) }, dismissButton = { TextButton(close) { Text(stringResource(R.string.cancel)) } },
+        confirmButton = { TextButton({ close(); yes() }) { Text(stringResource(R.string.delete)) } })
+}
+
+@Composable
+private fun Playlists(player: PlayerService, lib: MusicLibrary, run: Run, dismiss: () -> Unit) {
+    var lists by remember { mutableStateOf(emptyList<SavedList>()) }
+    var selected by rememberSaveable { mutableIntStateOf(0) }
+    var name by remember { mutableStateOf("") }
+    var deleting by remember { mutableStateOf(false) }
+    var json by rememberSaveable { mutableStateOf(false) }
+    val resolver = LocalContext.current.contentResolver
+    val importName = stringResource(R.string.import_list)
+    val current = player.current
+    fun edit(action: () -> Unit) = run {
+        lists = withContext(Dispatchers.IO) { action(); lib.lists() }
+        selected = selected.coerceIn(0, maxOf(0, lists.lastIndex))
+        name = ""
+    }
+    LaunchedEffect(lib) { edit {} }
+    val index = selected.toUInt()
+    val list = lists.getOrNull(selected)
+    val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) edit {
+            val bytes = requireNotNull(resolver.openInputStream(uri)).use { input ->
+                val buffer = ByteArray(2 * 1024 * 1024 + 1)
+                var n = 0
+                while (n < buffer.size) {
+                    val count = input.read(buffer, n, buffer.size - n)
+                    if (count < 0) break
+                    require(count > 0)
+                    n += count
+                }
+                require(n < buffer.size)
+                buffer.decodeToString(0, n, throwOnInvalidSequence = true)
+            }
+            selected = lib.importList(bytes, importName, json, listOfNotNull(current)).toInt()
+        }
+    }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) run {
+            withContext(Dispatchers.IO) {
+                val data = lib.exportList(index, json)
+                requireNotNull(resolver.openOutputStream(uri, "wt")).bufferedWriter().use { it.write(data) }
+            }
+        }
+    }
+    LazyColumn {
+        item {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                lists.forEachIndexed { i, item ->
+                    FilterChip(selected == i, { selected = i; name = "" }, { Text(item.name) })
+                }
+            }
+            OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text(stringResource(R.string.playlist_name)) })
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton({ edit { selected = lib.createList(name).toInt() } }, enabled = name.isNotBlank()) { Text(stringResource(R.string.create)) }
+                if (list != null) {
+                    TextButton({ edit { lib.renameList(index, name) } }, enabled = name.isNotBlank()) { Text(stringResource(R.string.rename)) }
+                    TextButton({ deleting = true }) { Text(stringResource(R.string.delete)) }
+                    TextButton({ edit { lib.moveList(index, index - 1u); selected-- } }, enabled = selected > 0) {
+                        Text(stringResource(R.string.playlist_up))
+                    }
+                    TextButton({ edit { lib.moveList(index, index + 1u); selected++ } }, enabled = selected < lists.lastIndex) {
+                        Text(stringResource(R.string.playlist_down))
+                    }
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                FilterChip(!json, { json = false }, { Text(stringResource(R.string.format_m3u8)) })
+                FilterChip(json, { json = true }, { Text(stringResource(R.string.format_json)) })
+                TextButton({ load.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.import_list)) }
+                if (list != null) TextButton({ save.launch(list.name + if (json) ".json" else ".m3u8") }) { Text(stringResource(R.string.export_list)) }
+            }
+            if (list != null && current != null) Button({ edit { player.rememberFile(current); lib.addTrack(index, current) } }) {
+                Text(stringResource(R.string.add_track, current.title))
+            }
+        }
+        if (list != null) itemsIndexed(list.tracks) { i, song ->
+            val p = i.toUInt()
+            TextButton({ player.chooseTracks(list.tracks, i); dismiss() }) { Text(song.label()) }
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton({ edit { lib.moveTrack(index, p, p - 1u) } }, enabled = i > 0) { Text(stringResource(R.string.up)) }
+                TextButton({ edit { lib.moveTrack(index, p, p + 1u) } }, enabled = i < list.tracks.lastIndex) { Text(stringResource(R.string.down)) }
+                TextButton({ edit { lib.removeTrack(index, p) } }) { Text(stringResource(R.string.remove)) }
+            }
+        }
+    }
+    if (deleting && list != null) Confirm(stringResource(R.string.confirm_delete, list.name), { deleting = false }) { edit { lib.deleteList(index) } }
+}
+
+private fun MusicTrack.label() = listOf(title.ifBlank { path.substringAfterLast('/') }, artist,
+    provider.substringBefore('-')).filter(String::isNotBlank).joinToString(" · ")
+
+@Composable
+private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, dismiss: () -> Unit) {
+    val context = LocalContext.current
+    val credentials = remember { Credentials(context.applicationContext) }
+    var provider by rememberSaveable { mutableStateOf("Jellyfin") }
+    var expanded by remember { mutableStateOf(false) }
+    var server by remember(provider) { mutableStateOf("") }
+    var user by remember(provider) { mutableStateOf("") }
+    var secret by remember(provider) { mutableStateOf("") }
+    var code by remember(provider) { mutableStateOf<String?>(null) }
+    var notice by remember(provider) { mutableStateOf("") }
+    var catalog by remember { mutableStateOf(emptyList<MusicTrack>()) }
+    var zones by remember { mutableStateOf(emptyList<Zone>()) }
+    val browser = remember { CustomTabsIntent.Builder().build() }
+    val client = when (provider) {
+        "Spotify" -> BuildConfig.FERRODECK_SPOTIFY_CLIENT_ID
+        "TIDAL" -> BuildConfig.FERRODECK_TIDAL_CLIENT_ID
+        else -> ""
+    }
+    suspend fun refresh() {
+        catalog = withContext(Dispatchers.IO) { lib.catalog() }
+        zones = withContext(Dispatchers.IO) { lib.zones() }
+    }
+    LaunchedEffect(lib) { run { refresh() } }
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        item {
+            Box {
+                OutlinedButton({ expanded = true }) { Text(stringResource(R.string.service, provider)) }
+                DropdownMenu(expanded, { expanded = false }) {
+                    for (name in listOf("Jellyfin", "Navidrome", "Airsonic", "Emby", "Plex",
+                        "Audiobookshelf", "Volumio", "Roon Server", "Music Assistant",
+                        "Spotify", "TIDAL", "Apple Music", "Deezer")) {
+                        DropdownMenuItem({ Text(name) }, { expanded = false; provider = name })
+                    }
+                }
+            }
+            if (provider in listOf("Spotify", "TIDAL", "Apple Music", "Deezer")) {
+                if (client.isEmpty()) Text(stringResource(R.string.no_native_login))
+                else {
+                    Text(stringResource(R.string.login_only))
+                    Button({
+                        run {
+                            val redirect = "app.ferrodeck.android://auth/" + provider.lowercase()
+                            browser.launchUrl(context, Uri.parse(lib.startLogin(provider, client, redirect)))
+                        }
+                    }) { Text(stringResource(R.string.sign_in)) }
+                }
+            } else {
+                val account = provider in listOf("Airsonic", "Emby", "Audiobookshelf")
+                val token = provider == "Navidrome" || provider == "Music Assistant"
+                val scope = "$provider\n${server.trim()}"
+                val pin = code
+                if (pin != null) {
+                    Text(stringResource(R.string.confirm_code, pin, if (provider == "Plex") "plex.tv/link" else "Jellyfin"))
+                    if (provider == "Plex") TextButton({ browser.launchUrl(context, Uri.parse("https://plex.tv/link")) }) {
+                        Text(stringResource(R.string.open_plex))
+                    }
+                    Button({
+                        run {
+                            if (withContext(Dispatchers.IO) { lib.confirmLogin() }) {
+                                code = null
+                                notice = context.getString(R.string.connected)
+                                refresh()
+                            } else notice = context.getString(R.string.pending)
+                        }
+                    }) { Text(stringResource(R.string.check_approval)) }
+                    TextButton({ code = null; notice = "" }) { Text(stringResource(R.string.cancel)) }
+                } else {
+                    if (provider == "Roon Server") Text(stringResource(R.string.roon_hint))
+                    if (provider == "Volumio") Text(stringResource(R.string.volumio_hint))
+                    if (provider != "Plex") OutlinedTextField(server, { server = it; secret = "" }, Modifier.fillMaxWidth(),
+                        singleLine = true, label = { Text(stringResource(R.string.server_address)) })
+                    if (account) OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text(stringResource(R.string.username)) })
+                    if (account || token) OutlinedTextField(secret, { secret = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text(stringResource(if (token) R.string.api_key else R.string.password)) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    if (token) Text(stringResource(R.string.token_hint))
+                    Button({
+                        val value = secret
+                        secret = ""
+                        val name = provider
+                        val address = server.trim()
+                        val username = user
+                        run {
+                            code = withContext(Dispatchers.IO) {
+                                val key = if (token && value.isBlank()) credentials.read(scope).orEmpty() else value
+                                val result = lib.login(name, address, username, key)
+                                if (token) credentials.save(scope, key)
+                                result
+                            }
+                            if (code == null) { notice = context.getString(R.string.connected); refresh() }
+                        }
+                    }) { Text(stringResource(R.string.connect)) }
+                }
+            }
+            if (notice.isNotEmpty()) Text(notice)
+            player.authorization?.let { Text(it.localized()) }
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton({ run { refresh() } }) { Text(stringResource(R.string.refresh)) }
+                TextButton({
+                    run {
+                        player.disconnect()
+                        withContext(Dispatchers.IO) { credentials.clear() }
+                        code = null
+                        notice = ""
+                        catalog = emptyList()
+                        zones = emptyList()
+                    }
+                }) { Text(stringResource(R.string.disconnect_all)) }
+            }
+        }
+        itemsIndexed(zones) { _, zone ->
+            Text(stringResource(R.string.zone_track, zone.name, zone.title, zone.artist))
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                fun send(action: Transport) = run {
+                    withContext(Dispatchers.IO) { lib.control(zone.id, action) }
+                    refresh()
+                }
+                TextButton({ send(Transport.PREVIOUS) }) { Text(stringResource(R.string.previous)) }
+                TextButton({ send(if (zone.playing) Transport.PAUSE else Transport.PLAY) }) {
+                    Text(stringResource(if (zone.playing) R.string.pause else R.string.play))
+                }
+                TextButton({ send(Transport.NEXT) }) { Text(stringResource(R.string.next)) }
+            }
+        }
+        itemsIndexed(catalog) { index, song ->
+            TextButton({ player.chooseTracks(catalog, index); dismiss() }) { Text(song.label()) }
+        }
+    }
+}

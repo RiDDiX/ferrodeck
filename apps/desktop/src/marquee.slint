@@ -1,0 +1,84 @@
+export global TextDirection { pure callback rtl(string) -> bool; }
+
+export global MarqueeTime {
+    in-out property <bool> requested;
+    in-out property <bool> frame;
+}
+
+export component Marquee inherits TouchArea {
+    in property <string> text;
+    in property <color> color;
+    in property <color> background;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <bool> active: true;
+    in property <bool> paused;
+    callback completed();
+    in property <bool> rtl: TextDirection.rtl(text);
+    accessible-role: AccessibleRole.text;
+    accessible-label: text;
+    enabled: active && overflow > 0;
+    min-width: 0px;
+
+    private property <physical-length> pixel: 1px;
+    private property <int> step: ceil(pixel / 1phx);
+    private property <physical-length> excess: line.preferred-width - self.width;
+    private property <int> overflow: max(0, ceil(excess / 1phx));
+    private property <int> offset;
+    private property <int> shift: rtl ? overflow - offset : offset;
+    private property <bool> returning;
+    private property <length> fade: min(12px, self.width * 0.1);
+
+    function reset() {
+        offset = 0;
+        if clock.running { clock.restart(); }
+    }
+    changed text => { reset(); }
+    changed rtl => { reset(); }
+    changed active => { offset = 0; }
+    changed overflow => { offset = min(offset, overflow); }
+
+    private property <bool> ready: self.enabled && self.visible && self.width > 0px && self.height > 0px
+        && !paused && !self.has-hover && !self.pressed;
+    private property <bool> moving: ready && offset > 0 && offset < overflow;
+    private property <bool> frame: MarqueeTime.frame;
+    changed moving => { if moving { MarqueeTime.requested = true; } }
+    changed frame => { if moving { advance(); } }
+    function advance() {
+        if offset == 0 { returning = false; }
+        if offset == overflow { returning = true; }
+        offset = returning ? max(0, offset - step) : min(overflow, offset + step);
+        if offset == 0 { completed(); }
+        if moving { MarqueeTime.requested = true; }
+    }
+
+    // Each line has its own reading delay. Scrolling lines share a clock.
+    clock := Timer {
+        running: root.ready && !root.moving;
+        interval: 1500ms;
+        triggered => { root.advance(); }
+    }
+
+    Rectangle {
+        clip: true;
+        background: root.overflow > 0 ? root.background : transparent;
+        line := Text {
+            accessible-role: none;
+            x: root.rtl && root.overflow == 0 ? parent.width - self.width : -root.shift * 1phx;
+            width: self.preferred-width;
+            text: root.text;
+            color: root.color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            vertical-alignment: center;
+        }
+        if root.shift > 0 : Rectangle {
+            x: 0px; width: root.fade;
+            background: @linear-gradient(90deg, root.background, root.background.with-alpha(0));
+        }
+        if root.shift < root.overflow : Rectangle {
+            x: parent.width - self.width; width: root.fade;
+            background: @linear-gradient(90deg, root.background.with-alpha(0), root.background);
+        }
+    }
+}

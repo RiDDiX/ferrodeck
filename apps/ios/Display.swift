@@ -1,0 +1,40 @@
+import Foundation
+
+enum Display {
+    static func text(_ key: String, _ values: CVarArg...) -> String {
+        let value = NSLocalizedString(key, comment: "")
+        return values.isEmpty ? value : String(format: value, locale: Locale.current, arguments: values)
+    }
+
+    static func time(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return "–:––" }
+        let value = Int(seconds)
+        let minutes = value / 60
+        let hours = minutes / 60
+        let prefix = hours > 0 ? "\(hours):" + String(format: "%02d", minutes % 60) : String(minutes)
+        return prefix + ":" + String(format: "%02d", value % 60)
+    }
+
+    static func meter(_ peak: Float) -> Int {
+        guard peak > 0 else { return 0 }
+        return Int(ceil(min(1, max(0, 1 + 20 * log10(peak) / 48)) * 20))
+    }
+
+    // Whole physical pixels keep text edges sharp.
+    static func step(scale: CGFloat) -> CGFloat { ceil(scale) / scale }
+    static func interval(scale: CGFloat) -> Duration {
+        .milliseconds(30 * step(scale: scale) <= 40 ? 34 : 50)
+    }
+}
+
+extension Display {
+    static func limit(_ mb: UInt64) -> String {
+        if mb == 0 { return text("Disabled") }
+        return mb.isMultiple(of: 1000) ? text("%@ GB", String(mb / 1000)) : text("%@ MB", String(mb))
+    }
+
+    static func cacheSize(_ text: String) -> UInt64? {
+        guard let value = UInt64(text), value > 0, value <= UInt64.max / 1_000_000 else { return nil }
+        return value
+    }
+}

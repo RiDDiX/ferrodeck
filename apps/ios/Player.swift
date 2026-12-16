@@ -1,0 +1,424 @@
+import AVFoundation
+import ImageIO
+import MediaPlayer
+import Observation
+import UIKit
+
+struct Track {
+    var title: String
+    var artist = ""
+    var album = ""
+    var cover: UIImage?
+    var tint: UIColor?
+
+    mutating func artwork(_ data: Data) {
+        guard data.count <= 8 * 1024 * 1024,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 640,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return }
+        cover = UIImage(cgImage: image)
+        let rgb = CGColorSpaceCreateDeviceRGB()
+        let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let sample = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
+                                     space: rgb, bitmapInfo: format),
+              let pixels = sample.data?.assumingMemoryBound(to: UInt8.self) else { return }
+        sample.interpolationQuality = .none
+        sample.draw(image, in: CGRect(x: 0, y: 0, width: 32, height: 32))
+        var red = 0, green = 0, blue = 0, count = 0
+        for offset in stride(from: 0, to: 4096, by: 4) {
+            let alpha = Int(pixels[offset + 3])
+            if alpha < 128 { continue }
+            let r = Int(pixels[offset]) * 255 / alpha
+            let g = Int(pixels[offset + 1]) * 255 / alpha
+            let b = Int(pixels[offset + 2]) * 255 / alpha
+            if max(r, g, b) - min(r, g, b) < 20 { continue }
+            red += r
+            green += g
+            blue += b
+            count += 1
+        }
+        if count > 0 {
+            let total = CGFloat(count * 255)
+            tint = UIColor(red: CGFloat(red) / total, green: CGFloat(green) / total,
+                           blue: CGFloat(blue) / total, alpha: 1)
+        }
+    }
+
+    static func read(_ url: URL) async -> Track {
+        var track = Track(title: url.deletingPathExtension().lastPathComponent)
+        let asset = AVURLAsset(url: url)
+        guard let tags = try? await asset.load(.commonMetadata) else { return track }
+        for item in tags {
+            guard !Task.isCancelled else { break }
+            switch item.commonKey {
+            case .commonKeyTitle:
+                if let title = try? await item.load(.stringValue), !title.isEmpty { track.title = title }
+            case .commonKeyArtist: track.artist = (try? await item.load(.stringValue)) ?? ""
+            case .commonKeyAlbumName: track.album = (try? await item.load(.stringValue)) ?? ""
+            case .commonKeyArtwork:
+                if track.cover == nil, let data = try? await item.load(.dataValue) { track.artwork(data) }
+            default: break
+            }
+        }
+        return track
+    }
+}
+
+actor Store {
+    static let shared = Store()
+    private lazy var result = Result {
+        let files = FileManager.default
+        let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let caches = try files.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        return try MusicLibrary(directory: support.path, cacheDir: caches.path)
+    }
+    func library() throws -> MusicLibrary { try result.get() }
+}
+
+extension MusicTrack {
+    var label: String {
+        [title, artist, String(provider.prefix(while: { $0 != "-" }))].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+extension PlaybackError {
+    var message: String {
+        switch self {
+        case .Audio(let reason):
+            return translateMessage(language: Bundle.main.preferredLocalizations.first ?? "en", message: reason)
+        case .InvalidValue:
+            return Display.text("Invalid value.")
+        case .Unavailable:
+            return Display.text("This action is unavailable.")
+        }
+    }
+}
+
+// Only the current track keeps its security-scoped file access.
+private actor Audio {
+    let core = Playback()
+    private var scopedURL: URL?
+
+    func open(_ item: MusicTrack, url: URL?) async throws -> (PlaybackStatus, [Chapter]) {
+        try core.stop()
+        scopedURL?.stopAccessingSecurityScopedResource()
+        scopedURL = url?.startAccessingSecurityScopedResource() == true ? url : nil
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback)
+            try session.setActive(true)
+            if let url {
+                try core.open(path: url.path)
+                return (try core.status(), [])
+            }
+            let library = try await Store.shared.library()
+            let book = try? library.book(track: item)
+            try core.openStream(library: library, track: item, seconds: book?.resume ?? 0)
+            return (try core.status(), book?.chapters ?? [])
+        } catch {
+            scopedURL?.stopAccessingSecurityScopedResource()
+            scopedURL = nil
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw error
+        }
+    }
+
+    func play(_ value: Bool) throws -> PlaybackStatus {
+        let session = AVAudioSession.sharedInstance()
+        if value {
+            try session.setActive(true)
+            do { try core.play() }
+            catch {
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                throw error
+            }
+        } else {
+            try core.pause()
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        return try core.status()
+    }
+
+    func seek(_ seconds: Double) throws -> PlaybackStatus {
+        try core.seek(seconds: seconds)
+        return try core.status()
+    }
+
+    deinit { scopedURL?.stopAccessingSecurityScopedResource() }
+}
+
+@MainActor @Observable
+final class Player {
+    private let audio = Audio()
+    private var tags: Task<Void, Never>?
+    private var commandsInstalled = false
+    private var pauseRequested = false
+    private(set) var busy = false
+    private(set) var queue: [MusicTrack] = []
+    private(set) var chapters: [Chapter] = []
+    private var selectedFiles: [String: URL] = [:]
+    var current: MusicTrack? {
+        guard queue.indices.contains(index), let track else { return nil }
+        var item = queue[index]
+        item.title = track.title
+        item.artist = track.artist
+        item.album = track.album
+        if duration > 0, duration < Double(UInt32.max) { item.duration = UInt32(duration) }
+        return item
+    }
+    private(set) var index = 0
+    private(set) var track: Track?
+    private(set) var status: PlaybackStatus?
+    var error: String?
+    var deck = false
+    var visible = true
+    var volume: Float = 1
+    var bands = [Float](repeating: 0, count: 10)
+    var preamp: Float = 0
+    var equalizing = true
+    var playing: Bool { status?.playing == true }
+    var duration: Double { status?.durationSeconds ?? 0 }
+    var position: Double { status?.positionSeconds ?? 0 }
+    var format: String {
+        guard let status, queue.indices.contains(index) else { return "" }
+        let item = queue[index]
+        let container = item.provider.isEmpty ? (item.path as NSString).pathExtension.uppercased()
+            : String(item.provider.prefix(while: { $0 != "-" }))
+        let rate = Display.text("%@ kHz", (Double(status.sampleRate) / 1000).formatted())
+        return "\(container)  ·  \(rate)"
+    }
+
+    func load(_ files: [URL]) {
+        guard !busy, !files.isEmpty else { return }
+        selectedFiles.removeAll()
+        loadTracks(files.map { url in
+            selectedFiles[url.path] = url
+            return MusicTrack(provider: "", id: "", path: url.path,
+                              title: url.deletingPathExtension().lastPathComponent, artist: "", album: "", duration: nil)
+        }, start: 0)
+    }
+
+    func loadTracks(_ items: [MusicTrack], start: Int) {
+        guard !busy, items.indices.contains(start) else { return }
+        saveProgress()
+        queue = items
+        track = nil
+        select(start)
+    }
+
+    func rememberFile(_ item: MusicTrack) throws {
+        guard item.provider.isEmpty, let url = selectedFiles[item.path] else { return }
+        let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        UserDefaults.standard.set(bookmark, forKey: "file." + item.path)
+    }
+
+    private func localURL(_ item: MusicTrack) throws -> URL? {
+        guard item.provider.isEmpty else { return nil }
+        if let url = selectedFiles[item.path] { return url }
+        guard let data = UserDefaults.standard.data(forKey: "file." + item.path) else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        var stale = false
+        return try URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
+    }
+
+    func disconnect() async throws {
+        if let current, !current.provider.isEmpty {
+            tags?.cancel()
+            try audio.core.stop()
+            track = nil
+            queue = []
+            status = nil
+            chapters = []
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        let library = try await Store.shared.library()
+        try await Task.detached { try library.disconnect() }.value
+    }
+
+    func saveProgress() {
+        guard let item = current, item.provider.hasPrefix("Audiobookshelf-"), let state = status,
+              let length = state.durationSeconds, length > 0 else { return }
+        let seconds = state.finished && !state.interrupted && !state.deviceFailed ? length : state.positionSeconds
+        Task {
+            do {
+                let library = try await Store.shared.library()
+                try await Task.detached { try library.progress(track: item, seconds: seconds, duration: length) }.value
+            } catch { self.error = Display.text("Couldn’t save your listening position.") }
+        }
+    }
+
+    func select(_ next: Int) {
+        guard !busy, queue.indices.contains(next) else { return }
+        saveProgress()
+        tags?.cancel()
+        chapters = []
+        index = next
+        track = nil
+        status = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        let item = queue[next]
+        let url: URL?
+        do { url = try localURL(item) }
+        catch {
+            try? audio.core.stop()
+            self.error = Display.text("Use Open files to grant access to this file.")
+            return
+        }
+        perform {
+            let (state, chapters) = try await self.audio.open(item, url: url)
+            self.chapters = chapters
+            let initial = Track(title: item.title, artist: item.artist, album: item.album)
+            self.track = initial
+            self.tags = Task {
+                var info = initial
+                if let url { info = await Track.read(url) }
+                else if let library = try? await Store.shared.library() {
+                    let bytes = await Task.detached { try? library.cover(track: item) }.value
+                    if let bytes { info.artwork(bytes) }
+                }
+                guard !Task.isCancelled else { return }
+                self.track = info
+                self.publish()
+            }
+            return state
+        }
+    }
+
+    func pauseForMusic() async throws {
+        guard !busy else { throw PlaybackError.Unavailable }
+        if playing {
+            busy = true
+            defer { busy = false }
+            saveProgress()
+            status = try await audio.play(false)
+            publish()
+        }
+    }
+
+    func play(_ value: Bool) {
+        if busy && !value { pauseRequested = true }
+        guard !busy, value != playing, track != nil else { return }
+        if !value { saveProgress() }
+        perform { try await self.audio.play(value) }
+    }
+
+    func seek(_ seconds: Double) {
+        guard !busy, duration > 0, seconds.isFinite else { return }
+        perform { try await self.audio.seek(min(max(0, seconds), self.duration)) }
+    }
+
+    private func perform(_ operation: @escaping () async throws -> PlaybackStatus) {
+        busy = true
+        Task {
+            do {
+                status = try await operation()
+                if pauseRequested && playing { status = try await audio.play(false) }
+            } catch let issue as PlaybackError {
+                self.error = issue.message
+            } catch {
+                self.error = Display.text("The audio file or output device is unavailable. Try again.")
+            }
+            pauseRequested = false
+            busy = false
+            publish()
+        }
+    }
+
+    func updateEQ() {
+        do {
+            try audio.core.setEq(bands: equalizing ? bands : Array(repeating: 0, count: 10),
+                                 preamp: equalizing ? preamp : 0)
+        } catch { self.error = Display.text("Couldn’t adjust the equalizer.") }
+    }
+
+    func updateVolume() {
+        do { try audio.core.setVolume(volume: volume) }
+        catch { self.error = Display.text("Couldn’t adjust the volume.") }
+    }
+
+    func monitor() async {
+        while playing && !Task.isCancelled {
+            do {
+                try await Task.sleep(for: .milliseconds(visible ? (deck ? 100 : 200) : 1000))
+                guard !busy, playing else { continue }
+                let state = try audio.core.status()
+                status = state
+                guard !state.playing else { continue }
+                if state.interrupted {
+                    error = Display.text("The audio stream was interrupted.")
+                } else if state.deviceFailed {
+                    error = Display.text("Audio device disconnected.")
+                } else if state.finished && queue.indices.contains(index + 1) {
+                    select(index + 1)
+                    return
+                }
+                saveProgress()
+                publish()
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            } catch is CancellationError {
+                return
+            } catch {
+                self.error = Display.text("Playback status unavailable.")
+                play(false)
+                return
+            }
+        }
+    }
+
+    private func publish() {
+        let center = MPRemoteCommandCenter.shared()
+        center.previousTrackCommand.isEnabled = index > 0
+        center.nextTrackCommand.isEnabled = queue.indices.contains(index + 1)
+        center.changePlaybackPositionCommand.isEnabled = duration > 0
+        center.playCommand.isEnabled = track != nil && !playing
+        center.pauseCommand.isEnabled = playing
+        guard let track else { return }
+        var values: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.album,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
+        ]
+        if duration > 0 { values[MPMediaItemPropertyPlaybackDuration] = duration }
+        if let cover = track.cover {
+            values[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = values
+    }
+
+    func installCommands() {
+        guard !commandsInstalled else { return }
+        commandsInstalled = true
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.play(true) }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.play(false) }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in if let self { self.select(self.index - 1) } }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in if let self { self.select(self.index + 1) } }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let seek = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            Task { @MainActor in self?.seek(seek.positionTime) }
+            return .success
+        }
+        publish()
+    }
+}

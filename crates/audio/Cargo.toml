@@ -1,0 +1,16 @@
+[package]
+name = "ferrodeck-audio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ferrodeck-cache = { path = "../cache" }
+cpal = "0.18.2"
+rodio = { version = "0.23", default-features = false, features = [
+    "flac", "mp3", "mp4", "symphonia-alac", "vorbis", "wav",
+] }
+rtrb = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

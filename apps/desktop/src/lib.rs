@@ -1,0 +1,470 @@
+use ferrodeck_providers::{self as providers, SERVICES};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+use slint::{ComponentHandle, LogicalSize, Timer};
+use std::{
+    cell::RefCell,
+    fmt::Write,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::Sender,
+    },
+    thread,
+    time::Duration,
+};
+
+mod collections;
+mod i18n;
+use i18n::tr;
+mod media;
+mod playback;
+mod remote;
+use playback::Command;
+
+slint::include_modules!();
+
+const PRESETS: [(&str, f32, [f32; 10]); 3] = [
+    ("Flat", 0., [0.; 10]),
+    (
+        "Contour",
+        -3.,
+        [3., 6., 3.5, 0., -3., -4.5, -1., 3., 5., 2.],
+    ),
+    (
+        "Presence",
+        -4.,
+        [-6., -3., 0., 2., 4.5, 2., -2., 6., 0., -5.],
+    ),
+];
+
+fn profile(name: &str, preamp: f32, bands: [f32; 10], rate: f64) -> Profile {
+    let mut path = String::new();
+    for x in 0..96 {
+        let hz = 20.0 * 1000_f64.powf(x as f64 / 95.0);
+        let db = ferrodeck_audio::response_db(&bands, hz.min(rate / 2.), rate);
+        let command = if x == 0 { 'M' } else { 'L' };
+        write!(path, "{command}{x} {:.3}", 12.0 - db.clamp(-12., 12.)).unwrap();
+    }
+    Profile {
+        name: name.into(),
+        preamp,
+        bands: bands.into(),
+        curve: path.into(),
+    }
+}
+
+fn bind_eq(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
+    let values = Rc::new(RefCell::new(PRESETS[0]));
+    let weak = ui.as_weak();
+    let update = {
+        let values = values.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let (name, preamp, bands) = *values.borrow();
+            ui.set_profile(profile(name, preamp, bands, ui.get_rate().into()));
+            let _ = tx.send(if ui.get_bypass() {
+                Command::Eq([0.; 10], 0.)
+            } else {
+                Command::Eq(bands, preamp)
+            });
+        }
+    };
+    update();
+    ui.on_preset({
+        let values = values.clone();
+        let update = update.clone();
+        move |i| {
+            if let Some(p) = PRESETS.get(i as usize) {
+                *values.borrow_mut() = *p;
+                update();
+            }
+        }
+    });
+    ui.on_set_bypass({
+        let update = update.clone();
+        move |_| update()
+    });
+    ui.on_refresh_eq({
+        let update = update.clone();
+        move || update()
+    });
+    ui.on_adjust(move |i, value| {
+        let mut eq = values.borrow_mut();
+        eq.0 = "Manual";
+        if i == -1 {
+            eq.1 = value;
+        } else if let Some(band) = eq.2.get_mut(i as usize) {
+            *band = value;
+        }
+        drop(eq);
+        update();
+    });
+}
+
+fn pick_files(ui: &PlayerWindow, tx: &Sender<Command>) {
+    if let Some(paths) = rfd::FileDialog::new()
+        .set_title(tr(ui, "Open music"))
+        .add_filter(
+            tr(ui, "Audio"),
+            &["flac", "mp3", "ogg", "wav", "m4a", "m4b", "mp4", "aac"],
+        )
+        .pick_files()
+        .filter(|v| !v.is_empty())
+    {
+        let _ = tx.send(Command::Files(paths));
+    }
+}
+
+fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
+    let services: Vec<_> = SERVICES
+        .iter()
+        .map(|s| Source {
+            name: s.name.into(),
+            method: if cfg!(feature="spotify") && s.name=="Spotify" { "Connect" } else {s.method}.into(),
+            detail: if cfg!(feature="spotify") && s.name=="Spotify" {
+                "Sign in with your approved client ID and select FerroDeck in Spotify. Redirect URI http://127.0.0.1:43821/spotify."
+            } else {s.detail}.into(),
+            external: s.url.is_some(),
+        })
+        .collect();
+    ui.set_connected(slint::ModelRc::new(slint::VecModel::from(vec![
+        false;
+        services
+            .len()
+    ])));
+    ui.set_services(services.as_slice().into());
+    use slint::Model;
+    let generation = Arc::new(AtomicUsize::new(0));
+    let weak = ui.as_weak();
+    ui.on_external({
+        let weak = weak.clone();
+        move |index| {
+            if let Some(url) = SERVICES.get(index as usize).and_then(|s| {
+                if s.name == "Plex" {
+                    Some("https://plex.tv/link")
+                } else {
+                    s.url
+                }
+            }) {
+                let weak = weak.clone();
+                thread::spawn(move || {
+                    if webbrowser::open(url).is_err() {
+                        let _ = weak.upgrade_in_event_loop(|ui| {
+                            ui.set_message("Could not open the browser.".into())
+                        });
+                    }
+                });
+            }
+        }
+    });
+    ui.on_disconnect({
+        let tx = tx.clone();
+        let weak = weak.clone();
+        let generation = generation.clone();
+        move |i| {
+            let Some(service) = SERVICES.get(i as usize) else {
+                return;
+            };
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_connected().row_data(i as usize) == Some(true) {
+                ui.get_connected().set_row_data(i as usize, false);
+                let _ = tx.send(Command::Disconnect(service.name));
+                return;
+            }
+            if ui.get_pending() != service.name {
+                return;
+            }
+            generation.fetch_add(1, Ordering::Relaxed);
+            ui.set_code("".into());
+            ui.set_pending("".into());
+            ui.set_login_message("".into());
+        }
+    });
+    ui.on_login(move |i, server, user, secret| {
+        let Some(service) = SERVICES.get(i as usize) else {
+            return;
+        };
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if !ui.get_pending().is_empty() || ui.get_connected().row_data(i as usize) == Some(true) {
+            return;
+        }
+        let name = service.name;
+        ui.set_pending(name.into());
+        ui.set_login_message("Connecting…".into());
+        let (weak, tx, generation) = (weak.clone(), tx.clone(), generation.clone());
+        let id = generation.fetch_add(1, Ordering::Relaxed) + 1;
+        thread::spawn(move || {
+            let wait_for_code =
+                |code: &str, poll: &dyn Fn() -> Result<Option<providers::Session>, String>| {
+                    let code = code.to_owned();
+                    let version = generation.clone();
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        if version.load(Ordering::Relaxed) == id {
+                            ui.set_code(code.into());
+                            let label = if name == "Plex" {
+                                "Confirm the PIN at plex.tv/link."
+                            } else {
+                                "Confirm the code in Jellyfin under Quick Connect."
+                            };
+                            ui.set_login_message(label.into());
+                        }
+                    });
+                    loop {
+                        thread::sleep(Duration::from_secs(3));
+                        if generation.load(Ordering::Relaxed) != id {
+                            return Err("Cancelled".into());
+                        }
+                        if let Some(session) = poll()? {
+                            return Ok(session);
+                        }
+                    }
+                };
+            let authorize = || -> Result<providers::Session, String> {
+                match name {
+                    "Navidrome" => providers::navidrome(&server, &secret),
+                    "Airsonic" => providers::airsonic(&server, &user, &secret),
+                    "Emby" => providers::emby(&server, &user, &secret),
+                    "Audiobookshelf" => providers::audiobookshelf(&server, &user, &secret),
+                    "Jellyfin" => {
+                        let challenge = providers::begin(&server)?;
+                        wait_for_code(&challenge.code, &|| challenge.poll())
+                    }
+                    "Plex" => {
+                        let challenge = providers::begin_plex()?;
+                        wait_for_code(&challenge.code, &|| challenge.poll())
+                    }
+                    _ => Err("This source is not available yet.".into()),
+                }
+            };
+            let result = authorize().and_then(|session| match session.tracks() {
+                Ok(tracks) if !tracks.is_empty() => Ok((session, tracks)),
+                other => {
+                    let _ = session.logout();
+                    Err(other
+                        .err()
+                        .unwrap_or_else(|| "No playable tracks found.".into()))
+                }
+            });
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if generation.load(Ordering::Relaxed) != id {
+                    if let Ok((session, _)) = result {
+                        thread::spawn(move || session.logout());
+                    }
+                    return;
+                }
+                ui.set_code("".into());
+                ui.set_pending("".into());
+                match result {
+                    Ok((session, tracks)) => {
+                        ui.get_connected().set_row_data(i as usize, true);
+                        ui.set_login_message("".into());
+                        ui.set_page(1);
+                        let _ = tx.send(Command::Connected(name, session, tracks));
+                    }
+                    Err(error) => ui.set_login_message(error.into()),
+                }
+            });
+        });
+    });
+}
+
+fn filter(
+    titles: slint::ModelRc<slint::SharedString>,
+    term: slint::SharedString,
+) -> slint::ModelRc<ResultRow> {
+    use slint::Model;
+    let query = term.trim().to_lowercase();
+    let rows = titles
+        .iter()
+        .enumerate()
+        .filter(|(_, caption)| query.is_empty() || caption.to_lowercase().contains(&query))
+        .map(|(i, caption)| ResultRow {
+            original: i as i32,
+            caption,
+        })
+        .collect::<Vec<_>>();
+    slint::ModelRc::new(slint::VecModel::from(rows))
+}
+
+#[test]
+fn search_keeps_queue_indices() {
+    use slint::Model;
+    let result = filter(
+        ["Alpha".into(), "Übermorgen".into(), "Gamma".into()].into(),
+        " ÜBER ".into(),
+    );
+    assert_eq!(result.row_count(), 1);
+    assert_eq!(result.row_data(0).unwrap().original, 1);
+}
+
+fn portable_data(exe: &std::path::Path) -> Option<PathBuf> {
+    let name = exe.file_name()?.to_str()?;
+    name.to_ascii_lowercase()
+        .ends_with("-portable.exe")
+        .then(|| exe.with_file_name("FerroDeck-Data"))
+}
+
+#[test]
+fn portable_and_installed_data_are_separate() {
+    let folder = PathBuf::from("Player");
+    assert_eq!(
+        portable_data(&folder.join("ferrodeck-v0.1.2-windows-arm64-Portable.EXE")),
+        Some(folder.join("FerroDeck-Data"))
+    );
+    assert_eq!(portable_data(&folder.join("ferrodeck.exe")), None);
+}
+
+pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
+    let ui = PlayerWindow::new()?;
+    ui.on_filter(filter);
+    let home = std::env::home_dir()
+        .ok_or_else(|| slint::PlatformError::from("Home directory unavailable."))?;
+    let (data, cache_dir) = if cfg!(windows) {
+        let data = std::env::current_exe()
+            .ok()
+            .and_then(|exe| portable_data(&exe))
+            .unwrap_or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join("AppData/Local"))
+                    .join("FerroDeck")
+            });
+        let cache = data.join("Cache");
+        (data, cache)
+    } else if cfg!(target_os = "macos") {
+        (
+            home.join("Library/Application Support/FerroDeck"),
+            home.join("Library/Caches/app.ferrodeck.desktop"),
+        )
+    } else {
+        let xdg = |name, fallback: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home.join(fallback))
+                .join("ferrodeck")
+        };
+        (
+            xdg("XDG_DATA_HOME", ".local/share"),
+            xdg("XDG_CACHE_HOME", ".cache"),
+        )
+    };
+    i18n::bind(&ui, data.join("language"));
+    let cache = ferrodeck_cache::Cache::open(cache_dir).unwrap_or_else(|_| {
+        ui.set_message("Cache unavailable or already in use.".into());
+        Default::default()
+    });
+    let catalog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tx = playback::start(&ui, cache.clone(), catalog.clone());
+    let sender = tx.clone();
+    collections::bind(
+        &ui,
+        data.join("playlists.json"),
+        cache,
+        move || catalog.lock().unwrap().clone(),
+        move |name, tracks, index| {
+            let _ = sender.send(Command::Playlist(name.into(), tracks.to_vec(), index));
+        },
+    );
+    ui.window().on_winit_window_event({
+        let tx = tx.clone();
+        let weak = ui.as_weak();
+        let mut covered = false;
+        move |window, event| {
+            if let WindowEvent::Occluded(value) = event {
+                covered = *value;
+            }
+            if matches!(
+                event,
+                WindowEvent::Occluded(_) | WindowEvent::Resized(_) | WindowEvent::Focused(_)
+            ) {
+                let minimized =
+                    window.with_winit_window(|w| w.is_minimized()).flatten() == Some(true);
+                let visible = !covered && !minimized;
+                if let Some(ui) = weak.upgrade()
+                    && visible != ui.get_visible_window()
+                {
+                    ui.set_visible_window(visible);
+                    let _ = tx.send(Command::Visible(visible));
+                }
+            }
+            EventResult::Propagate
+        }
+    });
+    bind_sources(&ui, tx.clone());
+    remote::bind(&ui);
+    bind_eq(&ui, tx.clone());
+    ui.global::<TextDirection>()
+        .on_rtl(|s| unicode_bidi::get_base_direction(s.as_str()) == unicode_bidi::Direction::Rtl);
+    let weak = ui.as_weak();
+    ui.on_resize(move |width, height| {
+        // Apply the new window limits before passing the physical size to Winit.
+        let weak = weak.clone();
+        Timer::single_shot(Duration::from_millis(1), move || {
+            if let Some(ui) = weak.upgrade() {
+                let window = ui.window();
+                window.set_size(LogicalSize::new(width, height).to_physical(window.scale_factor()));
+            }
+        });
+    });
+    ui.on_open({
+        let tx = tx.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                pick_files(&ui, &tx);
+            }
+        }
+    });
+    ui.on_toggle({
+        let tx = tx.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_titles().row_count() == 0 {
+                    pick_files(&ui, &tx);
+                } else {
+                    let _ = tx.send(Command::Toggle);
+                }
+            }
+        }
+    });
+    use slint::Model;
+    macro_rules! bind {
+        ($callback:ident, $command:ident, $($arg:ident),+) => {
+            ui.$callback({let tx=tx.clone(); move |$($arg),+| { let _=tx.send(Command::$command($($arg),+)); }});
+        }
+    }
+    bind!(on_skip, Skip, delta);
+    bind!(on_seek, Seek, fraction);
+    bind!(on_set_volume, Volume, level);
+    bind!(on_select, Select, index);
+    bind!(on_mode, Mode, shuffled, repeat);
+    bind!(on_deck_changed, Deck, deck);
+    bind!(on_chapter, Chapter, index);
+    ui.on_browse({
+        let tx = tx.clone();
+        move |i| {
+            if let Some(service) = SERVICES.get(i as usize) {
+                let _ = tx.send(Command::Browse(service.name));
+            }
+        }
+    });
+    ui.on_files(move |paths| {
+        let paths = paths.iter().map(|s| PathBuf::from(s.as_str())).collect();
+        let _ = tx.send(Command::Files(paths));
+    });
+    Ok(ui)
+}
+
+#[test]
+fn neutral_curve_spans_the_plot_at_zero_db() {
+    let profile = profile("Flat", 0., [0.; 10], 48000.);
+    assert!(profile.curve.starts_with("M0 12.000"));
+    assert!(profile.curve.ends_with("L95 12.000"));
+    assert_eq!(profile.curve.matches(" 12.000").count(), 96);
+}

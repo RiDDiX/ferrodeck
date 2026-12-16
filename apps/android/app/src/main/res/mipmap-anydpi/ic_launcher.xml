@@ -1,0 +1,14 @@
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background>
+        <shape>
+            <gradient android:angle="270" android:startColor="#32474B"
+                android:centerColor="#152126" android:endColor="#0B1014" />
+        </shape>
+    </background>
+    <foreground>
+        <inset android:drawable="@drawable/ic_deck" android:inset="8%" />
+    </foreground>
+    <monochrome>
+        <inset android:drawable="@drawable/ic_deck" android:inset="8%" />
+    </monochrome>
+</adaptive-icon>

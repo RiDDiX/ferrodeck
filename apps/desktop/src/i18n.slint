@@ -1,0 +1,15 @@
+export global I18n {
+    in property <string> language;
+    in property <int> selection;
+    out property <string> decimal-separator: language == "de" || language == "ru" ? "," : ".";
+    callback choose(int);
+    pure callback lookup(string, string, string) -> string;
+
+    public pure function tr(source: string) -> string {
+        return self.lookup(self.language, source, "");
+    }
+
+    public pure function arg(source: string, value: string) -> string {
+        return self.lookup(self.language, source, value);
+    }
+}

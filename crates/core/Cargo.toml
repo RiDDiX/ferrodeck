@@ -1,0 +1,9 @@
+[package]
+name = "ferrodeck-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fastrand = "2"
+serde_json = "1"

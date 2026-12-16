@@ -1,0 +1,106 @@
+<resources>
+    <string name="decrease" translatable="false">−</string>
+    <string name="increase" translatable="false">+</string>
+    <string name="zone_track" translatable="false">%1$s · %2$s %3$s</string>
+    <string name="app_name" translatable="false">FerroDeck</string>
+    <string name="format_m3u8" translatable="false">M3U8</string>
+    <string name="format_json" translatable="false">JSON</string>
+    <string name="language_en" translatable="false">English</string>
+    <string name="language_de" translatable="false">Deutsch</string>
+    <string name="language_ru" translatable="false">Русский</string>
+    <string name="library">Playlists, sources and cache</string>
+    <string name="open">Open</string>
+    <string name="full_mode">Full</string>
+    <string name="deck_mode">Deck</string>
+    <string name="back">Back</string>
+    <string name="eq">EQ</string>
+    <string name="loading_track">Loading track…</string>
+    <string name="choose_music">Choose music</string>
+    <string name="open_playlists">Open playlists</string>
+    <string name="connect_sources">Connect sources</string>
+    <string name="chapters">Chapters</string>
+    <string name="sound">Sound</string>
+    <string name="volume">Volume</string>
+    <string name="artwork">Cover art</string>
+    <string name="seek_position">Playback position</string>
+    <string name="volume_down">Volume down</string>
+    <string name="volume_up">Volume up</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="previous_track">Previous track</string>
+    <string name="next_track">Next track</string>
+    <string name="previous">Previous</string>
+    <string name="next">Next</string>
+    <string name="equalizer">Equalizer</string>
+    <string name="flat">Flat</string>
+    <string name="equalizer_enabled">Enable equalizer</string>
+    <string name="response">Frequency response</string>
+    <string name="preamp_short">Pre</string>
+    <string name="preamp">Preamp</string>
+    <string name="add_track">Add %1$s</string>
+    <string name="thousands">%1$dk</string>
+    <string name="frequency">%1$d Hz</string>
+    <string name="gain">%1$.1f dB</string>
+    <string name="bitrate">%1$d kbps</string>
+    <string name="unknown_track">Unknown track</string>
+    <string name="playback">Playback</string>
+    <string name="playback_failed">Playback failed.</string>
+    <string name="audio_unavailable">Audio output is unavailable.</string>
+    <string name="file_unavailable">File unavailable.</string>
+    <string name="file_too_large">File exceeds 256 MiB.</string>
+    <string name="file_permission">Select the file with Open to grant access.</string>
+    <string name="progress_failed">Could not save your listening position.</string>
+    <string name="stream_interrupted">Audio stream interrupted.</string>
+    <string name="output_interrupted">Audio output interrupted.</string>
+    <string name="login_failed">Sign-in failed or expired.</string>
+    <string name="service_connected">Connected to %1$s.</string>
+    <string name="operation_failed">Could not complete the operation. Check your account and file.</string>
+    <string name="sources">Sources</string>
+    <string name="playlists">Playlists</string>
+    <string name="cache">Cache</string>
+    <string name="done">Done</string>
+    <string name="cache_title">Offline and streaming cache</string>
+    <string name="cache_used">%1$.2f MB used · Audio %2$.2f MB · Covers %3$.2f MB</string>
+    <string name="disabled">Disabled</string>
+    <string name="size_mb">%1$d MB</string>
+    <string name="size_gb">%1$d GB</string>
+    <string name="custom_size">Custom limit in MB</string>
+    <string name="apply">Apply</string>
+    <string name="automatic_cache">Automatically cache tracks I listen to</string>
+    <string name="clear_cache">Clear cache</string>
+    <string name="confirm_clear">Delete all cached audio and cover art?</string>
+    <string name="cancel">Cancel</string>
+    <string name="delete">Delete</string>
+    <string name="playlist_name">Playlist name</string>
+    <string name="create">Create</string>
+    <string name="rename">Rename</string>
+    <string name="playlist_up">Move playlist up</string>
+    <string name="playlist_down">Move playlist down</string>
+    <string name="import_list">Import</string>
+    <string name="export_list">Export</string>
+    <string name="up">Up</string>
+    <string name="down">Down</string>
+    <string name="remove">Remove</string>
+    <string name="confirm_delete">Delete “%1$s”?</string>
+    <string name="service">Service · %1$s</string>
+    <string name="no_native_login">Native sign-in is not configured for this build.</string>
+    <string name="login_only">Connect your account. Playback is unavailable in this build.</string>
+    <string name="sign_in">Sign in</string>
+    <string name="confirm_code">Confirm code %1$s in %2$s.</string>
+    <string name="open_plex">Open Plex</string>
+    <string name="connected">Connected</string>
+    <string name="pending">Awaiting approval.</string>
+    <string name="check_approval">Check approval</string>
+    <string name="roon_hint">Enter a private IP address and port, then approve the extension in Roon.</string>
+    <string name="volumio_hint">Use HTTP only on a trusted local network.</string>
+    <string name="server_address">Server address</string>
+    <string name="username">Username</string>
+    <string name="api_key">API key or token</string>
+    <string name="password">Password</string>
+    <string name="token_hint">Your key is stored encrypted. Leave this field blank to sign in again.</string>
+    <string name="connect">Connect</string>
+    <string name="refresh">Refresh</string>
+    <string name="disconnect_all">Disconnect all and delete keys</string>
+    <string name="language">Language</string>
+    <string name="system_language">System default</string>
+</resources>

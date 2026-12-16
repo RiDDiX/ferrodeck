@@ -1,0 +1,199 @@
+export global Theme {
+    in-out property <bool> light;
+    out property <color> base: light ? #f3f5f6 : #10151b;
+    out property <color> panel: light ? #fff : #19212a;
+    out property <color> glass: light ? #ffffffd6 : #202a35cc;
+    out property <color> shine: light ? #ffffffa6 : #ffffff29;
+    out property <color> hover: light ? #e9edef : #29343f;
+    out property <color> line: light ? #cbd3d7 : #343c42;
+    out property <color> rail: light ? #68737b : #89949c;
+    out property <color> text: light ? #14191c : #f1f4f5;
+    out property <color> dim: light ? #465158 : #b4bec4;
+    out property <color> accent: light ? #00695e : #62d2c1;
+    out property <color> on-accent: light ? #fff : #06211d;
+    out property <color> display: #06090a;
+    out property <color> display-text: #e3f5f1;
+    out property <color> display-dim: #9db3ae;
+    out property <color> segment: #1b2625;
+    public pure function hair(pixel: physical-length) -> physical-length { return max(1, floor(pixel / 1phx)) * 1phx; }
+}
+
+export component LightEdge inherits Rectangle {
+    in property <length> inset: 0px;
+    y: 0px; height: 1phx;
+    Rectangle {
+        x: root.inset; width: parent.width - 2 * root.inset;
+        background: Theme.shine;
+    }
+}
+
+export component Mono inherits Text {
+    font-family: "B612 Mono";
+    font-size: 11px;
+    color: Theme.dim;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
+export component Icon inherits Path {
+    in property <color> ink: Theme.text;
+    in property <bool> solid;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: solid ? ink : transparent;
+    stroke: solid ? transparent : ink;
+    stroke-width: solid ? 0px : self.width * 1.75 / 24;
+}
+
+export component Action inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <color> ink: Theme.text;
+    in property <length> size: 20px;
+    in property <bool> solid;
+    in property <bool> primary;
+    callback clicked;
+    width: primary ? 40px : 28px;
+    height: 32px;
+    border-radius: primary ? 10px : 6px;
+    background: primary ? Theme.accent : touch.has-hover ? Theme.hover : transparent;
+    border-color: primary ? Theme.on-accent : Theme.accent;
+    border-width: keys.has-focus ? 2px : 0px;
+    forward-focus: keys;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    Icon {
+        width: root.size;
+        height: root.size;
+        x: round((parent.width - self.width) / 2 / 1phx) * 1phx;
+        y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+        commands: root.icon;
+        ink: root.primary ? Theme.on-accent : root.ink;
+        solid: root.solid;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    keys := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component Button inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> primary;
+    callback clicked;
+    height: 32px;
+    in property <bool> compact;
+    min-width: caption.preferred-width + (compact ? 8px : 20px);
+    border-radius: 7px;
+    border-color: Theme.accent;
+    border-width: focus.has-focus ? 2px : 0px;
+    background: primary ? Theme.accent : selected ? (Theme.light ? #cdebe6 : #16423c)
+        : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: focus;
+    caption := Text {
+        text: root.label;
+        font-size: 13px;
+        font-weight: 600;
+        color: root.primary ? Theme.on-accent : root.selected ? Theme.accent : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    focus := FocusScope {
+        width: 0px;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == Key.Space { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+}
+
+export component Rail inherits Rectangle {
+    in property <float> value;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback change(float);
+    height: 28px;
+    accessible-role: slider;
+    accessible-label: label;
+    accessible-value: "\{round(value * 100)} %";
+    accessible-action-increment => { if enabled { change(min(1, value + 0.05)); } }
+    accessible-action-decrement => { if enabled { change(max(0, value - 0.05)); } }
+    forward-focus: keys;
+    private property <float> position: clamp(touch.pressed ? touch.mouse-x / self.width : value, 0, 1);
+    Rectangle {
+        height: 4px; background: Theme.rail;
+        Rectangle { x: 0px; width: root.position * parent.width; background: Theme.accent; }
+        if root.enabled && (touch.has-hover || keys.has-focus) : Rectangle {
+            x: root.position * (parent.width - self.width);
+            width: 10px; height: 10px; border-radius: 5px;
+            background: Theme.accent;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
+                root.change(clamp(self.mouse-x / self.width, 0, 1));
+            }
+        }
+    }
+    keys := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.RightArrow { root.change(min(1, root.value + 0.05)); return accept; }
+            if ev.text == Key.LeftArrow { root.change(max(0, root.value - 0.05)); return accept; }
+            return reject;
+        }
+    }
+}
+
+export component Artwork inherits Rectangle {
+    clip: true;
+    in property <image> cover;
+    background: #192a2c;
+    if root.cover.width > 0 : Image {
+        width: parent.width; height: parent.height;
+        source: root.cover;
+        image-fit: ImageFit.cover;
+    }
+    if root.cover.width == 0 : Rectangle {
+        width: parent.width * 0.82;
+        height: self.width * 0.64;
+        background: #a4d5ce;
+        border-radius: self.width * 0.035;
+        Rectangle {
+            y: parent.height * 0.08; width: 90%; height: 70%; background: #223b3c;
+            for i in 3 : Rectangle {
+                y: (0.08 + i * 0.085) * parent.height; height: parent.height * 0.05;
+                background: [#62d2c1, #efb671, #e1765b][i];
+            }
+            Rectangle {
+                y: parent.height * 0.39; width: 74%; height: 48%;
+                background: #0e1618; border-radius: self.height / 2;
+                for i in 2 : Rectangle {
+                    width: parent.height * 0.7; height: self.width;
+                    x: parent.height * 0.15 + i * (parent.width - parent.height);
+                    border-radius: self.width / 2; background: #e3f5f1;
+                    Rectangle { width: 52%; height: self.width; border-radius: self.width / 2; background: #334343; }
+                }
+            }
+        }
+        Rectangle { y: parent.height * 0.86; width: 56%; height: 14%; background: #48716f; }
+    }
+    Rectangle { border-width: Theme.hair(1px); border-color: Theme.line; }
+}

@@ -1,0 +1,343 @@
+import { I18n } from "i18n.slint";
+import { LineEdit, ListView, ComboBox, CheckBox } from "std-widgets.slint";
+import { Theme, LightEdge, Button, Action, Icon, Mono } from "controls.slint";
+
+export enum CollectionAction {
+    select, create-list, rename, delete-list, add, remove, reorder, play, import-file, export-file
+}
+
+export global CollectionState {
+    in property <[string]> names;
+    in property <[string]> tracks;
+    in property <[string]> sources;
+    in property <int> selected: -1;
+    in property <string> error;
+    callback edit(CollectionAction, int, int, string) -> bool;
+
+    in property <[string]> limits;
+    in property <int> preset;
+    in property <string> custom;
+    in property <bool> automatic;
+    in property <string> usage;
+    in property <string> details;
+    in property <float> used;
+    callback refresh;
+    callback configure(int, string, bool);
+    callback clear;
+}
+
+component Heading inherits Text {
+    font-size: 17px; font-weight: 600; color: Theme.text;
+    vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+}
+
+component Hint inherits Text {
+    color: Theme.dim; font-size: 13px;
+    wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
+}
+
+component CacheSettings inherits FocusScope {
+    in property <bool> active;
+    changed confirm => { root.focus(); }
+    key-pressed(ev) => {
+        if ev.text == Key.Escape && root.confirm {
+            root.confirm = false;
+            return accept;
+        }
+        return reject;
+    }
+    private property <bool> confirm;
+    private property <bool> disable;
+    init => { CollectionState.refresh(); }
+    Timer { interval: 1s; running: root.active && !root.confirm; triggered => { CollectionState.refresh(); } }
+    VerticalLayout {
+        visible: !root.confirm;
+        width: min(460px, parent.width - 24px);
+        alignment: center; spacing: 8px;
+        Heading { height: 24px; text: I18n.tr("Offline and streaming cache"); }
+        HorizontalLayout {
+            height: 32px; spacing: 8px;
+            limit := ComboBox {
+                model: CollectionState.limits; current-index: CollectionState.preset;
+                accessible-label: I18n.tr("Maximum cache size");
+            }
+            custom := LineEdit {
+                visible: limit.current-index == CollectionState.limits.length - 1;
+                width: self.visible ? min(130px, parent.width * 0.4) : 0px;
+                input-type: number; placeholder-text: I18n.tr("MB");
+                text: CollectionState.custom; accessible-label: I18n.tr("Custom size in MB");
+            }
+        }
+        automatic := CheckBox {
+            text: I18n.tr("Cache tracks as you listen"); font-size: 13px;
+            checked: CollectionState.automatic;
+            enabled: limit.current-index != 0;
+        }
+        Rectangle { height: 4px; background: Theme.rail;
+            Rectangle { x: 0px; width: CollectionState.used * parent.width; background: Theme.accent; }
+        }
+        Mono { height: 18px; text: CollectionState.usage; color: Theme.text; }
+        Mono { height: 16px; text: CollectionState.details; }
+        HorizontalLayout {
+            alignment: space-between; height: 32px;
+            Button { label: I18n.tr("Clear cache"); selected: true; clicked => { root.disable = false; root.confirm = true; } }
+            Button {
+                label: I18n.tr("Apply"); primary: true;
+                clicked => {
+                    if limit.current-index == 0 && CollectionState.preset != 0 {
+                        root.disable = true;
+                        root.confirm = true;
+                    } else {
+                        CollectionState.configure(limit.current-index, custom.text, automatic.checked);
+                        root.focus();
+                    }
+                }
+            }
+        }
+    }
+    if root.confirm : VerticalLayout {
+        alignment: center; padding: 16px; spacing: 16px;
+        Heading {
+            height: 28px; horizontal-alignment: center;
+            text: root.disable ? I18n.tr("Disable and clear the cache?") : I18n.tr("Clear the cache?");
+        }
+        Hint { text: I18n.tr("Cached audio and covers will be deleted. Playlists and original files will be kept."); }
+        HorizontalLayout {
+            alignment: center; spacing: 8px;
+            Button { label: I18n.tr("Cancel"); clicked => { root.confirm = false; } }
+            Button {
+                label: root.disable ? I18n.tr("Disable") : I18n.tr("Clear cache"); selected: true;
+                clicked => {
+                    if root.disable { CollectionState.configure(0, "", automatic.checked); }
+                    else { CollectionState.clear(); }
+                    root.confirm = false;
+                }
+            }
+        }
+    }
+}
+
+enum Dialog { none, create-list, rename, delete-list, export-file }
+
+component Playlists inherits FocusScope {
+    changed dialog => { if root.dialog == Dialog.none { root.focus(); } }
+    key-pressed(ev) => {
+        if ev.text == Key.Escape && root.dialog != Dialog.none {
+            root.dialog = Dialog.none;
+            return accept;
+        }
+        if ev.text == Key.Escape && root.adding {
+            root.adding = false;
+            return accept;
+        }
+        return reject;
+    }
+    in property <[string]> titles;
+    in property <int> current;
+    private property <bool> overview: CollectionState.selected < 0;
+    private property <bool> adding;
+    private property <string> name: overview ? "" : CollectionState.names[CollectionState.selected];
+    private property <[string]> rows: overview ? CollectionState.names : adding ? titles : CollectionState.tracks;
+    private property <Dialog> dialog;
+    private property <int> dragging: -1;
+    private property <int> target: -1;
+    private property <bool> compact: self.width < 460px;
+
+    function submit(name: string) {
+        if CollectionState.edit(dialog == Dialog.create-list ? CollectionAction.create-list
+            : dialog == Dialog.rename ? CollectionAction.rename : CollectionAction.delete-list, 0, 0, name) {
+            dialog = Dialog.none;
+        }
+    }
+
+    function choose(i: int) {
+        if overview { CollectionState.edit(CollectionAction.select, i, 0, ""); }
+        else if adding { CollectionState.edit(CollectionAction.add, i, 0, ""); }
+        else { CollectionState.edit(CollectionAction.play, i, 0, ""); }
+    }
+
+    if root.dialog == Dialog.none : VerticalLayout {
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            height: 32px; spacing: 4px;
+            if !root.overview : Action {
+                label: root.adding ? I18n.tr("Back to playlist") : I18n.tr("All playlists");
+                icon: "M14 5 L7 12 L14 19";
+                clicked => {
+                    if root.adding { root.adding = false; }
+                    else { CollectionState.edit(CollectionAction.select, -1, 0, ""); }
+                }
+            }
+            Heading { text: root.overview ? I18n.tr("My playlists") : root.adding ? (root.compact ? I18n.tr("Add tracks") : I18n.tr("Add from queue")) : root.name; }
+            if root.overview : Button {
+                label: I18n.tr("Import"); selected: true;
+                clicked => { CollectionState.edit(CollectionAction.import-file, 0, 0, ""); }
+            }
+            if root.overview : Button {
+                label: root.compact ? I18n.tr("New") : I18n.tr("New playlist"); primary: true;
+                clicked => { root.dialog = Dialog.create-list; }
+            }
+            if !root.overview && !root.adding : Button {
+                label: I18n.tr("Export"); selected: true;
+                clicked => { root.dialog = Dialog.export-file; }
+            }
+            if !root.overview && !root.adding : Action {
+                label: I18n.tr("Rename playlist"); icon: "M4 16 L16 4 Q18 2 21 6 L8 19 L3 21 Z M14 6 L18 10";
+                clicked => { root.dialog = Dialog.rename; }
+            }
+            if !root.overview && !root.adding : Action {
+                label: I18n.tr("Delete playlist"); icon: "M3 6 H21 M9 6 V3 H15 V6 M6 6 L7 21 H17 L18 6 M10 10 V17 M14 10 V17";
+                clicked => { root.dialog = Dialog.delete-list; }
+            }
+        }
+        Rectangle { height: 1phx; background: Theme.line; }
+        if root.rows.length == 0 : Hint {
+            vertical-stretch: 1;
+            text: root.overview ? I18n.tr("Create a playlist or import an M3U8 or JSON file.")
+                : root.titles.length == 0 ? I18n.tr("Open files or connect a source to add tracks.")
+                : I18n.tr("This playlist is empty.");
+        }
+        if root.rows.length > 0 : ListView {
+            vertical-stretch: 1;
+            private property <bool> overview: root.overview;
+            private property <bool> adding: root.adding;
+            changed overview => { self.content-y = 0px; }
+            changed adding => { self.content-y = 0px; }
+            for row[i] in root.rows : Rectangle {
+                height: 44px;
+                background: root.dragging == i || caption.has-hover ? Theme.hover : transparent;
+                if root.target == i && root.dragging != i : Rectangle {
+                    y: root.dragging < i ? parent.height - 2px : 0px;
+                    height: 2px; background: Theme.accent;
+                }
+                HorizontalLayout {
+                    spacing: 4px; padding-top: 6px; padding-bottom: 6px;
+                    if !root.adding : Rectangle {
+                        width: 24px;
+                        Icon {
+                            width: 18px; height: 18px; ink: Theme.dim;
+                            commands: "M7 6 H17 M7 12 H17 M7 18 H17";
+                        }
+                        TouchArea {
+                            mouse-cursor: move;
+                            moved => {
+                                if self.pressed {
+                                    root.target = clamp(i + round((self.mouse-y - self.pressed-y) / 44px), 0, root.rows.length - 1);
+                                }
+                            }
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                    root.dragging = i; root.target = i;
+                                }
+                                if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                                    if event.kind == PointerEventKind.up && root.dragging == i && i != root.target {
+                                        CollectionState.edit(CollectionAction.reorder, i, root.target, "");
+                                    }
+                                    root.dragging = -1; root.target = -1;
+                                }
+                            }
+                        }
+                    }
+                    caption := TouchArea {
+                        horizontal-stretch: 1; mouse-cursor: pointer;
+                        clicked => { root.choose(i); }
+                        private property <bool> detail: !root.overview && !root.adding;
+                        Text {
+                            x: 0px; y: 0px; width: parent.width; height: parent.detail ? 18px : parent.height;
+                            text: row; color: Theme.text; font-size: 14px;
+                            vertical-alignment: center; overflow: elide;
+                        }
+                        if self.detail : Text {
+                            x: 0px; y: 18px; width: parent.width; height: 14px;
+                            text: I18n.tr(CollectionState.sources[i]); color: Theme.dim; font-size: 11px;
+                            vertical-alignment: center; overflow: elide;
+                        }
+                    }
+                    Action {
+                        label: (root.overview ? I18n.tr("Open") : root.adding ? I18n.tr("Add") : I18n.tr("Play")) + " " + row;
+                        ink: Theme.accent; solid: !root.adding && !root.overview;
+                        icon: root.overview ? "M8 5 L15 12 L8 19" : root.adding ? "M4 12 H20 M12 4 V20" : "M6 3 L21 12 L6 21 Z";
+                        clicked => { root.choose(i); }
+                    }
+                    if !root.adding : Action {
+                        label: I18n.tr("Move up") + " " + row; icon: "M5 15 L12 8 L19 15";
+                        ink: i > 0 ? Theme.text : Theme.rail;
+                        clicked => { if i > 0 { CollectionState.edit(CollectionAction.reorder, i, i - 1, ""); } }
+                    }
+                    if !root.adding : Action {
+                        label: I18n.tr("Move down") + " " + row; icon: "M5 9 L12 16 L19 9";
+                        ink: i + 1 < root.rows.length ? Theme.text : Theme.rail;
+                        clicked => { if i + 1 < root.rows.length { CollectionState.edit(CollectionAction.reorder, i, i + 1, ""); } }
+                    }
+                    if !root.overview && !root.adding : Action {
+                        label: I18n.tr("Remove track") + " " + row; icon: "M5 12 H19";
+                        clicked => { CollectionState.edit(CollectionAction.remove, i, 0, ""); }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 32px; spacing: 6px;
+            Mono {
+                text: root.overview ? I18n.arg("Playlists: %1", root.rows.length) : I18n.arg("Tracks: %1", CollectionState.tracks.length);
+                horizontal-alignment: left; horizontal-stretch: 1;
+            }
+            if !root.adding && !root.overview && root.current >= 0 : Button {
+                label: root.compact ? I18n.tr("+ Current") : I18n.tr("Add current track"); selected: true;
+                clicked => { CollectionState.edit(CollectionAction.add, root.current, 0, ""); }
+            }
+            if !root.overview && (root.adding || root.titles.length > 0) : Button {
+                label: root.adding ? I18n.tr("Done") : I18n.tr("Add tracks"); primary: true;
+                clicked => { root.adding = !root.adding; }
+            }
+        }
+    }
+    if root.dialog != Dialog.none : VerticalLayout {
+        width: min(420px, parent.width - 24px);
+        alignment: center; spacing: 12px;
+        Heading {
+            text: root.dialog == Dialog.create-list ? I18n.tr("New playlist") : root.dialog == Dialog.rename ? I18n.tr("Rename playlist")
+                : root.dialog == Dialog.delete-list ? I18n.tr("Delete playlist?") : I18n.tr("Export playlist");
+            horizontal-alignment: center; height: 30px;
+        }
+        entry := LineEdit {
+            visible: root.dialog == Dialog.create-list || root.dialog == Dialog.rename;
+            height: self.visible ? 34px : 0px;
+            text: root.dialog == Dialog.rename ? root.name : "";
+            placeholder-text: I18n.tr("Name"); accessible-label: I18n.tr("Playlist name");
+            init => { if self.visible { self.focus(); } }
+            accepted(value) => { root.submit(value); }
+        }
+        if root.dialog == Dialog.delete-list : Hint { max-height: 80px; overflow: elide; text: I18n.arg("Delete “%1”? The tracks will be kept.", root.name); }
+        if root.dialog == Dialog.export-file : Hint { text: I18n.tr("M3U8 stores file paths and track details. JSON also includes source identifiers."); }
+        HorizontalLayout {
+            alignment: center; spacing: 8px;
+            Button { label: I18n.tr("Cancel"); clicked => { root.dialog = Dialog.none; } }
+            if root.dialog == Dialog.export-file : Button {
+                label: "M3U8"; selected: true;
+                clicked => { if CollectionState.edit(CollectionAction.export-file, 0, 0, "") { root.dialog = Dialog.none; } }
+            }
+            if root.dialog == Dialog.export-file : Button {
+                label: "JSON"; selected: true;
+                clicked => { if CollectionState.edit(CollectionAction.export-file, 1, 0, "") { root.dialog = Dialog.none; } }
+            }
+            if root.dialog != Dialog.export-file : Button {
+                label: root.dialog == Dialog.delete-list ? I18n.tr("Delete") : I18n.tr("Save"); primary: true;
+                clicked => { root.submit(entry.text); }
+            }
+        }
+    }
+}
+
+export component Collections inherits Rectangle {
+    in property <bool> settings;
+    in property <bool> active: true;
+    in property <[string]> titles;
+    in property <int> current;
+    background: Theme.glass;
+    border-radius: 10px;
+    LightEdge { inset: 10px; }
+    if root.settings : CacheSettings { active: root.active; }
+    if !root.settings && CollectionState.error != "" : Hint { text: I18n.tr("Playlists unavailable.") + " " + I18n.tr(CollectionState.error); }
+    if !root.settings && CollectionState.error == "" : Playlists { titles: root.titles; current: root.current; }
+}

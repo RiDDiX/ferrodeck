@@ -1,0 +1,218 @@
+import { I18n } from "i18n.slint";
+import { ListView, LineEdit, ComboBox } from "std-widgets.slint";
+import { LightEdge, Theme, Button, Artwork, Mono } from "controls.slint";
+import { Marquee } from "marquee.slint";
+
+export struct ResultRow {
+    original: int,
+    caption: string,
+}
+
+export struct NowPlaying {
+    title: string,
+    artist: string,
+    album: string,
+    tags: string,
+    format: string,
+    source: string,
+    cover: image,
+    tint: color,
+}
+
+export component Library inherits Rectangle {
+    in property <NowPlaying> track;
+    in property <[string]> chapters;
+    in-out property <int> chapter-index;
+    callback chapter(int);
+    in property <[string]> titles;
+    in property <int> current;
+    in property <bool> show-list;
+    in property <bool> active;
+    in property <string> source;
+    pure callback filter([string], string) -> [ResultRow];
+    private property <string> query;
+    private property <[ResultRow]> rows: filter(titles, show-list ? query : "");
+    changed show-list => { query = ""; }
+    changed titles => { query = ""; }
+    callback select(int);
+    callback open;
+    callback sources;
+    private property <bool> split: !root.show-list && self.width >= 684px && self.titles.length > 0;
+    private property <bool> list: split || (show-list && self.titles.length > 0);
+    private property <length> panel: split ? clamp(self.width * 0.43, 320px, 480px) : self.width;
+    if root.split || !root.list : details := Rectangle {
+        x: 0px;
+        width: parent.width - (root.split ? root.panel + 24px : 0px);
+        background: Theme.glass;
+        border-radius: 8px;
+        LightEdge { inset: 8px; }
+        private property <bool> empty: root.track.title == "";
+        private property <bool> alternate: root.split && title.enabled && artist.enabled && tags.enabled;
+        private property <bool> reading-tags;
+        changed alternate => { reading-tags = false; }
+        private property <length> side: min(self.width - 24px, 420px, max(104px, self.height - (empty ? 156px : 146px) - (root.chapters.length > 0 ? 40px : 0px)));
+        VerticalLayout {
+            width: root.split ? min(details.width, max(320px, details.side)) : details.width - 24px;
+            x: (details.width - self.width) / 2;
+            alignment: center; spacing: 4px;
+            HorizontalLayout {
+                alignment: center; height: details.side;
+                Artwork { width: self.height; cover: root.track.cover; }
+            }
+            Rectangle { height: 6px; }
+            if details.empty : Text {
+                text: root.titles.length > 0 ? I18n.tr("Select a track") : I18n.tr("Your music");
+                color: Theme.text; font-size: 22px; font-weight: 600;
+                horizontal-alignment: center; height: 32px;
+            }
+            if details.empty : Text {
+                text: root.titles.length > 0 ? root.source : I18n.tr("Play music from this device or a server");
+                color: Theme.dim; font-size: 13px;
+                horizontal-alignment: center; height: 22px;
+            }
+            if details.empty : HorizontalLayout {
+                alignment: center; spacing: 8px; height: 36px;
+                Button { label: I18n.tr("Open files"); primary: true; clicked => { root.open(); } }
+                Button { label: I18n.tr("Sources"); selected: true; clicked => { root.sources(); } }
+            }
+            title := Marquee {
+                visible: !details.empty;
+                height: self.visible ? 30px : 0px; text: root.track.title; active: root.active;
+                font-size: 22px; font-weight: 600; color: Theme.text; background: Theme.panel;
+                changed text => { details.reading-tags = false; }
+            }
+            artist := Marquee {
+                visible: !details.empty;
+                height: self.visible ? 21px : 0px; text: root.track.artist + (root.track.artist != "" && root.track.album != "" ? "  ·  " : "") + root.track.album;
+                active: root.active; color: Theme.dim; background: Theme.panel;
+                paused: details.alternate && details.reading-tags;
+                completed => { if details.alternate { details.reading-tags = true; } }
+            }
+            tags := Marquee {
+                visible: !details.empty && root.track.tags != "";
+                height: self.visible ? 18px : 0px; text: root.track.tags; active: root.active;
+                font-size: 12px; color: Theme.dim; background: Theme.panel;
+                paused: details.alternate && !details.reading-tags;
+                completed => { details.reading-tags = false; }
+            }
+            if root.chapters.length > 0 : ComboBox {
+                model: root.chapters;
+                current-index <=> root.chapter-index;
+                height: 34px; accessible-label: I18n.tr("Chapters");
+                selected(value) => { root.chapter(self.current-index); }
+            }
+            if !details.empty : Mono {
+                text: root.split ? root.track.format : I18n.tr(root.track.source) + "\n" + root.track.format;
+                color: Theme.accent; horizontal-alignment: left;
+                wrap: word-wrap; height: 32px;
+            }
+        }
+    }
+    if root.list : Rectangle {
+        x: parent.width - self.width; width: root.panel;
+        background: Theme.glass; border-radius: 8px;
+        LightEdge { inset: 8px; }
+        HorizontalLayout {
+            y: 0px; height: 48px; padding-left: 16px; padding-right: 16px; spacing: 8px;
+            heading := Marquee {
+                text: root.source; active: root.active; color: Theme.text; background: Theme.panel;
+                font-size: 15px; font-weight: 600; horizontal-stretch: 1;
+            }
+            if root.show-list : LineEdit {
+                y: 8px; height: 32px; width: min(320px, parent.width * 0.36);
+                text <=> root.query;
+                placeholder-text: I18n.tr("Search"); accessible-label: I18n.tr("Search this list");
+            }
+            Mono { width: max(30px, self.preferred-width); text: "\{root.rows.length}"; horizontal-alignment: right; }
+        }
+        if root.rows.length == 0 : Text {
+            text: I18n.tr("No results"); horizontal-alignment: center; vertical-alignment: center;
+            color: Theme.dim; font-size: 14px;
+        }
+        settle := Timer {
+            interval: 500ms; running: false;
+            triggered => { self.running = false; }
+        }
+        queue := ListView {
+            y: 48px; height: max(1px, parent.height - self.y);
+
+            // Only visible rows with overflowing text compete for a slot.
+            private property <int> first: -1;
+            private property <int> second: -1;
+            private property <int> keep: -1;
+            private property <int> cursor: -1;
+            private property <int> round;
+            private property <bool> single: root.split || heading.enabled;
+            private property <[ResultRow]> items: root.rows;
+            changed items => { self.content-y = 0px; clear(); }
+            changed single => { clear(); }
+            // Resume after the last completed row and wrap at the end.
+            pure function earlier(i: int, j: int) -> bool {
+                return j < 0 || ((i > cursor) == (j > cursor) ? i < j : i > cursor);
+            }
+            function offer(i: int) {
+                if i == first || i == second { return; }
+                if first < 0 || (first != keep && earlier(i, first)) {
+                    if !single { second = first; }
+                    first = i;
+                } else if !single && earlier(i, second) {
+                    second = i;
+                }
+            }
+            function release(i: int) {
+                if i != first && i != second { return; }
+                // Let another scrolling title finish its pass.
+                keep = i == first ? second : first;
+                first = keep;
+                second = -1;
+                cursor = i;
+                round += 1;
+            }
+            function clear() {
+                first = -1; second = -1; keep = -1; cursor = -1;
+                round += 1;
+            }
+            changed visible-height => { clear(); }
+            changed content-y => {
+                clear();
+                settle.running = true;
+                settle.restart();
+            }
+            for row[i] in queue.items : Rectangle {
+                height: 44px;
+                private property <bool> eligible: caption.enabled && !settle.running
+                    && !touch.has-hover && !touch.pressed && !focus.has-focus
+                    && self.y + queue.content-y < queue.visible-height
+                    && self.y + self.height + queue.content-y > 0px;
+                private property <int> ticket: eligible ? queue.round : -1;
+                init => { if eligible { queue.offer(i); } }
+                changed ticket => {
+                    if eligible { queue.offer(i); } else { queue.release(i); }
+                }
+                background: row.original == root.current || touch.has-hover ? Theme.hover : transparent;
+                accessible-role: button;
+                accessible-label: row.caption;
+                accessible-action-default => { root.select(row.original); }
+                if root.current == row.original : Rectangle { x: 0px; width: 3px; background: Theme.accent; }
+                Mono { x: 4px; width: 38px; text: "\{row.original + 1}"; color: root.current == row.original ? Theme.accent : Theme.dim; }
+                caption := Marquee {
+                    x: 44px; width: parent.width - 56px;
+                    background: row.original == root.current || touch.has-hover ? Theme.hover : Theme.panel; color: row.original == root.current ? Theme.accent : Theme.text;
+                    text: row.caption;
+                    active: root.active;
+                    paused: !parent.eligible || (queue.first != i && queue.second != i);
+                    completed => { queue.release(i); }
+                }
+                touch := TouchArea { clicked => { root.select(row.original); } mouse-cursor: pointer; }
+                focus := FocusScope {
+                    width: 0px;
+                    key-pressed(ev) => {
+                        if ev.text == Key.Return || ev.text == Key.Space { root.select(row.original); return accept; }
+                        return reject;
+                    }
+                }
+                if focus.has-focus : Rectangle { border-width: 2px; border-color: Theme.accent; }
+            }
+        }
+    }
+}
