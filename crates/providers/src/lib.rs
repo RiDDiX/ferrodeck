@@ -1,6 +1,9 @@
 //! Blocking requests for the I/O worker. Credentials stay in the adapter.
 
 mod bookshelf;
+pub mod browser;
+mod catalog;
+pub use catalog::{Cursor, Library};
 mod oauth;
 pub use oauth::{OAuth, OAuthTokens};
 mod plex;
@@ -261,7 +264,7 @@ impl Challenge {
 }
 
 enum Login {
-    Plex(plex::Library),
+    Plex(plex::Account),
     MediaBrowser { headers: HeaderMap, user: String },
     Audiobookshelf(bookshelf::Account),
     Navidrome(String),
@@ -375,111 +378,6 @@ impl Session {
             );
         }
         Ok(response.take())
-    }
-
-    pub fn tracks(&self) -> Result<Vec<Track>, String> {
-        let limit = LIMIT.to_string();
-        let data;
-        let list = match &*self.login {
-            Login::Audiobookshelf(account) => return account.tracks(&self.server),
-            Login::Plex(library) => return library.tracks(&self.server),
-            Login::MediaBrowser { headers, user } => {
-                data = json(
-                    self.server
-                        .client
-                        .get(self.server.url("Items"))
-                        .headers(headers.clone())
-                        .query(&[
-                            ("userId", user.as_str()),
-                            ("recursive", "true"),
-                            ("includeItemTypes", "Audio"),
-                            ("fields", "Genres,MediaStreams"),
-                            ("limit", &limit),
-                            ("sortBy", "DateCreated"),
-                            ("sortOrder", "Descending"),
-                        ]),
-                )?;
-                &data["Items"]
-            }
-            Login::Navidrome(_) => {
-                data = self.subsonic_json(
-                    "search3",
-                    &[
-                        ("query", ""),
-                        ("artistCount", "0"),
-                        ("albumCount", "0"),
-                        ("songCount", &limit),
-                    ],
-                )?;
-                &data["searchResult3"]["song"]
-            }
-            Login::Airsonic { .. } => {
-                data = self.subsonic_json("getRandomSongs", &[("size", &limit)])?;
-                &data["randomSongs"]["song"]
-            }
-        };
-        if list.is_null() && !matches!(*self.login, Login::MediaBrowser { .. }) {
-            return Ok(Vec::new());
-        }
-        list.as_array()
-            .ok_or(INVALID)?
-            .iter()
-            .take(LIMIT)
-            .map(|item| {
-                if matches!(*self.login, Login::MediaBrowser { .. }) {
-                    let id = required(&item["Id"])?;
-                    let audio = item["MediaStreams"]
-                        .as_array()
-                        .and_then(|streams| streams.iter().find(|s| s["Type"] == "Audio"))
-                        .unwrap_or(&Value::Null);
-                    let cover = if item["ImageTags"]["Primary"].is_string() {
-                        Some(id)
-                    } else {
-                        item["AlbumId"].as_str()
-                    };
-                    Ok(Track {
-                        id: id.into(),
-                        title: required(&item["Name"])?.into(),
-                        album: item["Album"].as_str().unwrap_or_default().into(),
-                        artist: names(&item["Artists"])
-                            .or_else(|| names(&item["ArtistItems"]))
-                            .unwrap_or_else(|| {
-                                item["AlbumArtist"].as_str().unwrap_or_default().into()
-                            }),
-                        cover_id: cover.map(str::to_owned),
-                        number: positive(&item["IndexNumber"]),
-                        year: positive(&item["ProductionYear"]),
-                        genre: names(&item["Genres"]).or_else(|| names(&item["GenreItems"])),
-                        bit_depth: positive(&audio["BitDepth"]),
-                        bitrate_kbps: positive(&audio["BitRate"])
-                            .map(|v| v / 1000)
-                            .filter(|v| *v > 0),
-                    })
-                } else {
-                    Ok(Track {
-                        id: match item["id"].as_u64() {
-                            Some(n) => n.to_string(),
-                            None => required(&item["id"])?.into(),
-                        },
-                        title: required(&item["title"])?.into(),
-                        artist: item["displayArtist"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .or_else(|| names(&item["artists"]))
-                            .unwrap_or_else(|| item["artist"].as_str().unwrap_or_default().into()),
-                        album: item["album"].as_str().unwrap_or_default().into(),
-                        cover_id: item["coverArt"].as_str().map(str::to_owned),
-                        number: positive(&item["track"]),
-                        year: positive(&item["year"]),
-                        genre: names(&item["genres"])
-                            .or_else(|| item["genre"].as_str().map(str::to_owned)),
-                        bit_depth: positive(&item["bitDepth"]),
-                        bitrate_kbps: positive(&item["bitRate"]),
-                    })
-                }
-            })
-            .collect()
     }
 
     /// Saved IDs may fall outside the current catalog page.

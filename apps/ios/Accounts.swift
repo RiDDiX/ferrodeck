@@ -84,7 +84,7 @@ struct Accounts: View {
     @State private var username = ""
     @State private var secret = ""
     @State private var code: String?
-    @State private var tracks: [MusicTrack] = []
+    @State private var libraries: [MediaLibrary] = []
     @State private var zones: [Zone] = []
     @State private var notice = ""
     @State private var busy = false
@@ -98,6 +98,22 @@ struct Accounts: View {
 
     var body: some View {
         List {
+            if !libraries.isEmpty {
+                Section("Libraries") {
+                    NavigationLink {
+                        browse(nil)
+                    } label: {
+                        Label("All libraries", systemImage: "magnifyingglass")
+                    }
+                    ForEach(libraries, id: \.self) { item in
+                        NavigationLink {
+                            browse(item)
+                        } label: {
+                            LabeledContent(item.name, value: item.service)
+                        }
+                    }
+                }
+            }
             Section {
                 Picker("Service", selection: $service) {
                     ForEach(["Jellyfin", "Navidrome", "Airsonic", "Emby", "Plex", "Audiobookshelf",
@@ -135,24 +151,14 @@ struct Accounts: View {
                 }
             }
             Section {
-                Button("Refresh") { perform {} }
+                Button("Refresh") { perform(refresh: true) {} }
                 Button("Disconnect all and delete saved keys", role: .destructive) {
                     perform {
                         code = nil
-                        tracks = []
+                        libraries = []
                         zones = []
                         try Credentials.clear()
                         try await player.disconnect()
-                    }
-                }
-            }
-            if !tracks.isEmpty {
-                Section("Library") {
-                    ForEach(tracks.indices, id: \.self) { index in
-                        Button(tracks[index].label) {
-                            player.loadTracks(tracks, start: index)
-                            dismiss()
-                        }
                     }
                 }
             }
@@ -167,6 +173,10 @@ struct Accounts: View {
             code = nil
             notice = ""
         }
+    }
+
+    private func browse(_ selection: MediaLibrary?) -> some View {
+        LibraryBrowser(library: library, selection: selection, libraries: libraries, player: player, close: dismiss)
     }
 
     @ViewBuilder private var serverFields: some View {
@@ -226,7 +236,7 @@ struct Accounts: View {
         perform { try await Task.detached { try library.control(zone: zone.id, action: action) }.value }
     }
 
-    private func perform(_ action: @escaping () async throws -> Void) {
+    private func perform(refresh: Bool = false, _ action: @escaping () async throws -> Void) {
         guard !busy else { return }
         busy = true
         notice = ""
@@ -234,11 +244,86 @@ struct Accounts: View {
             defer { busy = false }
             do {
                 try await action()
-                tracks = try await Task.detached { try library.catalog() }.value
+                libraries = try await Task.detached {
+                    try refresh ? library.refreshLibraries() : library.libraries()
+                }.value
                 zones = try await Task.detached { try library.zones() }.value
             } catch let error as PlaybackError {
                 notice = error.message
             } catch { notice = Display.text("The operation failed or was cancelled.") }
+        }
+    }
+}
+
+private extension MusicLibrary {
+    func page(selection: MediaLibrary?, request: LibraryResults<MusicTrack>.Request) async throws -> TrackPage {
+        try Task.checkCancellation()
+        return try browse(selection: selection, query: request.query, more: request.more)
+    }
+}
+
+private struct LibraryBrowser: View {
+    let library: MusicLibrary
+    let selection: MediaLibrary?
+    let libraries: [MediaLibrary]
+    let player: Player
+    let close: DismissAction
+    @State private var draft = ""
+    @State private var results = LibraryResults<MusicTrack>()
+
+    var body: some View {
+        List {
+            if !results.query.isEmpty {
+                Section(Display.text("Results for “%@”", results.query)) {
+                    Button("Show all tracks") {
+                        draft = ""
+                        results.search("")
+                    }
+                }
+            }
+            ForEach(results.tracks.indices, id: \.self) { index in
+                let track = results.tracks[index]
+                Button {
+                    player.loadTracks(results.tracks, start: index)
+                    close()
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text(track.title).foregroundStyle(.primary)
+                        let service = libraries.first { $0.provider == track.provider }?.service ?? ""
+                        Text([track.artist, track.album, service].filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(player.busy)
+            }
+            if results.request != nil {
+                ProgressView()
+            } else if let error = results.error {
+                Text(error)
+                Button("Retry") {
+                    if results.hasMore { results.loadMore() }
+                    else { results.search(results.query) }
+                }
+            } else if results.hasMore {
+                Button("Load more") { results.loadMore() }
+            } else if results.tracks.isEmpty {
+                Text("No results.")
+            }
+        }
+        .navigationTitle(selection?.name ?? Display.text("All libraries"))
+        .searchable(text: $draft, placement: .navigationBarDrawer(displayMode: .always), prompt: "Title, artist or album")
+        .onSubmit(of: .search) { results.search(draft) }
+        .task(id: results.request) { [request = results.request] in
+            guard let request else { return }
+            do {
+                let page = try await library.page(selection: selection, request: request)
+                guard !Task.isCancelled else { return }
+                results.receive(request, tracks: page.tracks, hasMore: page.hasMore)
+            } catch {
+                guard !Task.isCancelled else { return }
+                let message = (error as? PlaybackError)?.message ?? Display.text("The operation failed or was cancelled.")
+                results.fail(request, message: message)
+            }
         }
     }
 }

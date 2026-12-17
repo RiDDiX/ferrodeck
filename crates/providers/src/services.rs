@@ -46,7 +46,7 @@ pub static SERVICES: &[Service] = &[
     Service {
         name: "Plex",
         method: "Device PIN",
-        detail: "Confirm the PIN at plex.tv/link. Use one server you own with a direct secure connection and one music library.",
+        detail: "Confirm the PIN at plex.tv/link. Use one server you own with a direct secure connection.",
         url: None,
     },
     Service {

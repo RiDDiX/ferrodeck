@@ -3,6 +3,7 @@ package app.ferrodeck
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -27,9 +28,14 @@ import kotlinx.coroutines.*
 import uniffi.ferrodeck_ffi.*
 import uniffi.ferrodeck_ffi.Transport
 
+internal enum class LibraryPage(@StringRes val title: Int) {
+    LIBRARIES(R.string.libraries), SOURCES(R.string.sources), PLAYLISTS(R.string.playlists), CACHE(R.string.cache)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun LibraryScreen(player: PlayerService, initial: Int, dismiss: () -> Unit) {
-    var page by rememberSaveable { mutableIntStateOf(initial) }
+internal fun LibraryScreen(player: PlayerService, initial: LibraryPage, dismiss: () -> Unit) {
+    var page by rememberSaveable { mutableStateOf(initial) }
     var error by remember { mutableStateOf<Notice?>(null) }
     var busy by remember { mutableStateOf(false) }
     var library by remember { mutableStateOf<MusicLibrary?>(null) }
@@ -48,11 +54,12 @@ internal fun LibraryScreen(player: PlayerService, initial: Int, dismiss: () -> U
     LaunchedEffect(player) { run { library = withContext(Dispatchers.IO) { player.library } } }
     Dialog(dismiss, DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 12.dp)) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 12.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
-                        listOf(R.string.sources, R.string.playlists, R.string.cache).forEachIndexed { index, name ->
-                            TextButton(onClick = { page = index; error = null }, enabled = !busy && page != index) { Text(stringResource(name)) }
+                    PrimaryScrollableTabRow(page.ordinal, Modifier.weight(1f), edgePadding = 0.dp) {
+                        for (tab in LibraryPage.entries) {
+                            Tab(page == tab, onClick = { page = tab; error = null }, enabled = !busy,
+                                text = { Text(stringResource(tab.title), maxLines = 1) })
                         }
                     }
                     TextButton(onClick = dismiss) { Text(stringResource(R.string.done)) }
@@ -61,9 +68,10 @@ internal fun LibraryScreen(player: PlayerService, initial: Int, dismiss: () -> U
                 error?.let { Text(it.localized(), color = MaterialTheme.colorScheme.error) }
                 library?.let { lib ->
                     when (page) {
-                        0 -> Sources(player, lib, ::run, dismiss)
-                        1 -> Playlists(player, lib, ::run, dismiss)
-                        else -> CacheSettings(player, lib, ::run)
+                        LibraryPage.LIBRARIES -> Libraries(player, dismiss) { page = LibraryPage.SOURCES }
+                        LibraryPage.SOURCES -> Sources(player, lib, ::run, busy) { page = LibraryPage.LIBRARIES }
+                        LibraryPage.PLAYLISTS -> Playlists(player, lib, ::run, dismiss)
+                        LibraryPage.CACHE -> CacheSettings(player, lib, ::run)
                     }
                 }
             }
@@ -223,7 +231,7 @@ private fun MusicTrack.label() = listOf(title.ifBlank { path.substringAfterLast(
     provider.substringBefore('-')).filter(String::isNotBlank).joinToString(" · ")
 
 @Composable
-private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, dismiss: () -> Unit) {
+private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Boolean, showLibraries: () -> Unit) {
     val context = LocalContext.current
     val credentials = remember { Credentials(context.applicationContext) }
     var provider by rememberSaveable { mutableStateOf("Jellyfin") }
@@ -233,7 +241,6 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, dismiss:
     var secret by remember(provider) { mutableStateOf("") }
     var code by remember(provider) { mutableStateOf<String?>(null) }
     var notice by remember(provider) { mutableStateOf("") }
-    var catalog by remember { mutableStateOf(emptyList<MusicTrack>()) }
     var zones by remember { mutableStateOf(emptyList<Zone>()) }
     val browser = remember { CustomTabsIntent.Builder().build() }
     val client = when (provider) {
@@ -241,15 +248,14 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, dismiss:
         "TIDAL" -> BuildConfig.FERRODECK_TIDAL_CLIENT_ID
         else -> ""
     }
-    suspend fun refresh() {
-        catalog = withContext(Dispatchers.IO) { lib.catalog() }
+    suspend fun refreshZones() {
         zones = withContext(Dispatchers.IO) { lib.zones() }
     }
-    LaunchedEffect(lib) { run { refresh() } }
+    LaunchedEffect(lib) { run { refreshZones() } }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         item {
             Box {
-                OutlinedButton({ expanded = true }) { Text(stringResource(R.string.service, provider)) }
+                OutlinedButton({ expanded = true }, enabled = !busy) { Text(stringResource(R.string.service, provider)) }
                 DropdownMenu(expanded, { expanded = false }) {
                     for (name in listOf("Jellyfin", "Navidrome", "Airsonic", "Emby", "Plex",
                         "Audiobookshelf", "Volumio", "Roon Server", "Music Assistant",
@@ -281,14 +287,13 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, dismiss:
                     }
                     Button({
                         run {
-                            if (withContext(Dispatchers.IO) { lib.confirmLogin() }) {
+                            if (player.libraryRequest { confirmLogin() }) {
                                 code = null
-                                notice = context.getString(R.string.connected)
-                                refresh()
+                                showLibraries()
                             } else notice = context.getString(R.string.pending)
                         }
                     }) { Text(stringResource(R.string.check_approval)) }
-                    TextButton({ code = null; notice = "" }) { Text(stringResource(R.string.cancel)) }
+                    TextButton({ code = null; notice = "" }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
                 } else {
                     if (provider == "Roon Server") Text(stringResource(R.string.roon_hint))
                     if (provider == "Volumio") Text(stringResource(R.string.volumio_hint))
@@ -308,29 +313,37 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, dismiss:
                         val address = server.trim()
                         val username = user
                         run {
-                            code = withContext(Dispatchers.IO) {
+                            code = player.libraryRequest {
                                 val key = if (token && value.isBlank()) credentials.read(scope).orEmpty() else value
-                                val result = lib.login(name, address, username, key)
+                                val result = login(name, address, username, key)
                                 if (token) credentials.save(scope, key)
                                 result
                             }
-                            if (code == null) { notice = context.getString(R.string.connected); refresh() }
+                            if (code == null) {
+                                if (name in listOf("Music Assistant", "Roon Server", "Volumio")) {
+                                    notice = context.getString(R.string.connected)
+                                    refreshZones()
+                                } else showLibraries()
+                            }
                         }
-                    }) { Text(stringResource(R.string.connect)) }
+                    }, enabled = !busy) { Text(stringResource(R.string.connect)) }
                 }
             }
             if (notice.isNotEmpty()) Text(notice)
             player.authorization?.let { Text(it.localized()) }
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton({ run { refresh() } }) { Text(stringResource(R.string.refresh)) }
+                TextButton({ run {
+                    player.libraryRequest { refreshLibraries() }
+                    refreshZones()
+                } }) { Text(stringResource(R.string.refresh)) }
                 TextButton({
                     run {
-                        player.disconnect()
-                        withContext(Dispatchers.IO) { credentials.clear() }
                         code = null
                         notice = ""
-                        catalog = emptyList()
                         zones = emptyList()
+                        withContext(Dispatchers.IO + NonCancellable) {
+                            try { player.disconnect() } finally { credentials.clear() }
+                        }
                     }
                 }) { Text(stringResource(R.string.disconnect_all)) }
             }
@@ -340,7 +353,7 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, dismiss:
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 fun send(action: Transport) = run {
                     withContext(Dispatchers.IO) { lib.control(zone.id, action) }
-                    refresh()
+                    refreshZones()
                 }
                 TextButton({ send(Transport.PREVIOUS) }) { Text(stringResource(R.string.previous)) }
                 TextButton({ send(if (zone.playing) Transport.PAUSE else Transport.PLAY) }) {
@@ -348,9 +361,6 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, dismiss:
                 }
                 TextButton({ send(Transport.NEXT) }) { Text(stringResource(R.string.next)) }
             }
-        }
-        itemsIndexed(catalog) { index, song ->
-            TextButton({ player.chooseTracks(catalog, index); dismiss() }) { Text(song.label()) }
         }
     }
 }

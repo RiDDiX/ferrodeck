@@ -26,6 +26,33 @@ precondition(Display.limit(10000) == "10 GB")
 precondition(Display.cacheSize("768") == 768)
 for invalid in ["", "-1", "0", "xyz", String(UInt64.max)] { precondition(Display.cacheSize(invalid) == nil) }
 
+var results = LibraryResults<Int>()
+let initial = results.request!
+precondition(initial.query.isEmpty && !initial.more)
+results.search("  Музыка \n")
+let search = results.request!
+precondition(search.query == "Музыка" && !search.more)
+results.receive(initial, tracks: [0], hasMore: false)
+precondition(results.request == search && results.tracks.isEmpty)
+results.receive(search, tracks: [1, 2], hasMore: true)
+results.loadMore()
+let next = results.request!
+results.loadMore()
+precondition(results.request == next && next.query == search.query && next.more)
+results.fail(next, message: "Offline")
+precondition(results.error == "Offline" && results.tracks == [1, 2] && results.hasMore)
+results.loadMore()
+let retry = results.request!
+precondition(retry != next && retry.more && results.error == nil)
+results.receive(retry, tracks: [3], hasMore: false)
+results.loadMore()
+precondition(results.tracks == [1, 2, 3] && results.request == nil)
+results.search("Музыка")
+results.fail(search, message: "Stale")
+precondition(results.request != search && results.error == nil && results.tracks.isEmpty)
+results.search("   ")
+precondition(results.request!.query.isEmpty && !results.request!.more)
+
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 
 func strings(_ language: String, _ table: String) throws -> [String: String] {
@@ -65,4 +92,6 @@ for (language, label) in [("en", "Language"), ("de", "Sprache"), ("ru", "Язы�
     precondition(message.contains("2381") && message.contains("Plex"))
     let prompt = bundle.localizedString(forKey: "Delete “%@”?", value: nil, table: nil)
     precondition(String(format: prompt, "100% Музыка").contains("100% Музыка"))
+    let heading = bundle.localizedString(forKey: "Results for “%@”", value: nil, table: nil)
+    precondition(String(format: heading, "100% Музыка").contains("100% Музыка"))
 }

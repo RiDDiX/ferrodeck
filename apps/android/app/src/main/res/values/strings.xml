@@ -8,7 +8,17 @@
     <string name="language_en" translatable="false">English</string>
     <string name="language_de" translatable="false">Deutsch</string>
     <string name="language_ru" translatable="false">Русский</string>
-    <string name="library">Playlists, sources and cache</string>
+    <string name="library">Libraries, sources, playlists and cache</string>
+    <string name="libraries">Libraries</string>
+    <string name="all_libraries">All libraries</string>
+    <string name="search_all">Search all libraries</string>
+    <string name="search_library">Search this library</string>
+    <string name="search">Search</string>
+    <string name="results_for">Results for “%1$s”</string>
+    <string name="no_libraries">No libraries available. Connect a media server to browse its libraries.</string>
+    <string name="no_tracks">No tracks found.</string>
+    <string name="load_more">Load more</string>
+    <string name="library_failed">Could not load the library. Check your connection and try again.</string>
     <string name="open">Open</string>
     <string name="full_mode">Full</string>
     <string name="deck_mode">Deck</string>

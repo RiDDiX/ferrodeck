@@ -9,18 +9,33 @@ Under **Sources**, you can connect one account per library service and a separat
 | Service | Sign-in and current capabilities |
 |---|---|
 | Jellyfin | Enter the HTTPS address and confirm the Quick Connect code in an app where you are signed in. Load tracks, cover art and original files through the session. |
-| Plex | Request a device PIN and confirm it at plex.tv/link in the system browser. The adapter expects exactly one reachable server you own, a secure direct connection and a music library. Device keys and tokens are temporary. Reconnect on expiry. |
+| Plex | Request a device PIN and confirm it at plex.tv/link in the system browser. The adapter expects exactly one reachable server you own, a secure direct connection and at least one music library. Device keys and tokens are temporary. Reconnect on expiry. |
 | Navidrome | Enter your own OpenSubsonic API key. |
 | Airsonic | Use your server account. The adapter generates a new salt for each Subsonic request. |
 | Emby | Sign in to your server with your username and password. Subsequent requests use the session token. |
-| Audiobookshelf | Use a server account with download permission. Supports single-file items from the first book library. Fetch chapters and listening position through `GET /api/items/{id}?expanded=1&include=progress` and sync progress in seconds through `PATCH /api/me/progress/{id}`. |
+| Audiobookshelf | Use a server account with download permission. Supports single-file items from each accessible book library. Fetch chapters and listening position through `GET /api/items/{id}?expanded=1&include=progress` and sync progress in seconds through `PATCH /api/me/progress/{id}`. |
 | Volumio | REST at the device address. Use unencrypted HTTP only on a trusted local network with a private IPv4 address. |
 | Roon Server | Enter a private IPv4 address and port. Approve the extension in Roon and choose a zone. The adapter checks zone state after each action. An unchanged display or delayed response may leave the action unconfirmed. |
 | Music Assistant | Enter the HTTPS address and profile token. Select and control available, visible players via the HTTP API. |
 | Apple Music, Deezer, TIDAL | Open the provider’s website externally. Sign-in and playback take place there. The player has no session of its own. |
 | Spotify | Disabled in the overview with an explanation. The optional Connect adapter is off in the default build. |
 
-The first six services return up to 200 entries each. Search filters this list locally. The player shows track number, year, genre, bit depth and bitrate when the service reports them. Original media passes to the decoder through a queue capped at 512 KiB. When the [cache](../README.md#offline-cache) is enabled, permitted audio and covers share a disk LRU. Track IDs are scoped to a provider and an account fingerprint. Changing the Navidrome key changes that fingerprint. Switching or disconnecting discards the previous fetch. A network request already in progress may continue until it times out.
+### Browsing and search
+
+The library browser lists the audio collections available to the signed-in account. **Refresh** reloads the list of collections. **All libraries** sends the submitted search to every connected library service. Select one library to restrict the search to that collection. Local files, remote playback zones and external services stay outside this search.
+
+| Service | Library selection and search |
+| --- | --- |
+| Jellyfin and Emby | Choose an audio-capable view. A query matches tracks, artists and albums. FerroDeck expands matching artists and albums into playable tracks and removes duplicate matches within the library. |
+| Plex | Choose a music section. Search matches track, artist and album titles on the server. |
+| Navidrome and Airsonic | Choose a music folder. The server handles search through Subsonic `search3`. Available fields depend on the server index. Airsonic uses its directory tree for browsing without a query. |
+| Audiobookshelf | Choose a book library. FerroDeck checks each page of book metadata for matching titles, authors or series. A rare match can take longer to find in a large collection. |
+
+The browser requests pages of up to 200 items from paginated endpoints. **Load more** continues the current search. A failed page can be retried without losing earlier results. If one server does not respond, the other libraries still return their results, and **Load more** retries that server. The desktop count shows how many tracks are loaded and adds a plus sign when more pages are available.
+
+### Playback
+
+The player shows track number, year, genre, bit depth and bitrate when the service reports them. Original media passes to the decoder through a queue capped at 512 KiB. When the [cache](../README.md#offline-cache) is enabled, permitted audio and covers share a disk LRU. Track IDs are scoped to a provider and an account fingerprint. Changing the Navidrome key changes that fingerprint. Switching or disconnecting discards the previous fetch. A network request already in progress may continue until it times out.
 
 For seeking, the player checks HTTP 206 and `Content-Range`. If the server ignores the range request and returns HTTP 200, the decoder reads from the beginning to the requested position where the format allows it. The seek control stays disabled without known length or duration. A slow Jellyfin test server serving FLAC covers playback before transfer completion, both seek paths and a forced disconnection.
 

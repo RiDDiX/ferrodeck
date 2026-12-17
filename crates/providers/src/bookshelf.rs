@@ -76,24 +76,39 @@ impl Account {
         serde_json::from_slice(&bytes(response)?).map_err(|_| INVALID.into())
     }
 
-    pub(super) fn tracks(&self, server: &Server) -> Result<Vec<Track>, String> {
-        let libraries = self.data(server, "api/libraries")?;
-        let library = libraries["libraries"]
+    pub(super) fn libraries(&self, server: &Server) -> Result<Vec<Library>, String> {
+        let data = self.data(server, "api/libraries")?;
+        let libraries = data["libraries"]
             .as_array()
             .ok_or(INVALID)?
             .iter()
-            .find(|library| library["mediaType"] == "book")
-            .ok_or("No audiobook library available.")?;
-        let id = path_id(required(&library["id"])?)?;
+            .filter(|library| library["mediaType"] == "book")
+            .map(|library| Library::new(&library["id"], &library["name"]))
+            .collect::<Result<Vec<_>, _>>()?;
+        if libraries.is_empty() {
+            return Err("No audiobook library available.".into());
+        }
+        Ok(libraries)
+    }
+
+    pub(super) fn browse(
+        &self,
+        server: &Server,
+        id: &str,
+        query: &str,
+        cursor: &mut Cursor,
+    ) -> Result<(Vec<Track>, bool), String> {
+        // The search endpoint has no offset. Filter paged items so no match is lost.
         let result = self.data(
             server,
-            &format!("api/libraries/{id}/items?minified=1&limit={LIMIT}"),
+            &format!(
+                "api/libraries/{id}/items?minified=1&limit={LIMIT}&page={}",
+                cursor.page
+            ),
         )?;
-        result["results"]
-            .as_array()
-            .ok_or(INVALID)?
+        let items = result["results"].as_array().ok_or(INVALID)?;
+        let mut tracks = items
             .iter()
-            .take(LIMIT)
             .filter(|item| {
                 item["media"]["numAudioFiles"] == 1
                     && item["media"]["numTracks"] != 0
@@ -114,7 +129,16 @@ impl Account {
                     ..Track::default()
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, String>>()?;
+        if !query.is_empty() {
+            let query = query.to_lowercase();
+            tracks.retain(|t| {
+                [&t.title, &t.artist, &t.album]
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(&query))
+            });
+        }
+        Ok((tracks, cursor.advance(items, &result["total"])?))
     }
 
     pub(super) fn media(

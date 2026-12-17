@@ -38,3 +38,44 @@ extension Display {
         return value
     }
 }
+
+struct LibraryResults<Track> {
+    struct Request: Equatable {
+        let id = UUID()
+        let query: String
+        let more: Bool
+    }
+
+    private(set) var request: Request? = Request(query: "", more: false)
+    private(set) var query = ""
+    private(set) var tracks: [Track] = []
+    private(set) var hasMore = false
+    private(set) var error: String?
+
+    mutating func search(_ text: String) {
+        query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        tracks = []
+        hasMore = false
+        error = nil
+        request = Request(query: query, more: false)
+    }
+
+    mutating func loadMore() {
+        guard hasMore, request == nil else { return }
+        error = nil
+        request = Request(query: query, more: true)
+    }
+
+    mutating func receive(_ pending: Request, tracks page: [Track], hasMore: Bool) {
+        guard pending == request else { return }
+        tracks.append(contentsOf: page)
+        self.hasMore = hasMore
+        request = nil
+    }
+
+    mutating func fail(_ pending: Request, message: String) {
+        guard pending == request else { return }
+        error = message
+        request = nil
+    }
+}

@@ -46,6 +46,13 @@
 "Refresh" = "Обновить";
 "Disconnect all and delete saved keys" = "Отключить все сервисы и удалить сохранённые ключи";
 "Library" = "Медиатека";
+"Libraries" = "Медиатеки";
+"All libraries" = "Все медиатеки";
+"Title, artist or album" = "Название, исполнитель или альбом";
+"Results for “%@”" = "Результаты по запросу «%@»";
+"Show all tracks" = "Показать все треки";
+"Load more" = "Загрузить ещё";
+"Retry" = "Повторить";
 "Open Plex" = "Открыть Plex";
 "Check approval" = "Проверить подтверждение";
 "Cancel" = "Отмена";

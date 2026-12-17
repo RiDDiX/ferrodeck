@@ -18,6 +18,14 @@ impl Queue {
         }
     }
 
+    pub fn extend(&mut self, length: usize) {
+        let start = self.order.len();
+        self.order.extend(start..length);
+        if self.shuffled {
+            fastrand::shuffle(&mut self.order[start..]);
+        }
+    }
+
     pub fn mode(&mut self, shuffle: bool, repeat: bool) {
         self.repeat = repeat;
         if shuffle == self.shuffled {
@@ -99,6 +107,19 @@ mod tests {
         assert_eq!(q.advance(false, false), Some(0));
         assert_eq!(q.advance(true, true), Some(4));
     }
+    #[test]
+    fn adding_pages_preserves_the_current_track() {
+        let mut queue = Queue::default();
+        queue.replace(200);
+        queue.select(199);
+        queue.extend(235);
+        assert_eq!(queue.current(), Some(199));
+        assert_eq!(queue.advance(false, false), Some(200));
+        queue.mode(true, false);
+        queue.extend(240);
+        assert_eq!(queue.current(), Some(200));
+    }
+
     #[test]
     fn time_over_one_hour() {
         assert_eq!(clock(59), "0:59");

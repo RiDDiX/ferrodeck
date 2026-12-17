@@ -6,10 +6,14 @@ use std::thread;
 const JSON: &str = "application/json";
 
 pub(super) fn mock(
-    responses: Vec<(&'static str, &'static str)>,
+    responses: Vec<(&'static str, &str)>,
 ) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/media", listener.local_addr().unwrap());
+    let responses: Vec<_> = responses
+        .into_iter()
+        .map(|(mime, body)| (mime, body.to_owned()))
+        .collect();
     let worker = thread::spawn(move || {
         let mut requests = Vec::new();
         for (mime, body) in responses {
@@ -109,7 +113,8 @@ fn jellyfin_authorization_and_direct_play() {
     assert!(session.saved_track(&scope, "a3-b7").is_some());
     assert!(session.saved_track(&scope, "xyz").is_none());
     assert!(session.saved_track(&scope, "---").is_none());
-    let tracks = session.tracks().unwrap();
+    let (tracks, more) = session.browse("7", "", &mut Cursor::default()).unwrap();
+    assert!(!more);
     assert_eq!(tracks[0].artist, "Nord, Süd");
     assert_eq!(tracks[0].number, Some(3));
     assert_eq!(tracks[0].year, Some(2020));
@@ -133,6 +138,7 @@ fn jellyfin_authorization_and_direct_play() {
     assert!(requests[1].starts_with("GET /media/QuickConnect/Connect?secret=example "));
     assert!(requests[3].ends_with(r#"{"Secret":"example"}"#));
     assert!(requests[4].contains("fields=Genres%2CMediaStreams"));
+    assert!(requests[4].contains("parentId=7"));
     for request in &requests[4..] {
         assert!(request.contains(r#"Token="dummy""#));
         assert!(!request.lines().next().unwrap().contains("dummy"));
@@ -182,7 +188,8 @@ fn navidrome_key_only_and_http_200_errors() {
     ] {
         assert!(session.saved_track(&scope, id).is_none());
     }
-    let tracks = session.tracks().unwrap();
+    let (tracks, more) = session.browse("7", "", &mut Cursor::default()).unwrap();
+    assert!(!more);
     assert_eq!(tracks[0].title, "Test");
     assert_eq!(tracks[0].artist, "A feat. B");
     assert_eq!(tracks[0].number, Some(2));
@@ -194,7 +201,7 @@ fn navidrome_key_only_and_http_200_errors() {
     assert_eq!(tracks[1].number, None);
     assert_eq!(tracks[1].bit_depth, None);
     assert!(session.stream("a", Transfer::default()).is_err());
-    assert!(session.tracks().is_err());
+    assert!(session.browse("7", "", &mut Cursor::default()).is_err());
     let requests = worker.join().unwrap();
     assert!(requests[1].starts_with("POST /media/rest/search3.view "));
     for request in requests {
@@ -212,14 +219,33 @@ fn airsonic_fresh_salt_per_request() {
         (JSON, OK),
         (
             JSON,
-            r#"{"subsonic-response":{"status":"ok","randomSongs":{"song":[{"id":42,"title":"Test","genre":"Jazz"}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","indexes":{"index":[{"artist":[{"id":"12"}]}]}}}"#,
+        ),
+        (
+            JSON,
+            r#"{"subsonic-response":{"status":"ok","directory":{"child":[{"id":12,"isDir":true},{"id":42,"title":"Test","genre":"Jazz"}]}}}"#,
+        ),
+        (
+            JSON,
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"id":"42","title":"Test"}]}}}"#,
         ),
     ]);
     let session = airsonic(&base, "alice", "fixture").unwrap();
-    let tracks = session.tracks().unwrap();
+    let mut cursor = Cursor::default();
+    let (root, more) = session.browse("1", "", &mut cursor).unwrap();
+    assert!(more && root.is_empty());
+    let (tracks, more) = session.browse("1", "", &mut cursor).unwrap();
+    assert!(!more);
     assert_eq!(tracks[0].id, "42");
     assert_eq!(tracks[0].genre.as_deref(), Some("Jazz"));
+    let (hits, _) = session.browse("1", "Test", &mut Cursor::default()).unwrap();
+    assert_eq!(hits[0].id, tracks[0].id);
     let requests = worker.join().unwrap();
+    assert!(requests[1].starts_with("POST /media/rest/getIndexes.view "));
+    assert!(requests[1].contains("musicFolderId=1"));
+    assert!(requests[2].starts_with("POST /media/rest/getMusicDirectory.view "));
+    assert!(requests[2].ends_with("&id=12"));
+    assert!(requests[3].contains("query=Test&musicFolderId=1"));
     for request in &requests {
         assert!(!request.contains("fixture"));
         assert!(request.contains("&u=alice&t="));
@@ -249,7 +275,8 @@ fn emby_uses_its_own_token_and_api_path() {
         (JSON, ""),
     ]);
     let session = emby(&base, "user", "fixture").unwrap();
-    let tracks = session.tracks().unwrap();
+    let (tracks, more) = session.browse("7", "", &mut Cursor::default()).unwrap();
+    assert!(!more);
     assert_eq!(tracks[0].artist, "Band");
     assert_eq!(tracks[0].genre.as_deref(), Some("Rock"));
     assert_eq!(tracks[0].bitrate_kbps, None);
@@ -280,7 +307,10 @@ fn bookshelf_refresh_and_single_file_download() {
             JSON,
             r#"{"user":{"accessToken":"new","refreshToken":"two"}}"#,
         ),
-        (JSON, r#"{"libraries":[{"id":"lib_a","mediaType":"book"}]}"#),
+        (
+            JSON,
+            r#"{"libraries":[{"id":"lib_p","mediaType":"podcast"},{"id":"lib_b","mediaType":"book","name":"Other"},{"id":"lib_a","mediaType":"book","name":"Archives"}]}"#,
+        ),
         (
             JSON,
             r#"{"results":[{"media":{"numAudioFiles":2}},{"id":"book_a","media":{"numAudioFiles":1,"size":900000000,
@@ -291,7 +321,13 @@ fn bookshelf_refresh_and_single_file_download() {
         (JSON, ""),
     ]);
     let session = audiobookshelf(&base, "reader", "fixture").unwrap();
-    let tracks = session.tracks().unwrap();
+    let libraries = session.libraries().unwrap();
+    assert_eq!(libraries.len(), 2);
+    assert_eq!(libraries[1].name, "Archives");
+    let (tracks, more) = session
+        .browse(&libraries[1].id, "", &mut Cursor::default())
+        .unwrap();
+    assert!(!more);
     assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].artist, "Ada");
     assert_eq!(tracks[0].year, Some(2008));
@@ -306,6 +342,10 @@ fn bookshelf_refresh_and_single_file_download() {
     assert!(requests[1].contains("authorization: Bearer old"));
     assert!(requests[2].starts_with("POST /media/auth/refresh "));
     assert!(requests[2].contains("x-refresh-token: one"));
+    assert!(
+        requests[4]
+            .starts_with("GET /media/api/libraries/lib_a/items?minified=1&limit=200&page=0 ")
+    );
     assert!(requests[6].starts_with("GET /media/api/items/book_a/file/123/download "));
     assert!(requests[7].starts_with("POST /media/logout "));
     assert!(requests[7].contains("x-refresh-token: two"));
@@ -410,4 +450,200 @@ fn cache_scope_is_stable_and_separates_accounts_and_servers() {
     moved.server.base.set_path("/new/");
     assert_ne!(scope, moved.cache_scope());
     worker.join().unwrap();
+}
+
+#[test]
+fn jellyfin_discovers_audio_views_and_searches_past_the_first_page() {
+    let rows: Vec<_> = (1..=200)
+        .map(|id| json!({"Id":id.to_string(),"Name":format!("Song {id}")}))
+        .collect();
+    let page = json!({"TotalRecordCount":201,"Items":rows}).to_string();
+    let hit = r#"{"Items":[{"Id":"201","Name":"Über & Мир"}],"TotalRecordCount":201}"#;
+    let (base, worker) = mock(vec![
+        (JSON, r#"{"Code":"123456","Secret":"example"}"#),
+        (JSON, r#"{"Authenticated":true}"#),
+        (JSON, r#"{"AccessToken":"dummy","User":{"Id":"abc"}}"#),
+        (
+            JSON,
+            r#"{"Items":[{"Id":"1","CollectionType":"movies"},{"Id":"2","Name":"Jazz","CollectionType":"music"},{"Id":"3","Name":"Klassik","CollectionType":"Music"}]}"#,
+        ),
+        (JSON, &page),
+        (JSON, &page),
+        (JSON, hit),
+        (
+            JSON,
+            r#"{"Items":[{"Id":"201","Name":"Über & Мир"}],"TotalRecordCount":1}"#,
+        ),
+    ]);
+    let session = begin(&base).unwrap().poll().unwrap().unwrap();
+    let libraries = session.libraries().unwrap();
+    assert_eq!(libraries.len(), 2);
+    assert_eq!(libraries[1].name, "Klassik");
+    let mut cursor = Cursor::default();
+    assert!(session.browse("../escape", "", &mut cursor).is_err());
+    let id = &libraries[1].id;
+    let (first, more) = session.browse(id, "", &mut cursor).unwrap();
+    assert!(more);
+    assert_eq!(first.len(), 200);
+    assert!(session.browse(id, "", &mut cursor).is_err());
+    let (second, more) = session.browse(id, "", &mut cursor).unwrap();
+    assert!(!more);
+    assert_eq!(second[0].id, "201");
+    let (matches, more) = session
+        .browse(id, " Über & Мир ", &mut Cursor::default())
+        .unwrap();
+    assert!(!more);
+    assert_eq!(matches[0].id, second[0].id);
+    let requests = worker.join().unwrap();
+    assert!(requests[3].starts_with("GET /media/UserViews?userId=abc "));
+    assert!(requests[4].contains("parentId=3"));
+    assert!(requests[4].contains("startIndex=0"));
+    assert!(requests[5].contains("startIndex=200"));
+    assert!(requests[6].contains("startIndex=200"));
+    assert!(requests[7].contains("startIndex=0"));
+    assert!(requests[7].contains("searchTerm=%C3%9Cber+%26+%D0%9C%D0%B8%D1%80"));
+}
+
+#[test]
+fn media_search_expands_albums_and_artists_once_per_track() {
+    let (base, worker) = mock(vec![
+        (JSON, r#"{"Code":"123456","Secret":"example"}"#),
+        (JSON, r#"{"Authenticated":true}"#),
+        (JSON, r#"{"AccessToken":"dummy","User":{"Id":"abc"}}"#),
+        (
+            JSON,
+            r#"{"TotalRecordCount":4,"Items":[{"Id":"1","Type":"Audio","Name":"Sun"},{"Id":"a","Type":"MusicAlbum"},{"Id":"b","Type":"MusicAlbum"},{"Id":"c","Type":"MusicArtist"}]}"#,
+        ),
+        (
+            JSON,
+            r#"{"TotalRecordCount":2,"Items":[{"Id":"1","Name":"Sun"},{"Id":"2","Name":"Day"}]}"#,
+        ),
+        (
+            JSON,
+            r#"{"TotalRecordCount":3,"Items":[{"Id":"1","Name":"Sun"},{"Id":"2","Name":"Day"}]}"#,
+        ),
+        (
+            JSON,
+            r#"{"TotalRecordCount":3,"Items":[{"Id":"3","Name":"Moon"}]}"#,
+        ),
+    ]);
+    let session = begin(&base).unwrap().poll().unwrap().unwrap();
+    let mut cursor = Cursor::default();
+    let mut all = Vec::new();
+    loop {
+        let (tracks, more) = session.browse("7", "Sun", &mut cursor).unwrap();
+        all.extend(tracks.into_iter().map(|t| t.title));
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(all, ["Sun", "Day", "Moon"]);
+    let requests = worker.join().unwrap();
+    assert!(requests[3].contains("includeItemTypes=Audio%2CMusicAlbum%2CMusicArtist"));
+    assert!(requests[4].contains("parentId=7&albumIds=a%2Cb"));
+    assert!(!requests[4].contains("searchTerm"));
+    assert!(requests[5].contains("parentId=7&artistIds=c"));
+    assert!(requests[6].contains("startIndex=2"));
+}
+
+#[test]
+fn emby_views_preserve_user_and_restrict_search_to_the_selected_parent() {
+    let (base, worker) = mock(vec![
+        (JSON, r#"{"AccessToken":"sample","User":{"Id":"abc"}}"#),
+        (
+            JSON,
+            r#"{"Items":[{"Id":"123","Name":"Classics","CollectionType":"music"}]}"#,
+        ),
+        (JSON, r#"{"Items":[],"TotalRecordCount":0}"#),
+        (JSON, r#"{"Items":[{"Id":"321","Type":"MusicAlbum"}]}"#),
+        (
+            JSON,
+            r#"{"Items":[{"Id":"345","Type":"Audio","Name":"Rain"}]}"#,
+        ),
+    ]);
+    let session = emby(&base, "user", "fixture").unwrap();
+    let libraries = session.libraries().unwrap();
+    let (hits, more) = session
+        .browse(&libraries[0].id, "missing", &mut Cursor::default())
+        .unwrap();
+    assert!(hits.is_empty() && !more);
+    let mut cursor = Cursor::default();
+    let (hits, more) = session.browse("123", "Water", &mut cursor).unwrap();
+    assert!(hits.is_empty() && more);
+    let (hits, more) = session.browse("123", "Water", &mut cursor).unwrap();
+    assert!(!more);
+    assert_eq!(hits[0].title, "Rain");
+    let requests = worker.join().unwrap();
+    assert!(requests[1].starts_with("GET /media/emby/Users/abc/Views?"));
+    assert!(requests[2].contains("parentId=123"));
+    assert!(requests[2].contains("searchTerm=missing"));
+    assert!(requests[4].contains("parentId=321"));
+    assert!(!requests[4].contains("parentId=123"));
+}
+
+#[test]
+fn subsonic_folders_and_paged_search() {
+    let songs: Vec<_> = (1..=200)
+        .map(|id| json!({"id":id,"title":"Test"}))
+        .collect();
+    let page =
+        json!({"subsonic-response":{"status":"ok","searchResult3":{"song":songs}}}).to_string();
+    let (base, worker) = mock(vec![
+        (JSON, OK),
+        (
+            JSON,
+            r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[{"id":"1","name":"Singles"},{"id":3,"name":"Albums"}]}}}"#,
+        ),
+        (JSON, &page),
+        (
+            JSON,
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"id":201,"title":"Test"}]}}}"#,
+        ),
+    ]);
+    let session = navidrome(&base, "example").unwrap();
+    let libraries = session.libraries().unwrap();
+    assert_eq!(libraries[1].name, "Albums");
+    let mut cursor = Cursor::default();
+    let (first, more) = session
+        .browse(&libraries[1].id, "Test", &mut cursor)
+        .unwrap();
+    assert!(more && first.len() == 200);
+    let (next, more) = session
+        .browse(&libraries[1].id, "Test", &mut cursor)
+        .unwrap();
+    assert!(!more);
+    assert_eq!(next[0].id, "201");
+    let requests = worker.join().unwrap();
+    assert!(requests[1].starts_with("POST /media/rest/getMusicFolders.view "));
+    assert!(requests[2].contains("query=Test&musicFolderId=3"));
+    assert!(requests[2].contains("songOffset=0"));
+    assert!(requests[3].contains("songOffset=200"));
+}
+
+#[test]
+fn bookshelf_search_scans_past_unplayable_and_unrelated_books() {
+    let (base, worker) = mock(vec![
+        (
+            JSON,
+            r#"{"user":{"accessToken":"one","refreshToken":"two"}}"#,
+        ),
+        (
+            JSON,
+            r#"{"total":3,"results":[{"id":"book_a","media":{"numAudioFiles":2}},{"id":"book_b","media":{"numAudioFiles":1,"metadata":{"title":"Other"}}}]}"#,
+        ),
+        (
+            JSON,
+            r#"{"total":3,"results":[{"id":"book_c","media":{"numAudioFiles":1,"metadata":{"title":"Test","authorName":"Зоя"}}}]}"#,
+        ),
+    ]);
+    let session = audiobookshelf(&base, "reader", "fixture").unwrap();
+    let mut cursor = Cursor::default();
+    let (first, more) = session.browse("a", "зоя", &mut cursor).unwrap();
+    assert!(first.is_empty() && more);
+    let (second, more) = session.browse("a", "зоя", &mut cursor).unwrap();
+    assert!(!more);
+    assert_eq!(second[0].id, "book_c");
+    let requests = worker.join().unwrap();
+    assert!(requests[1].contains("&page=0 "));
+    assert!(requests[2].contains("&page=1 "));
 }

@@ -17,6 +17,16 @@ We measured the Linux release build with the Russian interface on Debian 13 unde
 
 The [ARM64 package running under QEMU](linux-arm64.png) shows the smaller Deck at 125% scaling.
 
+## Server libraries
+
+The desktop screenshots use a local Jellyfin test fixture with three music libraries. The first page shows 200 tracks. Searching for “Melody 233” finds the track without loading the next page first.
+
+![All libraries selected with Albums, Live Sessions and Archive in the sidebar](libraries.png)
+
+![A search for Melody 233 across all three libraries](library-search.png)
+
+Separate tests with Jellyfin 12.4.0 and Navidrome 0.65.0 used two libraries containing 235 and 3 FLAC files. Both servers returned track 233 in the larger library, excluded it from the other library and streamed the original bytes. Searches by artist and album returned all 238 tracks.
+
 ## Language selection
 
 The Linux player switched between German and Russian without restarting. On the next launch, it retained Russian even with a German system locale. The main playback screenshots above use English. The examples below include earlier builds with German controls.

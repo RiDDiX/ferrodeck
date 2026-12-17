@@ -46,6 +46,13 @@
 "Refresh" = "Aktualisieren";
 "Disconnect all and delete saved keys" = "Alle trennen und gespeicherte Schlüssel löschen";
 "Library" = "Bibliothek";
+"Libraries" = "Bibliotheken";
+"All libraries" = "Alle Bibliotheken";
+"Title, artist or album" = "Titel, Interpret oder Album";
+"Results for “%@”" = "Ergebnisse für „%@“";
+"Show all tracks" = "Alle Titel anzeigen";
+"Load more" = "Mehr laden";
+"Retry" = "Erneut versuchen";
 "Open Plex" = "Plex öffnen";
 "Check approval" = "Freigabe prüfen";
 "Cancel" = "Abbrechen";

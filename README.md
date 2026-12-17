@@ -56,6 +56,16 @@ FerroDeck follows your system language. English, German and Russian are availabl
 - **Ctrl+E** opens the 10-band EQ. Choose a preset or drag the sliders. Double-click a slider to reset it to 0 dB. The preamp ranges from −24 to +12 dB. Press **Esc** to return to the player.
 - Under **Sources**, [connect a service](docs/PROVIDERS.md). The bottom bar and EQ control this device. Remote controls for Volumio, Roon and Music Assistant appear under their respective sources.
 
+### Server libraries
+
+Connect a server under **Sources**. Choose a library by name or select **All libraries** to search across connected servers. Type your query and press **Enter** or **Search**. You can find a track before loading the page that contains it. Use **Load more** to extend the list. Changing the search leaves the playing track alone.
+
+- **Desktop** opens **Libraries** after sign-in. In a narrow window, open **List → Libraries**. To return from a local queue, choose **Show libraries** under the connected source.
+- **Android** lists libraries by service in the **Libraries** tab.
+- **iOS and iPadOS** list libraries under **Library → Sources**.
+
+[See the library browser and search results](docs/screenshots/README.md#server-libraries) or [check the search fields for each service](docs/PROVIDERS.md#browsing-and-search).
+
 ### Personal playlists
 
 Press **Ctrl+P** to open playlists. In Deck, use the musical note button. Choose “New playlist” (“New” in a compact window) to create a local list. Use “Add tracks” to include your current selection, then connect other servers or open local files. Drag a handle or use the arrows to reorder tracks. Removing tracks or deleting a playlist changes only the list.
@@ -68,7 +78,7 @@ Press **Ctrl+,** or open **Settings → Offline cache** to manage storage. The c
 
 Once FerroDeck has read a complete track, it can play it again without fetching the audio while the mapping remains valid. Incomplete downloads do not count as hits. The cache evicts the least recently used files first. It provides temporary storage only. After restarting, sign in again to load the server list. Cache only media you own or have permission to store locally.
 
-The server list contains up to 200 entries. The player reads the original file during playback. The queue between the network and decoder holds up to 512 KiB. Seeking may take much longer on servers without HTTP partial responses. Gapless transitions and persistent account storage are still pending.
+The player reads the original file during playback. The queue between the network and decoder holds up to 512 KiB. Seeking may take much longer on servers without HTTP partial responses. Gapless transitions and persistent account storage are still pending.
 
 ## Mobile apps
 

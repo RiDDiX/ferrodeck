@@ -2,10 +2,10 @@
 use super::{PlaybackError, PlaybackError::Unavailable};
 use ferrodeck_cache::{Cache, Usage as CacheInfo};
 use ferrodeck_playlists::{Format, Library, Playlist as SavedList, Track as MusicTrack};
+use ferrodeck_providers::browser::{Browser, MediaLibrary, Source};
 use ferrodeck_providers::{
     self as providers, Book, Chapter, OAuth, Remote, Roon, Session, Track, Transport, Zone,
 };
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -26,6 +26,20 @@ pub struct MusicTrack {
     pub artist: String,
     pub album: String,
     pub duration: Option<u32>,
+}
+
+#[uniffi::remote(Record)]
+pub struct MediaLibrary {
+    pub provider: String,
+    pub service: String,
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct TrackPage {
+    pub tracks: Vec<MusicTrack>,
+    pub has_more: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -91,7 +105,7 @@ enum Device {
 pub struct MusicLibrary {
     pub(super) cache: Cache,
     lists: Mutex<Library>,
-    sessions: Mutex<BTreeMap<String, (Session, Vec<Track>)>>,
+    browser: Mutex<Browser>,
     pending: Mutex<Option<Challenge>>,
     oauth: Mutex<Option<(String, OAuth)>>,
     remote: Mutex<Option<Device>>,
@@ -101,26 +115,43 @@ fn format(json: bool) -> Format {
     if json { Format::Json } else { Format::M3u8 }
 }
 
+fn music_track(scope: &str, track: &Track) -> MusicTrack {
+    MusicTrack {
+        provider: scope.into(),
+        id: track.id.clone(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        ..Default::default()
+    }
+}
+
 impl MusicLibrary {
     fn store(&self) -> Result<MutexGuard<'_, Library>> {
         self.lists.lock().map_err(|_| Unavailable)
     }
 
-    fn register(&self, session: Session) -> Result<()> {
-        let tracks = session.tracks()?;
-        self.sessions
-            .lock()
-            .map_err(|_| Unavailable)?
-            .insert(session.cache_scope(), (session, tracks));
+    fn browser(&self) -> Result<MutexGuard<'_, Browser>> {
+        self.browser.lock().map_err(|_| Unavailable)
+    }
+
+    fn register(&self, name: &'static str, session: Session) -> Result<()> {
+        let source = Source::connect(name, session)?;
+        self.browser()?.add(source);
         Ok(())
     }
 
     // An imported reference does not grant access to arbitrary server paths.
     pub(super) fn find(&self, track: &MusicTrack) -> Result<(Session, Track)> {
         let missing = || PlaybackError::invalid("source or track");
-        let sessions = self.sessions.lock().map_err(|_| Unavailable)?;
-        let (session, tracks) = sessions.get(&track.provider).ok_or_else(missing)?;
-        if let Some(info) = tracks.iter().find(|t| t.id == track.id) {
+        let browser = self.browser()?;
+        let source = browser
+            .sources()
+            .iter()
+            .find(|s| s.scope == track.provider)
+            .ok_or_else(missing)?;
+        let session = &source.session;
+        if let Some(info) = source.tracks.get(&track.id) {
             return Ok((session.clone(), info.clone()));
         }
         let info = session
@@ -144,7 +175,7 @@ impl MusicLibrary {
         Ok(Arc::new(Self {
             cache: Cache::open(Path::new(&cache_dir).join("media"))?,
             lists: Mutex::new(Library::open(Path::new(&directory).join("playlists.json"))?),
-            sessions: Mutex::default(),
+            browser: Mutex::default(),
             pending: Mutex::default(),
             oauth: Mutex::default(),
             remote: Mutex::default(),
@@ -219,30 +250,51 @@ impl MusicLibrary {
         json: bool,
         local: Vec<MusicTrack>,
     ) -> Result<u32> {
-        let mut catalog = self.catalog()?;
+        let mut catalog: Vec<_> = self
+            .browser()?
+            .sources()
+            .iter()
+            .flat_map(|source| {
+                source
+                    .tracks
+                    .values()
+                    .map(|t| music_track(&source.scope, t))
+            })
+            .collect();
         catalog.extend(local.into_iter().filter(|track| track.provider.is_empty()));
         Ok(self
             .store()?
             .import(format(json), &data, &name, Path::new(""), &catalog)? as u32)
     }
 
-    pub fn catalog(&self) -> Result<Vec<MusicTrack>> {
-        Ok(self
-            .sessions
-            .lock()
-            .map_err(|_| Unavailable)?
-            .iter()
-            .flat_map(|(provider, (_, tracks))| {
-                tracks.iter().map(|t| MusicTrack {
-                    provider: provider.clone(),
-                    id: t.id.clone(),
-                    title: t.title.clone(),
-                    artist: t.artist.clone(),
-                    album: t.album.clone(),
-                    ..Default::default()
-                })
-            })
-            .collect())
+    pub fn libraries(&self) -> Result<Vec<MediaLibrary>> {
+        Ok(self.browser()?.libraries())
+    }
+
+    pub fn refresh_libraries(&self) -> Result<Vec<MediaLibrary>> {
+        let fetch = self.browser()?.refresh();
+        let discovery = fetch();
+        let mut browser = self.browser()?;
+        browser.apply(discovery)?;
+        Ok(browser.libraries())
+    }
+
+    pub fn browse(
+        &self,
+        selection: Option<MediaLibrary>,
+        query: String,
+        more: bool,
+    ) -> Result<TrackPage> {
+        let mut search = self.browser()?.request(selection, &query, more)?;
+        let hits = search.fetch()?;
+        let has_more = self.browser()?.accept(search, &hits)?;
+        Ok(TrackPage {
+            tracks: hits
+                .iter()
+                .map(|(scope, track)| music_track(scope, track))
+                .collect(),
+            has_more,
+        })
     }
 
     pub fn cover(&self, track: MusicTrack) -> Result<Vec<u8>> {
@@ -299,7 +351,7 @@ impl MusicLibrary {
         secret: String,
     ) -> Result<Option<String>> {
         self.pending.lock().map_err(|_| Unavailable)?.take();
-        let session = match service.as_str() {
+        let (name, session) = match service.as_str() {
             "Plex" => {
                 let pin = providers::begin_plex()?;
                 let code = pin.code.clone();
@@ -312,10 +364,13 @@ impl MusicLibrary {
                 *self.pending.lock().map_err(|_| Unavailable)? = Some(Challenge::Jellyfin(pin));
                 return Ok(Some(code));
             }
-            "Navidrome" => providers::navidrome(&server, &secret)?,
-            "Emby" => providers::emby(&server, &user, &secret)?,
-            "Airsonic" => providers::airsonic(&server, &user, &secret)?,
-            "Audiobookshelf" => providers::audiobookshelf(&server, &user, &secret)?,
+            "Navidrome" => ("Navidrome", providers::navidrome(&server, &secret)?),
+            "Emby" => ("Emby", providers::emby(&server, &user, &secret)?),
+            "Airsonic" => ("Airsonic", providers::airsonic(&server, &user, &secret)?),
+            "Audiobookshelf" => (
+                "Audiobookshelf",
+                providers::audiobookshelf(&server, &user, &secret)?,
+            ),
             "Music Assistant" | "Volumio" | "Roon Server" => {
                 let device = if service == "Roon Server" {
                     Device::Roon(Box::new(Roon::connect(&server)?))
@@ -327,21 +382,21 @@ impl MusicLibrary {
             }
             _ => return Err(PlaybackError::invalid("service")),
         };
-        self.register(session)?;
+        self.register(name, session)?;
         Ok(None)
     }
 
     pub fn confirm_login(&self) -> Result<bool> {
         let mut pending = self.pending.lock().map_err(|_| Unavailable)?;
-        let session = match pending.as_ref().ok_or(Unavailable)? {
-            Challenge::Plex(pin) => pin.poll()?,
-            Challenge::Jellyfin(pin) => pin.poll()?,
+        let (name, session) = match pending.as_ref().ok_or(Unavailable)? {
+            Challenge::Plex(pin) => ("Plex", pin.poll()?),
+            Challenge::Jellyfin(pin) => ("Jellyfin", pin.poll()?),
         };
         let Some(session) = session else {
             return Ok(false);
         };
         pending.take();
-        self.register(session)?;
+        self.register(name, session)?;
         Ok(true)
     }
 
@@ -373,10 +428,10 @@ impl MusicLibrary {
         self.oauth.lock().map_err(|_| Unavailable)?.take();
         self.pending.lock().map_err(|_| Unavailable)?.take();
         self.remote.lock().map_err(|_| Unavailable)?.take();
-        let sessions = std::mem::take(&mut *self.sessions.lock().map_err(|_| Unavailable)?);
+        let sources = self.browser()?.disconnect();
         let mut result = Ok(());
-        for (session, _) in sessions.values() {
-            if let Err(e) = session.logout() {
+        for source in sources {
+            if let Err(e) = source.session.logout() {
                 result = Err(e.into())
             }
         }

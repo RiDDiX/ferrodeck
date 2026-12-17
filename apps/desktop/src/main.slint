@@ -17,6 +17,13 @@ import { Marquee, MarqueeTime } from "marquee.slint";
 export component PlayerWindow inherits Window {
     in property <Profile> profile;
     in property <NowPlaying> track;
+    in property <[string]> library-names;
+    in property <int> library-index: -1;
+    in property <bool> searching;
+    in property <bool> has-more;
+    in property <string> search-term;
+    callback search(int, string, bool);
+    callback refresh-libraries(string);
     in property <[string]> titles;
     in property <[Source]> services;
     in property <string> queue-name;
@@ -157,7 +164,7 @@ export component PlayerWindow inherits Window {
                     }
                     Text { text: "FerroDeck"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; }
                 }
-                for name[i] in [I18n.tr("Player"), root.compact ? I18n.tr("List") : I18n.tr("Queue"), "EQ", I18n.tr("Sources")] : Button {
+                for name[i] in [I18n.tr("Player"), root.compact ? I18n.tr("List") : root.library-index >= 0 ? I18n.tr("Libraries") : I18n.tr("Queue"), "EQ", I18n.tr("Sources")] : Button {
                     y: 12px; compact: root.compact; label: name; selected: root.page == i;
                     clicked => { root.navigate(i); }
                 }
@@ -191,10 +198,17 @@ export component PlayerWindow inherits Window {
                 chapter(i) => { root.chapter(i); }
                 filter(list, query) => { return root.filter(list, query); }
                 titles: root.titles;
+                library-names: root.library-names;
+                library-index: root.library-index;
+                has-more: root.has-more;
+                searching: root.searching;
+                search-term: root.search-term;
+                refresh-libraries(query) => { root.refresh-libraries(query); }
+                search(index, query, more) => { root.search(index, query, more); }
                 current: root.current;
                 show-list: root.page == 1;
                 active: root.running && root.message == "";
-                source: root.queue-name == "" ? I18n.tr("Queue") : root.queue-name;
+                source: root.library-index == 0 ? I18n.tr("All libraries") : root.queue-name == "" ? I18n.tr("Queue") : root.queue-name;
                 select(i) => { root.select(i); root.navigate(0); }
                 sources => { root.navigate(3); }
                 open => { root.open(); }

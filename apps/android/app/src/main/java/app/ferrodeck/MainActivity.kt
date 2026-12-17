@@ -111,7 +111,7 @@ private val mint = Color(0xff62d2c1)
 
 @Composable
 private fun Player(service: PlayerService) {
-    var library by rememberSaveable { mutableStateOf(false) }
+    var library by rememberSaveable { mutableStateOf<LibraryPage?>(null) }
     var deck by rememberSaveable { mutableStateOf(false) }
     var equalizer by rememberSaveable { mutableStateOf(false) }
     val opaque = highContrast()
@@ -137,7 +137,8 @@ private fun Player(service: PlayerService) {
                 Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).glass(dark, opaque)
                     .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
-                    IconButton(onClick = { library = true }, modifier = Modifier.description(stringResource(R.string.library))) {
+                    IconButton(onClick = { library = if (deck) LibraryPage.PLAYLISTS else LibraryPage.LIBRARIES },
+                        modifier = Modifier.description(stringResource(R.string.library))) {
                         val ink = colors.primary
                         Canvas(Modifier.size(24.dp)) {
                             val step = size.height / 4
@@ -153,7 +154,7 @@ private fun Player(service: PlayerService) {
                     TextButton(onClick = { equalizer = !equalizer }) { Text(stringResource(if (equalizer) R.string.back else R.string.eq)) }
                     LanguageMenu()
                 }
-                if (library) LibraryScreen(service, if (deck) 1 else 0) { library = false }
+                library?.let { LibraryScreen(service, it) { library = null } }
                 service.error?.let { Text(it.localized(), color = colors.error) }
                 BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).glass(dark, opaque, deck).padding(12.dp), contentAlignment = Alignment.Center) {
                     when {
@@ -171,7 +172,7 @@ private fun Player(service: PlayerService) {
                                 Text(stringResource(R.string.app_name), Modifier.padding(top = 12.dp, bottom = 24.dp),
                                     style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                                 Button(onClick = open) { Text(stringResource(R.string.choose_music)) }
-                                TextButton(onClick = { library = true }) {
+                                TextButton(onClick = { library = if (deck) LibraryPage.PLAYLISTS else LibraryPage.SOURCES }) {
                                     Text(stringResource(if (deck) R.string.open_playlists else R.string.connect_sources))
                                 }
                             }

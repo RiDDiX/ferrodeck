@@ -240,30 +240,23 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
                     _ => Err("This source is not available yet.".into()),
                 }
             };
-            let result = authorize().and_then(|session| match session.tracks() {
-                Ok(tracks) if !tracks.is_empty() => Ok((session, tracks)),
-                other => {
-                    let _ = session.logout();
-                    Err(other
-                        .err()
-                        .unwrap_or_else(|| "No playable tracks found.".into()))
-                }
-            });
+            let result =
+                authorize().and_then(|session| providers::browser::Source::connect(name, session));
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if generation.load(Ordering::Relaxed) != id {
-                    if let Ok((session, _)) = result {
-                        thread::spawn(move || session.logout());
+                    if let Ok(source) = result {
+                        thread::spawn(move || source.session.logout());
                     }
                     return;
                 }
                 ui.set_code("".into());
                 ui.set_pending("".into());
                 match result {
-                    Ok((session, tracks)) => {
+                    Ok(source) => {
                         ui.get_connected().set_row_data(i as usize, true);
                         ui.set_login_message("".into());
                         ui.set_page(1);
-                        let _ = tx.send(Command::Connected(name, session, tracks));
+                        let _ = tx.send(Command::Connected(source));
                     }
                     Err(error) => ui.set_login_message(error.into()),
                 }
@@ -425,7 +418,10 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
         let weak = ui.as_weak();
         move || {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_titles().row_count() == 0 {
+                if ui.get_titles().row_count() == 0
+                    && ui.get_track().title.is_empty()
+                    && ui.get_library_index() < 0
+                {
                     pick_files(&ui, &tx);
                 } else {
                     let _ = tx.send(Command::Toggle);
@@ -446,6 +442,18 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
     bind!(on_mode, Mode, shuffled, repeat);
     bind!(on_deck_changed, Deck, deck);
     bind!(on_chapter, Chapter, index);
+    ui.on_refresh_libraries({
+        let tx = tx.clone();
+        move |query| {
+            let _ = tx.send(Command::Refresh(query.into()));
+        }
+    });
+    ui.on_search({
+        let tx = tx.clone();
+        move |index, query, more| {
+            let _ = tx.send(Command::Search(index, query.into(), more));
+        }
+    });
     ui.on_browse({
         let tx = tx.clone();
         move |i| {

@@ -27,6 +27,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import uniffi.ferrodeck_ffi.Chapter
 import uniffi.ferrodeck_ffi.MusicLibrary
 import uniffi.ferrodeck_ffi.MusicTrack
@@ -49,6 +50,9 @@ class PlayerService : Service() {
     private var opened: Track? = null
     private val shelf = lazy { MusicLibrary(filesDir.path, cacheDir.path) }
     internal val library get() = shelf.value
+    // A newer native request cancels an older one still running and discards its late result.
+    internal suspend fun <T> libraryRequest(action: MusicLibrary.() -> T) =
+        withContext(Dispatchers.IO) { library.action() }
     private val network = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var queue = emptyList<MusicTrack>()
     private var chosen = emptySet<Uri>()
@@ -222,7 +226,7 @@ class PlayerService : Service() {
         }
     }
 
-    internal fun disconnect() = command {
+    internal suspend fun disconnect() = withContext(worker.asCoroutineDispatcher()) {
         authorization = null
         if (current?.provider?.isNotEmpty() == true) {
             worker.removeCallbacks(tick)
@@ -231,6 +235,9 @@ class PlayerService : Service() {
             current = null
             status = null
             queue = emptyList()
+            chapters = emptyList()
+            hasPrevious = false
+            hasNext = false
             finishPlayback()
         }
         library.disconnect()

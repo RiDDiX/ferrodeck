@@ -1,6 +1,6 @@
 import { I18n } from "i18n.slint";
 import { ListView, LineEdit, ComboBox } from "std-widgets.slint";
-import { LightEdge, Theme, Button, Artwork, Mono } from "controls.slint";
+import { LightEdge, Theme, Action, Button, Artwork, Mono } from "controls.slint";
 import { Marquee } from "marquee.slint";
 
 export struct ResultRow {
@@ -30,16 +30,32 @@ export component Library inherits Rectangle {
     in property <bool> active;
     in property <string> source;
     pure callback filter([string], string) -> [ResultRow];
+    in property <[string]> library-names;
+    in property <int> library-index: -1;
+    in property <bool> searching;
+    in property <bool> has-more;
+    in property <string> search-term;
+    callback search(int, string, bool);
+    callback refresh-libraries(string);
+    private property <bool> remote: show-list && library-index >= 0;
+    private property <bool> wide: self.width >= 660px;
+    private property <bool> choosing;
+    private property <length> sidebar: wide && remote ? min(300px, self.width * 0.34) : 0px;
     private property <string> query;
-    private property <[ResultRow]> rows: filter(titles, show-list ? query : "");
-    changed show-list => { query = ""; }
-    changed titles => { query = ""; }
+    private property <[ResultRow]> rows: filter(titles, show-list && !remote ? query : "");
+    init => { if remote { query = search-term; } }
+    changed show-list => { query = remote ? search-term : ""; choosing = false; }
+    changed search-term => { query = search-term; }
+    changed titles => { if !remote { query = ""; } }
+    function submit() {
+        if !searching || query != search-term { search(library-index, query, false); }
+    }
     callback select(int);
     callback open;
     callback sources;
     private property <bool> split: !root.show-list && self.width >= 684px && self.titles.length > 0;
-    private property <bool> list: split || (show-list && self.titles.length > 0);
-    private property <length> panel: split ? clamp(self.width * 0.43, 320px, 480px) : self.width;
+    private property <bool> list: split || remote || (show-list && self.titles.length > 0);
+    private property <length> panel: split ? clamp(self.width * 0.43, 320px, 480px) : self.width - (sidebar > 0px ? sidebar + 12px : 0px);
     if root.split || !root.list : details := Rectangle {
         x: 0px;
         width: parent.width - (root.split ? root.panel + 24px : 0px);
@@ -108,24 +124,95 @@ export component Library inherits Rectangle {
             }
         }
     }
-    if root.list : Rectangle {
+    if root.remote && (root.wide || root.choosing) : Rectangle {
+        width: root.wide ? root.sidebar : parent.width;
+        x: 0px; background: Theme.glass; border-radius: 8px;
+        LightEdge { inset: 8px; }
+        Text {
+            x: 14px; y: 0px; height: 48px; vertical-alignment: center;
+            text: I18n.tr("Libraries"); color: Theme.text; font-size: 16px; font-weight: 600;
+        }
+        Action {
+            x: parent.width - 44px; y: 8px; label: I18n.tr("Refresh");
+            icon: "M20 5 V11 H14 M20 11 A8 8 0 1 0 19 16";
+            clicked => { if !root.searching { root.refresh-libraries(root.query); } }
+        }
+        ListView {
+            y: 48px; height: parent.height - self.y;
+            for name[i] in root.library-names : Rectangle {
+                height: 46px;
+                private property <bool> selected: root.library-index == i;
+                background: selected || library-touch.has-hover ? Theme.hover : transparent;
+                border-width: keys.has-focus ? 2px : 0px; border-color: Theme.accent;
+                accessible-role: button;
+                accessible-label: library-caption.text;
+                accessible-action-default => { choose(); }
+                function choose() {
+                    root.choosing = false;
+                    root.search(i, root.query, false);
+                }
+                if selected : Rectangle { x: 0px; width: 3px; background: Theme.accent; }
+                library-caption := Marquee {
+                    x: 14px; width: parent.width - 26px;
+                    text: i == 0 ? I18n.tr("All libraries") : name;
+                    color: parent.selected ? Theme.accent : Theme.text;
+                    active: root.active && (parent.selected || library-touch.has-hover || keys.has-focus);
+                    background: parent.selected || library-touch.has-hover ? Theme.hover : Theme.panel;
+                }
+                library-touch := TouchArea { clicked => { parent.choose(); } mouse-cursor: pointer; }
+                keys := FocusScope {
+                    width: 0px;
+                    key-pressed(ev) => {
+                        if ev.text == Key.Return || ev.text == Key.Space { parent.choose(); return accept; }
+                        return reject;
+                    }
+                }
+            }
+        }
+    }
+    if root.list && !(root.remote && !root.wide && root.choosing) : Rectangle {
         x: parent.width - self.width; width: root.panel;
         background: Theme.glass; border-radius: 8px;
         LightEdge { inset: 8px; }
         HorizontalLayout {
             y: 0px; height: 48px; padding-left: 16px; padding-right: 16px; spacing: 8px;
+            if root.remote && !root.wide : Button {
+                y: 8px; label: I18n.tr("Libraries"); selected: true;
+                clicked => { root.choosing = true; }
+            }
             heading := Marquee {
                 text: root.source; active: root.active; color: Theme.text; background: Theme.panel;
                 font-size: 15px; font-weight: 600; horizontal-stretch: 1;
             }
-            if root.show-list : LineEdit {
+            if root.show-list && !root.remote : LineEdit {
                 y: 8px; height: 32px; width: min(320px, parent.width * 0.36);
                 text <=> root.query;
                 placeholder-text: I18n.tr("Search"); accessible-label: I18n.tr("Search this list");
             }
-            Mono { width: max(30px, self.preferred-width); text: "\{root.rows.length}"; horizontal-alignment: right; }
+            Mono { width: max(30px, self.preferred-width); text: "\{root.rows.length}" + (root.has-more && root.library-index >= 0 ? "+" : ""); horizontal-alignment: right; }
         }
-        if root.rows.length == 0 : Text {
+        if root.remote : HorizontalLayout {
+            y: 48px; height: 36px; padding-left: 12px; padding-right: 12px; spacing: 6px;
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> root.query;
+                placeholder-text: root.library-index == 0 ? I18n.tr("Search all libraries") : I18n.tr("Search library");
+                accessible-label: self.placeholder-text;
+                accepted(value) => { root.submit(); }
+                edited(value) => { if value == "" && root.search-term != "" { root.search(root.library-index, "", false); } }
+            }
+            Button { label: I18n.tr("Search"); primary: true; clicked => { root.submit(); } }
+        }
+        if root.remote && (root.has-more || root.searching) : HorizontalLayout {
+            y: parent.height - 42px; height: 36px; alignment: center;
+            if root.searching : Mono { text: I18n.tr("Loading…"); color: Theme.dim; }
+            if !root.searching : Button {
+                label: I18n.tr("Load more"); selected: true;
+                clicked => { root.search(root.library-index, root.search-term, true); }
+            }
+        }
+        if root.rows.length == 0 && !root.searching : Text {
+            y: queue.y; height: queue.height;
             text: I18n.tr("No results"); horizontal-alignment: center; vertical-alignment: center;
             color: Theme.dim; font-size: 14px;
         }
@@ -134,7 +221,8 @@ export component Library inherits Rectangle {
             triggered => { self.running = false; }
         }
         queue := ListView {
-            y: 48px; height: max(1px, parent.height - self.y);
+            y: root.remote ? 92px : 48px;
+            height: max(1px, parent.height - self.y - (root.remote && (root.has-more || root.searching) ? 48px : 0px));
 
             // Only visible rows with overflowing text compete for a slot.
             private property <int> first: -1;
@@ -144,7 +232,7 @@ export component Library inherits Rectangle {
             private property <int> round;
             private property <bool> single: root.split || heading.enabled;
             private property <[ResultRow]> items: root.rows;
-            changed items => { self.content-y = 0px; clear(); }
+            changed items => { if !root.remote || items.length == 0 { self.content-y = 0px; } clear(); }
             changed single => { clear(); }
             // Resume after the last completed row and wrap at the end.
             pure function earlier(i: int, j: int) -> bool {

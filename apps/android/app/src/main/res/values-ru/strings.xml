@@ -1,5 +1,15 @@
 <resources>
-    <string name="library">Плейлисты, источники и кэш</string>
+    <string name="library">Медиатеки, источники, плейлисты и кэш</string>
+    <string name="libraries">Медиатеки</string>
+    <string name="all_libraries">Все медиатеки</string>
+    <string name="search_all">Поиск по всем медиатекам</string>
+    <string name="search_library">Поиск в этой медиатеке</string>
+    <string name="search">Найти</string>
+    <string name="results_for">Результаты по запросу «%1$s»</string>
+    <string name="no_libraries">Нет доступных медиатек. Подключите медиасервер, чтобы увидеть его медиатеки.</string>
+    <string name="no_tracks">Треки не найдены.</string>
+    <string name="load_more">Загрузить ещё</string>
+    <string name="library_failed">Не удалось загрузить медиатеку. Проверьте подключение и повторите попытку.</string>
     <string name="open">Открыть</string>
     <string name="full_mode">Полный</string>
     <string name="deck_mode">Пульт</string>

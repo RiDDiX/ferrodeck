@@ -120,10 +120,9 @@ impl PlexChallenge {
             "X-Plex-Token",
             sensitive(required(&resource["accessToken"])?)?,
         );
-        let library = Library::open(&server, headers)?;
         Ok(Some(Session {
             server,
-            login: Arc::new(Login::Plex(library)),
+            login: Arc::new(Login::Plex(Account { headers })),
         }))
     }
 }
@@ -198,9 +197,8 @@ fn verify_server(resource: &Value, client: &Client) -> Result<Server, String> {
     Err("Could not verify a direct HTTPS connection to Plex.".into())
 }
 
-pub(super) struct Library {
+pub(super) struct Account {
     headers: HeaderMap,
-    section: u64,
 }
 
 fn numeric(s: &str) -> bool {
@@ -226,45 +224,72 @@ pub(super) fn media_key(key: &str, cover: bool) -> bool {
     }
 }
 
-impl Library {
-    fn open(server: &Server, headers: HeaderMap) -> Result<Self, String> {
+impl Account {
+    pub(super) fn libraries(&self, server: &Server) -> Result<Vec<Library>, String> {
         let data = json(
             server
                 .client
                 .get(server.url("library/sections"))
-                .headers(headers.clone())
+                .headers(self.headers.clone())
                 .header("Accept", "application/json"),
         )?;
-        let mut sections = data["MediaContainer"]["Directory"]
+        let sections = data["MediaContainer"]["Directory"]
             .as_array()
             .ok_or(INVALID)?
             .iter()
-            .filter(|s| s["type"] == "artist");
-        let lib = sections.next().ok_or("No Plex music library found.")?;
-        if sections.next().is_some() {
-            return Err(
-                "Multiple music libraries found. Library selection is not supported yet.".into(),
-            );
+            .filter(|s| s["type"] == "artist")
+            .map(|s| {
+                let library = Library::new(&s["key"], &s["title"])?;
+                if !numeric(&library.id) {
+                    return Err(INVALID.into());
+                }
+                Ok(library)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if sections.is_empty() {
+            return Err("No Plex music library found.".into());
         }
-        let section = required(&lib["key"])?.parse().map_err(|_| INVALID)?;
-        Ok(Self { headers, section })
+        Ok(sections)
     }
 
-    pub(super) fn tracks(&self, server: &Server) -> Result<Vec<Track>, String> {
-        let data = json(
-            server
-                .client
-                .get(server.url(&format!("library/sections/{}/all?type=10", self.section)))
-                .headers(self.headers.clone())
-                .header("Accept", "application/json")
-                .header("X-Plex-Container-Start", "0")
-                .header("X-Plex-Container-Size", LIMIT.to_string()),
-        )?;
-        let items = data["MediaContainer"]["Metadata"]
-            .as_array()
-            .ok_or(INVALID)?;
+    pub(super) fn browse(
+        &self,
+        server: &Server,
+        section: &str,
+        query: &str,
+        cursor: &mut Cursor,
+    ) -> Result<(Vec<Track>, bool), String> {
+        if !numeric(section) {
+            return Err(INVALID.into());
+        }
+        let mut request = server
+            .client
+            .get(server.url(&format!(
+                "library/sections/{section}/all?type=10&sort=title"
+            )))
+            .headers(self.headers.clone())
+            .header("Accept", "application/json")
+            .header("X-Plex-Container-Start", cursor.offset.to_string())
+            .header("X-Plex-Container-Size", LIMIT.to_string());
+        if !query.is_empty() {
+            request = request.query(&[
+                ("push", "1"),
+                ("title", query),
+                ("or", "1"),
+                ("artist.title", query),
+                ("or", "1"),
+                ("album.title", query),
+                ("pop", "1"),
+            ]);
+        }
+        let data = json(request)?;
+        let container = &data["MediaContainer"];
+        if container["size"] == 0 && container["Metadata"].is_null() {
+            return Ok((Vec::new(), false));
+        }
+        let items = container["Metadata"].as_array().ok_or(INVALID)?;
         let mut tracks = Vec::new();
-        for item in items.iter().take(LIMIT) {
+        for item in items {
             let Some([part]) = item["Media"][0]["Part"].as_array().map(Vec::as_slice) else {
                 continue;
             };
@@ -296,7 +321,7 @@ impl Library {
                     .or_else(|| positive(&item["Media"][0]["bitrate"])),
             });
         }
-        Ok(tracks)
+        Ok((tracks, cursor.advance(items, &container["totalSize"])?))
     }
 
     pub(super) fn media(
@@ -390,11 +415,46 @@ mod tests {
     }
 
     #[test]
+    fn paging_counts_missing_parts_and_stops_on_empty_results() {
+        let rows: Vec<_> = (1..=200).map(|id| json!({"ratingKey":id})).collect();
+        let data = json!({"MediaContainer":{"totalSize":201,"Metadata":rows}}).to_string();
+        let (base, worker) = mock(vec![
+            (JSON, &data),
+            (
+                JSON,
+                r#"{"MediaContainer":{"totalSize":201,"Metadata":[{"ratingKey":201,"title":"Rare","Media":[{"Part":[{"key":"/library/parts/201/1/file.flac"}]}]}]}}"#,
+            ),
+            (JSON, r#"{"MediaContainer":{"size":0}}"#),
+        ]);
+        let session = Session {
+            server: Server::new(&base).unwrap(),
+            login: Arc::new(Login::Plex(Account {
+                headers: headers("example"),
+            })),
+        };
+        let mut cursor = Cursor::default();
+        assert!(session.browse("a", "", &mut cursor).is_err());
+        let (first, more) = session.browse("3", "", &mut cursor).unwrap();
+        assert!(more && first.is_empty());
+        let (next, more) = session.browse("3", "", &mut cursor).unwrap();
+        assert!(!more);
+        assert_eq!(next[0].title, "Rare");
+        let (hits, more) = session
+            .browse("3", "missing", &mut Cursor::default())
+            .unwrap();
+        assert!(hits.is_empty() && !more);
+        let requests = worker.join().unwrap();
+        assert!(requests[0].contains("x-plex-container-start: 0"));
+        assert!(requests[1].contains("x-plex-container-start: 200"));
+        assert!(requests[1].contains("x-plex-container-size: 200"));
+    }
+
+    #[test]
     fn direct_audio_and_cover_with_resource_token() {
         let (base, worker) = mock(vec![
             (
                 JSON,
-                r#"{"MediaContainer":{"Directory":[{"key":"7","type":"artist"}]}}"#,
+                r#"{"MediaContainer":{"Directory":[{"key":"2","type":"movie"},{"key":"4","type":"artist","title":"Pop"},{"key":"7","type":"artist","title":"Jazz"}]}}"#,
             ),
             (
                 JSON,
@@ -408,12 +468,17 @@ mod tests {
         let server = Server::new(&base).unwrap();
         let mut headers = headers("example");
         headers.insert("X-Plex-Token", sensitive("pms-only").unwrap());
-        let lib = Library::open(&server, headers).unwrap();
         let session = Session {
             server,
-            login: Arc::new(Login::Plex(lib)),
+            login: Arc::new(Login::Plex(Account { headers })),
         };
-        let tracks = session.tracks().unwrap();
+        let libraries = session.libraries().unwrap();
+        assert_eq!(libraries.len(), 2);
+        assert_eq!(libraries[1].name, "Jazz");
+        let (tracks, more) = session
+            .browse(&libraries[1].id, "Süd & West", &mut Cursor::default())
+            .unwrap();
+        assert!(!more);
         assert_eq!(tracks[0].artist, "Nord");
         assert_eq!(tracks[0].number, Some(4));
         assert_eq!(tracks[0].year, Some(2021));
@@ -427,7 +492,8 @@ mod tests {
         let stream = session.stream(&tracks[0].id, Transfer::default()).unwrap();
         assert_eq!(std::io::read_to_string(stream).unwrap(), "fLaC");
         let requests = worker.join().unwrap();
-        assert!(requests[1].starts_with("GET /media/library/sections/7/all?type=10 "));
+        assert!(requests[1].starts_with("GET /media/library/sections/7/all?type=10&"));
+        assert!(requests[1].contains("push=1&title=S%C3%BCd+%26+West&or=1&artist.title=S%C3%BCd+%26+West&or=1&album.title=S%C3%BCd+%26+West&pop=1"));
         assert!(requests[3].starts_with("GET /library/parts/5/123/file.flac?download=1 "));
         assert!(
             requests

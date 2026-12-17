@@ -1,5 +1,15 @@
 <resources>
-    <string name="library">Playlists, Quellen und Cache</string>
+    <string name="library">Bibliotheken, Quellen, Playlists und Cache</string>
+    <string name="libraries">Bibliotheken</string>
+    <string name="all_libraries">Alle Bibliotheken</string>
+    <string name="search_all">Alle Bibliotheken durchsuchen</string>
+    <string name="search_library">Diese Bibliothek durchsuchen</string>
+    <string name="search">Suchen</string>
+    <string name="results_for">Ergebnisse für „%1$s“</string>
+    <string name="no_libraries">Keine Bibliotheken verfügbar. Verbinde einen Medienserver, um seine Bibliotheken zu sehen.</string>
+    <string name="no_tracks">Keine Titel gefunden.</string>
+    <string name="load_more">Mehr laden</string>
+    <string name="library_failed">Bibliothek konnte nicht geladen werden. Prüfe die Verbindung und versuche es erneut.</string>
     <string name="open">Öffnen</string>
     <string name="full_mode">Full</string>
     <string name="deck_mode">Deck</string>
