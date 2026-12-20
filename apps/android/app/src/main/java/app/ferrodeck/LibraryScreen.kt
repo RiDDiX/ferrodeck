@@ -277,7 +277,9 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
                 }
             } else {
                 val account = provider in listOf("Airsonic", "Emby", "Audiobookshelf")
-                val token = provider == "Navidrome" || provider == "Music Assistant"
+                val assistant = provider == "Music Assistant"
+                val token = provider == "Navidrome" || assistant
+                val http = assistant && server.trimStart().startsWith("http://", ignoreCase = true)
                 val scope = "$provider\n${server.trim()}"
                 val pin = code
                 if (pin != null) {
@@ -297,18 +299,26 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
                 } else {
                     if (provider == "Roon Server") Text(stringResource(R.string.roon_hint))
                     if (provider == "Volumio") Text(stringResource(R.string.volumio_hint))
+                    if (assistant) Text(stringResource(R.string.assistant_hint))
                     if (provider != "Plex") OutlinedTextField(server, { server = it; secret = "" }, Modifier.fillMaxWidth(),
+                        placeholder = { if (assistant) Text(stringResource(R.string.assistant_address)) },
                         singleLine = true, label = { Text(stringResource(R.string.server_address)) })
                     if (account) OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), singleLine = true,
                         label = { Text(stringResource(R.string.username)) })
                     if (account || token) OutlinedTextField(secret, { secret = it }, Modifier.fillMaxWidth(), singleLine = true,
-                        label = { Text(stringResource(if (token) R.string.api_key else R.string.password)) },
+                        label = { Text(stringResource(when {
+                            assistant -> R.string.profile_token
+                            token -> R.string.api_key
+                            else -> R.string.password
+                        })) },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
                     if (token) Text(stringResource(R.string.token_hint))
+                    if (http) Text(stringResource(R.string.http_warning), color = MaterialTheme.colorScheme.error)
                     Button({
                         val value = secret
                         secret = ""
+                        notice = ""
                         val name = provider
                         val address = server.trim()
                         val username = user
@@ -326,15 +336,15 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
                                 } else showLibraries()
                             }
                         }
-                    }, enabled = !busy) { Text(stringResource(R.string.connect)) }
+                    }, enabled = !busy) { Text(stringResource(if (http) R.string.connect_http else R.string.connect)) }
                 }
             }
             if (notice.isNotEmpty()) Text(notice)
             player.authorization?.let { Text(it.localized()) }
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton({ run {
-                    player.libraryRequest { refreshLibraries() }
-                    refreshZones()
+                    try { player.libraryRequest { refreshLibraries() } }
+                    finally { refreshZones() }
                 } }) { Text(stringResource(R.string.refresh)) }
                 TextButton({
                     run {
@@ -348,18 +358,32 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
                 }) { Text(stringResource(R.string.disconnect_all)) }
             }
         }
+        if (zones.isNotEmpty()) item {
+            Text(stringResource(R.string.remote_control), style = MaterialTheme.typography.titleMedium)
+        }
         itemsIndexed(zones) { _, zone ->
+            fun send(action: Transport) = run {
+                withContext(Dispatchers.IO) { lib.control(zone.id, action) }
+                refreshZones()
+            }
             Text(stringResource(R.string.zone_track, zone.name, zone.title, zone.artist))
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                fun send(action: Transport) = run {
-                    withContext(Dispatchers.IO) { lib.control(zone.id, action) }
-                    refreshZones()
-                }
                 TextButton({ send(Transport.PREVIOUS) }) { Text(stringResource(R.string.previous)) }
                 TextButton({ send(if (zone.playing) Transport.PAUSE else Transport.PLAY) }) {
                     Text(stringResource(if (zone.playing) R.string.pause else R.string.play))
                 }
                 TextButton({ send(Transport.NEXT) }) { Text(stringResource(R.string.next)) }
+            }
+            zone.volume?.let { volume ->
+                Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ send(Transport.VOLUME_DOWN) }, Modifier.description(stringResource(R.string.volume_down))) {
+                        Text(stringResource(R.string.decrease))
+                    }
+                    Text(stringResource(R.string.zone_volume, stringResource(R.string.volume), volume.toInt()))
+                    TextButton({ send(Transport.VOLUME_UP) }, Modifier.description(stringResource(R.string.volume_up))) {
+                        Text(stringResource(R.string.increase))
+                    }
+                }
             }
         }
     }

@@ -1,5 +1,7 @@
 //! Plex PIN with a temporary device key. Only owned servers with direct TLS.
 use super::*;
+use crate::browser::{LibraryItem, LibraryView};
+use crate::catalog::{Page, item_id};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
 use ring::{
     rand::SystemRandom,
@@ -85,7 +87,7 @@ impl PlexChallenge {
         Ok(format!("{message}.{}", BASE64.encode(signature.as_ref())))
     }
 
-    pub fn poll(&self) -> Result<Option<Session>, String> {
+    pub fn poll(&self) -> Result<Option<Vec<Session>>, String> {
         if Instant::now() >= self.expires {
             return Err("Plex PIN expired.".into());
         }
@@ -112,37 +114,61 @@ impl PlexChallenge {
                 .header("Accept", "application/json")
                 .header("X-Plex-Token", sensitive(token)?),
         )?;
-        let resource = owned_server(&resources)?;
-        let server = verify_server(resource, &self.cloud.client)?;
-        // Send the media server only the token for the verified resource.
-        let mut headers = headers(&self.client_id);
-        headers.insert(
-            "X-Plex-Token",
-            sensitive(required(&resource["accessToken"])?)?,
-        );
-        Ok(Some(Session {
-            server,
-            login: Arc::new(Login::Plex(Account { headers })),
-        }))
+        sessions(&resources, &self.client_id, |r| {
+            verify_server(r, &self.cloud.client)
+        })
+        .map(Some)
     }
 }
 
-fn owned_server(resources: &Value) -> Result<&Value, String> {
-    let mut servers = resources.as_array().ok_or(INVALID)?.iter().filter(|r| {
-        r["product"] == "Plex Media Server"
-            && r["owned"] == true
-            && r["presence"] == true
-            && r["provides"]
-                .as_str()
-                .is_some_and(|s| s.split(',').any(|p| p.trim() == "server"))
-    });
-    let server = servers
-        .next()
-        .ok_or("None of your Plex servers are online.")?;
-    if servers.next().is_some() {
-        return Err("Multiple Plex servers found. Server selection is not supported yet.".into());
+fn sessions(
+    resources: &Value,
+    client_id: &str,
+    verify: impl Fn(&Value) -> Result<Server, String>,
+) -> Result<Vec<Session>, String> {
+    let servers: Vec<_> = resources
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .filter(|r| {
+            r["product"] == "Plex Media Server"
+                && r["owned"] == true
+                && r["presence"] == true
+                && r["provides"]
+                    .as_str()
+                    .is_some_and(|s| s.split(',').any(|p| p.trim() == "server"))
+        })
+        .collect();
+    let mut sessions = Vec::new();
+    let mut failure = "None of your Plex servers are online.".to_owned();
+    for (index, resource) in servers.iter().enumerate() {
+        let session = verify(resource).and_then(|server| {
+            // Send each media server only its own resource token.
+            let mut headers = headers(client_id);
+            headers.insert(
+                "X-Plex-Token",
+                sensitive(required(&resource["accessToken"])?)?,
+            );
+            let name = (servers.len() > 1).then(|| {
+                resource["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(|| format!("Plex {}", index + 1), str::to_owned)
+            });
+            Ok(Session {
+                server,
+                login: Arc::new(Login::Plex(Account { headers, name })),
+            })
+        });
+        match session {
+            Ok(session) => sessions.push(session),
+            Err(error) => failure = error,
+        }
     }
-    Ok(server)
+    if sessions.is_empty() {
+        return Err(failure);
+    }
+    Ok(sessions)
 }
 
 fn direct_url(connection: &Value) -> Option<Url> {
@@ -199,6 +225,7 @@ fn verify_server(resource: &Value, client: &Client) -> Result<Server, String> {
 
 pub(super) struct Account {
     headers: HeaderMap,
+    name: Option<String>,
 }
 
 fn numeric(s: &str) -> bool {
@@ -233,19 +260,27 @@ impl Account {
                 .headers(self.headers.clone())
                 .header("Accept", "application/json"),
         )?;
-        let sections = data["MediaContainer"]["Directory"]
-            .as_array()
-            .ok_or(INVALID)?
-            .iter()
-            .filter(|s| s["type"] == "artist")
-            .map(|s| {
-                let library = Library::new(&s["key"], &s["title"])?;
-                if !numeric(&library.id) {
-                    return Err(INVALID.into());
-                }
-                Ok(library)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let container = &data["MediaContainer"];
+        let mut sections = Vec::new();
+        let directories = match &container["Directory"] {
+            Value::Array(rows) => rows,
+            Value::Null if container["size"] == 0 => {
+                return Err("No Plex music library found.".into());
+            }
+            _ => return Err(INVALID.into()),
+        };
+        for section in directories.iter().filter(|s| s["type"] == "artist") {
+            let Ok(mut library) = Library::new(&section["key"], &section["title"], true) else {
+                continue;
+            };
+            if !numeric(&library.id) {
+                continue;
+            }
+            if let Some(server) = &self.name {
+                library.name = format!("{server} · {}", library.name);
+            }
+            sections.push(library);
+        }
         if sections.is_empty() {
             return Err("No Plex music library found.".into());
         }
@@ -259,14 +294,50 @@ impl Account {
         query: &str,
         cursor: &mut Cursor,
     ) -> Result<(Vec<Track>, bool), String> {
+        let (_, tracks, more) =
+            self.page(server, section, LibraryView::Tracks, "", query, cursor)?;
+        Ok((tracks, more))
+    }
+
+    pub(super) fn catalog(
+        &self,
+        server: &Server,
+        section: &str,
+        view: LibraryView,
+        parent: &str,
+        cursor: &mut Cursor,
+    ) -> Result<Page, String> {
+        self.page(server, section, view, parent, "", cursor)
+    }
+
+    fn page(
+        &self,
+        server: &Server,
+        section: &str,
+        view: LibraryView,
+        parent: &str,
+        query: &str,
+        cursor: &mut Cursor,
+    ) -> Result<Page, String> {
         if !numeric(section) {
             return Err(INVALID.into());
         }
+        let (kind, number) = match view {
+            LibraryView::Artists => ("artist", 8),
+            LibraryView::Albums => ("album", 9),
+            LibraryView::Tracks => ("track", 10),
+        };
+        let path = if parent.is_empty() {
+            format!("library/sections/{section}/all?type={number}&sort=title")
+        } else if numeric(parent) && view != LibraryView::Artists {
+            // PMS orders album children by disc and track, including across pages.
+            format!("library/metadata/{parent}/children")
+        } else {
+            return Err(INVALID.into());
+        };
         let mut request = server
             .client
-            .get(server.url(&format!(
-                "library/sections/{section}/all?type=10&sort=title"
-            )))
+            .get(server.url(&path))
             .headers(self.headers.clone())
             .header("Accept", "application/json")
             .header("X-Plex-Container-Start", cursor.offset.to_string())
@@ -284,21 +355,50 @@ impl Account {
         }
         let data = json(request)?;
         let container = &data["MediaContainer"];
+        if !container["librarySectionID"].is_null()
+            && item_id(&container["librarySectionID"])? != section
+        {
+            return Err(INVALID.into());
+        }
         if container["size"] == 0 && container["Metadata"].is_null() {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), Vec::new(), false));
         }
         let items = container["Metadata"].as_array().ok_or(INVALID)?;
+        let mut groups = Vec::new();
         let mut tracks = Vec::new();
         for item in items {
+            if item["type"].as_str().is_some_and(|t| t != kind) {
+                continue;
+            }
+            let cover_id = [&item["thumb"], &item["parentThumb"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .find(|key| media_key(key, true))
+                .map(str::to_owned);
+            if view != LibraryView::Tracks {
+                let id = item_id(&item["ratingKey"])?;
+                if !numeric(&id) {
+                    return Err(INVALID.into());
+                }
+                let year = positive(&item["year"]).map(|n| n.to_string());
+                groups.push(LibraryItem {
+                    id,
+                    title: required(&item["title"])?.into(),
+                    subtitle: [item["parentTitle"].as_str(), year.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                    cover_id,
+                });
+                continue;
+            }
             let Some([part]) = item["Media"][0]["Part"].as_array().map(Vec::as_slice) else {
                 continue;
             };
             let Some(id) = part["key"].as_str().filter(|s| media_key(s, false)) else {
                 continue;
             };
-            let thumb = item["thumb"]
-                .as_str()
-                .or_else(|| item["parentThumb"].as_str());
             let audio = part["Stream"]
                 .as_array()
                 .and_then(|streams| streams.iter().find(|s| s["streamType"] == 2))
@@ -312,7 +412,7 @@ impl Account {
                     .unwrap_or_default()
                     .into(),
                 album: item["parentTitle"].as_str().unwrap_or_default().into(),
-                cover_id: thumb.filter(|s| media_key(s, true)).map(str::to_owned),
+                cover_id,
                 number: positive(&item["index"]),
                 year: positive(&item["year"]).or_else(|| positive(&item["parentYear"])),
                 genre: names(&item["Genre"]),
@@ -321,7 +421,11 @@ impl Account {
                     .or_else(|| positive(&item["Media"][0]["bitrate"])),
             });
         }
-        Ok((tracks, cursor.advance(items, &container["totalSize"])?))
+        Ok((
+            groups,
+            tracks,
+            cursor.advance(items, &container["totalSize"])?,
+        ))
     }
 
     pub(super) fn media(
@@ -403,15 +507,107 @@ mod tests {
             connection["uri"] = json!(address);
             assert!(direct_url(&connection).is_none());
         }
-        let candidate =
-            json!({"product":"Plex Media Server","owned":true,"provides":"server","presence":true});
-        assert!(owned_server(&json!([candidate, candidate])).is_err());
         assert!(!media_key(
             "//other.invalid/library/parts/1/2/file.mp3",
             false
         ));
         assert!(!media_key("/library/parts/1/2/file.mp3?bad", false));
         assert!(!media_key("/library/metadata/1/../thumb", true));
+    }
+
+    #[test]
+    fn servers_with_the_same_section_id_keep_separate_names_and_tokens() {
+        let sections = r#"{"MediaContainer":{"Directory":[{"key":"x","type":"artist"},{"key":4,"type":"artist","title":"Music"}]}}"#;
+        let (one, first) = mock(vec![(JSON, sections)]);
+        let (two, second) = mock(vec![(JSON, sections)]);
+        let resource = |name, owned, presence| {
+            json!({"product":"Plex Media Server", "provides":"server",
+            "name":name, "owned":owned, "presence":presence, "accessToken":name})
+        };
+        let resources = json!([
+            resource("Shared", false, true),
+            resource("Offline", true, false),
+            resource("Home", true, true),
+            resource("Unreachable", true, true),
+            resource("Studio", true, true)
+        ]);
+        let sessions = sessions(&resources, "example", |resource| {
+            match resource["name"].as_str() {
+                Some("Home") => Server::new(&one),
+                Some("Studio") => Server::new(&two),
+                Some("Unreachable") => Err("offline".into()),
+                _ => panic!("unexpected resource"),
+            }
+        })
+        .unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_ne!(sessions[0].cache_scope(), sessions[1].cache_scope());
+        assert_eq!(sessions[0].libraries().unwrap()[0].name, "Home · Music");
+        assert_eq!(sessions[1].libraries().unwrap()[0].name, "Studio · Music");
+        assert!(first.join().unwrap()[0].contains("x-plex-token: Home"));
+        assert!(second.join().unwrap()[0].contains("x-plex-token: Studio"));
+    }
+
+    #[test]
+    fn section_and_children_use_paged_ids_and_album_order() {
+        use LibraryView::{Albums, Artists, Tracks};
+        let album = r#"{"MediaContainer":{"librarySectionID":1,"Metadata":[{"ratingKey":"2","type":"album","title":"Sky","parentTitle":"Aries","year":2024,"thumb":"/library/metadata/2/thumb/5"}]}}"#;
+        let (base, worker) = mock(vec![
+            (
+                JSON,
+                r#"{"MediaContainer":{"totalSize":2,"Metadata":[{"ratingKey":1,"type":"artist","title":"Aries"}]}}"#,
+            ),
+            (
+                JSON,
+                r#"{"MediaContainer":{"totalSize":2,"Metadata":[{"ratingKey":"4","type":"artist","title":"Vega"}]}}"#,
+            ),
+            (JSON, album),
+            (JSON, album),
+            (
+                JSON,
+                r#"{"MediaContainer":{"librarySectionID":"1","Metadata":[
+                {"type":"track","title":"Z","index":1,"Media":[{"Part":[{"key":"/library/parts/3/45/file.flac"}]}]},
+                {"type":"track","title":"A","index":2,"Media":[{"Part":[{"key":"/library/parts/4/45/file.flac"}]}]}]}}"#,
+            ),
+            (JSON, album),
+        ]);
+        let account = Account {
+            headers: headers("example"),
+            name: None,
+        };
+        let server = Server::new(&base).unwrap();
+        let mut cursor = Cursor::default();
+        let (artists, _, more) = account
+            .catalog(&server, "1", Artists, "", &mut cursor)
+            .unwrap();
+        assert!(more);
+        assert_eq!(artists[0].id, "1");
+        let (_, _, more) = account
+            .catalog(&server, "1", Artists, "", &mut cursor)
+            .unwrap();
+        assert!(!more);
+        let page = |section, view, parent| {
+            account.catalog(&server, section, view, parent, &mut Cursor::default())
+        };
+        assert!(page("1", Albums, "../2").is_err());
+        for parent in ["", &artists[0].id] {
+            let (albums, _, _) = page("1", Albums, parent).unwrap();
+            assert_eq!(albums[0].id, "2");
+            assert_eq!(albums[0].subtitle, "Aries · 2024");
+            assert_eq!(
+                albums[0].cover_id.as_deref(),
+                Some("/library/metadata/2/thumb/5")
+            );
+        }
+        let (_, tracks, _) = page("1", Tracks, "2").unwrap();
+        assert_eq!([&tracks[0].title, &tracks[1].title], ["Z", "A"]);
+        assert!(page("9", Albums, "1").is_err());
+        let requests = worker.join().unwrap();
+        assert!(requests[0].starts_with("GET /media/library/sections/1/all?type=8&"));
+        assert!(requests[1].contains("x-plex-container-start: 1"));
+        assert!(requests[2].starts_with("GET /media/library/sections/1/all?type=9&"));
+        assert!(requests[3].starts_with("GET /media/library/metadata/1/children "));
+        assert!(requests[4].starts_with("GET /media/library/metadata/2/children "));
     }
 
     #[test]
@@ -430,6 +626,7 @@ mod tests {
             server: Server::new(&base).unwrap(),
             login: Arc::new(Login::Plex(Account {
                 headers: headers("example"),
+                name: None,
             })),
         };
         let mut cursor = Cursor::default();
@@ -470,7 +667,10 @@ mod tests {
         headers.insert("X-Plex-Token", sensitive("pms-only").unwrap());
         let session = Session {
             server,
-            login: Arc::new(Login::Plex(Account { headers })),
+            login: Arc::new(Login::Plex(Account {
+                headers,
+                name: None,
+            })),
         };
         let libraries = session.libraries().unwrap();
         assert_eq!(libraries.len(), 2);

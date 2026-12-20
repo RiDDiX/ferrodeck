@@ -1,11 +1,31 @@
 import { I18n } from "i18n.slint";
 import { ListView, LineEdit, ComboBox } from "std-widgets.slint";
-import { LightEdge, Theme, Action, Button, Artwork, Mono } from "controls.slint";
+import { LightEdge, Theme, Action, Button, Artwork, Icon, Mono } from "controls.slint";
 import { Marquee } from "marquee.slint";
 
 export struct ResultRow {
     original: int,
     caption: string,
+}
+
+export enum LibraryTab { none, artists, albums, tracks }
+
+export struct LibraryRow {
+    id: string,
+    title: string,
+    subtitle: string,
+    cover-id: string,
+    cover: image,
+}
+
+export global LibraryPanel {
+    in property <LibraryTab> tab;
+    in property <string> parent-title;
+    in property <[LibraryRow]> rows;
+    callback switch-tab(LibraryTab);
+    callback enter(string, string);
+    callback back();
+    callback thumbnail(int, string);
 }
 
 export struct NowPlaying {
@@ -38,6 +58,9 @@ export component Library inherits Rectangle {
     callback search(int, string, bool);
     callback refresh-libraries(string);
     private property <bool> remote: show-list && library-index >= 0;
+    private property <bool> music: remote && LibraryPanel.tab != LibraryTab.none;
+    private property <bool> groups: music && LibraryPanel.tab != LibraryTab.tracks;
+    private property <int> count: groups ? LibraryPanel.rows.length : rows.length;
     private property <bool> wide: self.width >= 660px;
     private property <bool> choosing;
     private property <length> sidebar: wide && remote ? min(300px, self.width * 0.34) : 0px;
@@ -180,8 +203,13 @@ export component Library inherits Rectangle {
                 y: 8px; label: I18n.tr("Libraries"); selected: true;
                 clicked => { root.choosing = true; }
             }
+            if root.music && LibraryPanel.parent-title != "" : Action {
+                y: 8px; label: I18n.tr("Back"); icon: "M14 5 L7 12 L14 19";
+                clicked => { root.query = ""; LibraryPanel.back(); }
+            }
             heading := Marquee {
-                text: root.source; active: root.active; color: Theme.text; background: Theme.panel;
+                text: root.music && LibraryPanel.parent-title != "" ? LibraryPanel.parent-title : root.source;
+                active: root.active; color: Theme.text; background: Theme.panel;
                 font-size: 15px; font-weight: 600; horizontal-stretch: 1;
             }
             if root.show-list && !root.remote : LineEdit {
@@ -189,7 +217,7 @@ export component Library inherits Rectangle {
                 text <=> root.query;
                 placeholder-text: I18n.tr("Search"); accessible-label: I18n.tr("Search this list");
             }
-            Mono { width: max(30px, self.preferred-width); text: "\{root.rows.length}" + (root.has-more && root.library-index >= 0 ? "+" : ""); horizontal-alignment: right; }
+            Mono { width: max(30px, self.preferred-width); text: "\{root.count}" + (root.has-more && root.library-index >= 0 ? "+" : ""); horizontal-alignment: right; }
         }
         if root.remote : HorizontalLayout {
             y: 48px; height: 36px; padding-left: 12px; padding-right: 12px; spacing: 6px;
@@ -203,6 +231,14 @@ export component Library inherits Rectangle {
             }
             Button { label: I18n.tr("Search"); primary: true; clicked => { root.submit(); } }
         }
+        if root.music : HorizontalLayout {
+            y: 92px; height: 32px; padding-left: 12px; padding-right: 12px; spacing: 4px;
+            for tab[i] in [LibraryTab.artists, LibraryTab.albums, LibraryTab.tracks] : Button {
+                label: [I18n.tr("Artists"), I18n.tr("Albums"), I18n.tr("Tracks")][i];
+                compact: !root.wide; selected: LibraryPanel.tab == tab;
+                clicked => { root.query = ""; LibraryPanel.switch-tab(tab); }
+            }
+        }
         if root.remote && (root.has-more || root.searching) : HorizontalLayout {
             y: parent.height - 42px; height: 36px; alignment: center;
             if root.searching : Mono { text: I18n.tr("Loading…"); color: Theme.dim; }
@@ -211,7 +247,7 @@ export component Library inherits Rectangle {
                 clicked => { root.search(root.library-index, root.search-term, true); }
             }
         }
-        if root.rows.length == 0 && !root.searching : Text {
+        if root.count == 0 && !root.searching : Text {
             y: queue.y; height: queue.height;
             text: I18n.tr("No results"); horizontal-alignment: center; vertical-alignment: center;
             color: Theme.dim; font-size: 14px;
@@ -221,8 +257,9 @@ export component Library inherits Rectangle {
             triggered => { self.running = false; }
         }
         queue := ListView {
-            y: root.remote ? 92px : 48px;
+            y: root.music ? 132px : root.remote ? 92px : 48px;
             height: max(1px, parent.height - self.y - (root.remote && (root.has-more || root.searching) ? 48px : 0px));
+            visible: !root.groups;
 
             // Only visible rows with overflowing text compete for a slot.
             private property <int> first: -1;
@@ -300,6 +337,48 @@ export component Library inherits Rectangle {
                     }
                 }
                 if focus.has-focus : Rectangle { border-width: 2px; border-color: Theme.accent; }
+            }
+        }
+        if root.groups : ListView {
+            y: queue.y; height: queue.height;
+            private property <int> count: LibraryPanel.rows.length;
+            changed count => { if count == 0 { self.content-y = 0px; } }
+            changed content-y => { settle.running = true; settle.restart(); }
+            for row[i] in LibraryPanel.rows : Rectangle {
+                height: 60px;
+                background: group-touch.has-hover ? Theme.hover : transparent;
+                border-color: Theme.accent; border-width: group-keys.has-focus ? 2px : 0px;
+                accessible-role: button;
+                accessible-label: row.title + " " + row.subtitle;
+                accessible-action-default => { enter(); }
+                function enter() {
+                    root.query = "";
+                    LibraryPanel.enter(row.id, row.title);
+                }
+                private property <string> art: !settle.running && row.cover.width == 0 ? row.cover-id : "";
+                init => { if art != "" { LibraryPanel.thumbnail(i, art); } }
+                changed art => { if art != "" { LibraryPanel.thumbnail(i, art); } }
+                Artwork { x: 14px; width: 44px; height: 44px; cover: row.cover; }
+                VerticalLayout {
+                    x: 70px; width: parent.width - 106px; alignment: center; spacing: 2px;
+                    Text {
+                        text: row.title; color: Theme.text; font-size: 14px; font-weight: 600;
+                        overflow: elide; height: 20px; vertical-alignment: center;
+                    }
+                    if row.subtitle != "" : Text {
+                        text: row.subtitle; color: Theme.dim; font-size: 12px;
+                        overflow: elide; height: 18px; vertical-alignment: center;
+                    }
+                }
+                Icon { x: parent.width - 30px; width: 18px; height: 18px; ink: Theme.dim; commands: "M9 5 L16 12 L9 19"; }
+                group-touch := TouchArea { clicked => { parent.enter(); } mouse-cursor: pointer; }
+                group-keys := FocusScope {
+                    width: 0px;
+                    key-pressed(ev) => {
+                        if ev.text == Key.Return || ev.text == Key.Space { parent.enter(); return accept; }
+                        return reject;
+                    }
+                }
             }
         }
     }

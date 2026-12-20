@@ -46,7 +46,7 @@ pub static SERVICES: &[Service] = &[
     Service {
         name: "Plex",
         method: "Device PIN",
-        detail: "Confirm the PIN at plex.tv/link. Use one server you own with a direct secure connection.",
+        detail: "Confirm the PIN at plex.tv/link. Your servers need a secure direct connection.",
         url: None,
     },
     Service {
@@ -70,7 +70,7 @@ pub static SERVICES: &[Service] = &[
     Service {
         name: "Music Assistant",
         method: "Remote control",
-        detail: "Enter the HTTPS server address and a long-lived token from your Music Assistant profile.",
+        detail: "Use the Music Assistant address and a token from Settings → Profile → Security. For the Home Assistant app, use the host IP and port 8095.",
         url: None,
     },
     Service {

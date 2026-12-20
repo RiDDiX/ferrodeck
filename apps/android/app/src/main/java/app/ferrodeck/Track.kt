@@ -19,14 +19,14 @@ internal data class Tags(
     val cover: Bitmap? = null,
 )
 
-internal fun artwork(data: ByteArray): Bitmap? {
+internal fun artwork(data: ByteArray, maxSide: Int = 640): Bitmap? {
     if (data.size > 2 * 1024 * 1024) return null
     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(data, 0, data.size, opts)
     val side = maxOf(opts.outWidth, opts.outHeight)
     if (side !in 1..4096) return null
     opts.inJustDecodeBounds = false
-    while (side / opts.inSampleSize > 640) opts.inSampleSize *= 2
+    while (side / opts.inSampleSize > maxSide) opts.inSampleSize *= 2
     return BitmapFactory.decodeByteArray(data, 0, data.size, opts)
 }
 

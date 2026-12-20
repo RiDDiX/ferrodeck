@@ -11,16 +11,20 @@ struct Track {
     var cover: UIImage?
     var tint: UIColor?
 
-    mutating func artwork(_ data: Data) {
+    static func thumbnail(_ data: Data, size: Int) -> CGImage? {
         guard data.count <= 8 * 1024 * 1024,
-              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return }
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 640,
+            kCGImageSourceThumbnailMaxPixelSize: size,
             kCGImageSourceShouldCacheImmediately: true,
         ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    mutating func artwork(_ data: Data) {
+        guard let image = Self.thumbnail(data, size: 640) else { return }
         cover = UIImage(cgImage: image)
         let rgb = CGColorSpaceCreateDeviceRGB()
         let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue

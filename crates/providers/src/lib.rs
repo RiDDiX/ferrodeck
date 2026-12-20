@@ -52,19 +52,16 @@ impl Server {
         Self::from_address(address, false)
     }
 
-    fn from_address(address: &str, volumio: bool) -> Result<Self, String> {
+    fn from_address(address: &str, allow_private_http: bool) -> Result<Self, String> {
         let address = address.trim();
         let mut base = Url::parse(address).map_err(|_| SERVER)?;
         let host = base.host_str().ok_or(SERVER)?;
         let local = matches!(host, "127.0.0.1" | "[::1]" | "localhost")
-            || (volumio
+            || (allow_private_http
                 && host
                     .parse::<std::net::Ipv4Addr>()
                     .is_ok_and(|ip| ip.is_private())
-                && address
-                    .strip_prefix("http://")
-                    .and_then(|s| s.split(['/', ':']).next())
-                    == Some(host));
+                && strip_http(address).and_then(|s| s.split(['/', ':']).next()) == Some(host));
         if !(base.scheme() == "https" || (local && base.scheme() == "http"))
             || !base.username().is_empty()
             || base.password().is_some()
@@ -113,21 +110,37 @@ fn checked(response: Response) -> Result<Response, String> {
     }
 }
 
+fn strip_http(address: &str) -> Option<&str> {
+    address
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        .map(|_| &address[7..])
+}
+
+const MAX_BODY: u64 = 2 * 1024 * 1024;
+
 fn bytes(response: Response) -> Result<Vec<u8>, String> {
-    const MAX: u64 = 2 * 1024 * 1024;
+    limited(response, MAX_BODY)
+}
+
+fn limited(response: Response, max: u64) -> Result<Vec<u8>, String> {
     let mut buffer = Vec::new();
     response
-        .take(MAX + 1)
+        .take(max + 1)
         .read_to_end(&mut buffer)
         .map_err(|_| INVALID)?;
-    if buffer.len() as u64 > MAX {
+    if buffer.len() as u64 > max {
         return Err("Server response too large.".into());
     }
     Ok(buffer)
 }
 
 fn json(request: RequestBuilder) -> Result<Value, String> {
-    serde_json::from_slice(&bytes(send(request)?)?).map_err(|_| INVALID.into())
+    json_limited(request, MAX_BODY)
+}
+
+fn json_limited(request: RequestBuilder, max: u64) -> Result<Value, String> {
+    serde_json::from_slice(&limited(send(request)?, max)?).map_err(|_| INVALID.into())
 }
 
 fn required(field: &Value) -> Result<&str, String> {
@@ -370,7 +383,16 @@ impl Session {
     }
 
     fn subsonic_json(&self, method: &str, args: &[(&str, &str)]) -> Result<Value, String> {
-        let mut data = json(self.subsonic(method, args))?;
+        self.subsonic_limited(method, args, MAX_BODY)
+    }
+
+    fn subsonic_limited(
+        &self,
+        method: &str,
+        args: &[(&str, &str)],
+        max: u64,
+    ) -> Result<Value, String> {
+        let mut data = json_limited(self.subsonic(method, args), max)?;
         let response = data.get_mut("subsonic-response").ok_or(INVALID)?;
         if response["status"] != "ok" {
             return Err(

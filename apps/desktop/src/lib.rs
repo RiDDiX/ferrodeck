@@ -17,6 +17,7 @@ use std::{
 
 mod collections;
 mod i18n;
+mod library;
 use i18n::tr;
 mod media;
 mod playback;
@@ -199,7 +200,7 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
         let id = generation.fetch_add(1, Ordering::Relaxed) + 1;
         thread::spawn(move || {
             let wait_for_code =
-                |code: &str, poll: &dyn Fn() -> Result<Option<providers::Session>, String>| {
+                |code: &str, poll: &dyn Fn() -> Result<Option<Vec<providers::Session>>, String>| {
                     let code = code.to_owned();
                     let version = generation.clone();
                     let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -218,45 +219,52 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
                         if generation.load(Ordering::Relaxed) != id {
                             return Err("Cancelled".into());
                         }
-                        if let Some(session) = poll()? {
-                            return Ok(session);
+                        if let Some(sessions) = poll()? {
+                            return Ok(sessions);
                         }
                     }
                 };
-            let authorize = || -> Result<providers::Session, String> {
-                match name {
+            let authorize = || -> Result<Vec<providers::Session>, String> {
+                let session = match name {
                     "Navidrome" => providers::navidrome(&server, &secret),
                     "Airsonic" => providers::airsonic(&server, &user, &secret),
                     "Emby" => providers::emby(&server, &user, &secret),
                     "Audiobookshelf" => providers::audiobookshelf(&server, &user, &secret),
                     "Jellyfin" => {
                         let challenge = providers::begin(&server)?;
-                        wait_for_code(&challenge.code, &|| challenge.poll())
+                        return wait_for_code(&challenge.code, &|| {
+                            Ok(challenge.poll()?.map(|s| vec![s]))
+                        });
                     }
                     "Plex" => {
                         let challenge = providers::begin_plex()?;
-                        wait_for_code(&challenge.code, &|| challenge.poll())
+                        return wait_for_code(&challenge.code, &|| challenge.poll());
                     }
                     _ => Err("This source is not available yet.".into()),
-                }
+                }?;
+                Ok(vec![session])
             };
-            let result =
-                authorize().and_then(|session| providers::browser::Source::connect(name, session));
+            let result = authorize()
+                .and_then(|sessions| providers::browser::Source::connect_servers(name, sessions));
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if generation.load(Ordering::Relaxed) != id {
-                    if let Ok(source) = result {
-                        thread::spawn(move || source.session.logout());
+                    if let Ok(sources) = result {
+                        thread::spawn(move || {
+                            for source in sources {
+                                let _ = source.session.logout();
+                            }
+                        });
                     }
                     return;
                 }
                 ui.set_code("".into());
                 ui.set_pending("".into());
                 match result {
-                    Ok(source) => {
+                    Ok(sources) => {
                         ui.get_connected().set_row_data(i as usize, true);
                         ui.set_login_message("".into());
                         ui.set_page(1);
-                        let _ = tx.send(Command::Connected(source));
+                        let _ = tx.send(Command::Connected(sources));
                     }
                     Err(error) => ui.set_login_message(error.into()),
                 }
@@ -389,6 +397,7 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
         }
     });
     bind_sources(&ui, tx.clone());
+    library::bind(&ui, tx.clone());
     remote::bind(&ui);
     bind_eq(&ui, tx.clone());
     ui.global::<TextDirection>()

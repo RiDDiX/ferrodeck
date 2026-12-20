@@ -2,6 +2,8 @@
     <string name="decrease" translatable="false">−</string>
     <string name="increase" translatable="false">+</string>
     <string name="zone_track" translatable="false">%1$s · %2$s %3$s</string>
+    <string name="zone_volume" translatable="false">%1$s %2$d%%</string>
+    <string name="assistant_address" translatable="false">http://192.168.1.10:8095</string>
     <string name="app_name" translatable="false">FerroDeck</string>
     <string name="format_m3u8" translatable="false">M3U8</string>
     <string name="format_json" translatable="false">JSON</string>
@@ -16,7 +18,11 @@
     <string name="search">Search</string>
     <string name="results_for">Results for “%1$s”</string>
     <string name="no_libraries">No libraries available. Connect a media server to browse its libraries.</string>
-    <string name="no_tracks">No tracks found.</string>
+    <string name="artists">Artists</string>
+    <string name="albums">Albums</string>
+    <string name="tracks">Tracks</string>
+    <string name="retry">Retry</string>
+    <string name="no_results">No results.</string>
     <string name="load_more">Load more</string>
     <string name="library_failed">Could not load the library. Check your connection and try again.</string>
     <string name="open">Open</string>
@@ -103,6 +109,11 @@
     <string name="check_approval">Check approval</string>
     <string name="roon_hint">Enter a private IP address and port, then approve the extension in Roon.</string>
     <string name="volumio_hint">Use HTTP only on a trusted local network.</string>
+    <string name="assistant_hint">Use the Music Assistant address and a token from Settings → Profile → Security. For the Home Assistant app, use the host IP and port 8095.</string>
+    <string name="profile_token">Profile token</string>
+    <string name="http_warning">HTTP sends your token unencrypted. Use only a trusted network.</string>
+    <string name="connect_http">Connect via HTTP</string>
+    <string name="remote_control">Remote control</string>
     <string name="server_address">Server address</string>
     <string name="username">Username</string>
     <string name="api_key">API key or token</string>

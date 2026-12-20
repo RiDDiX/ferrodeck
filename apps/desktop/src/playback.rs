@@ -2,7 +2,7 @@ use ferrodeck_audio::{Player, Prepared};
 use ferrodeck_cache::Cache;
 use ferrodeck_core::{Queue, clock};
 use ferrodeck_playlists::Track as Entry;
-use ferrodeck_providers::browser::{Browser, Discovery, Hits, Search, Source};
+use ferrodeck_providers::browser::{Browser, Discovery, Hits, LibraryView, Search, Source};
 use ferrodeck_providers::{Book, Session, Track, Transfer};
 use slint::{ComponentHandle, SharedString};
 use std::{
@@ -16,16 +16,18 @@ use std::{
 };
 
 use crate::{
-    PlayerWindow,
+    LibraryPanel, LibraryTab, PlayerWindow, library,
     media::{Metadata, local},
 };
 
 pub enum Command {
     Files(Vec<PathBuf>),
-    Connected(Source),
+    Connected(Vec<Source>),
     Refresh(String),
     Refreshed(Discovery, String),
     Search(i32, String, bool),
+    Tab(LibraryTab),
+    Navigate(Option<(String, String)>),
     Results(Box<Search>, Result<Hits, String>, bool),
     Browse(&'static str),
     Disconnect(&'static str),
@@ -120,6 +122,7 @@ struct Playback {
     files: Vec<Entry>,
     browser: Browser,
     library_index: i32,
+    location: library::Location,
     catalog: Arc<Mutex<Vec<Entry>>>,
     active: Arc<Vec<Entry>>,
     visible_list: Arc<Vec<Entry>>,
@@ -140,7 +143,9 @@ impl Playback {
     fn browse(&mut self, source: &str, entries: Vec<Entry>) {
         self.browser.reset();
         self.library_index = -1;
+        self.location = library::Location::default();
         self.update(|ui| {
+            library::reset(&ui);
             ui.set_library_index(-1);
             ui.set_searching(false);
             ui.set_has_more(false);
@@ -299,7 +304,7 @@ impl Playback {
             if let Some(id) = track.cover_id
                 && let Ok(data) = cache.cover(&session.cache_scope(), &id, || session.cover(&id))
                 && !transfer.cancelled()
-                && let Some(image) = crate::media::decode_art(&data)
+                && let Some(image) = crate::media::decode_art(&data, 640)
             {
                 let _ = command.send(Command::Cover(transfer, image));
             }
@@ -335,6 +340,91 @@ impl Playback {
         }
     }
 
+    // Returns false when the request was refused and nothing changed on screen.
+    fn search(&mut self, index: i32, query: String, more: bool) -> bool {
+        let libraries = self.browser.libraries();
+        let selection = if index == 0 {
+            None
+        } else {
+            let Some(library) = libraries.get((index - 1) as usize) else {
+                return false;
+            };
+            Some(library.clone())
+        };
+        let name = selection
+            .as_ref()
+            .map_or_else(String::new, |l| l.name.clone());
+        if self.location.tab == LibraryTab::None && selection.as_ref().is_some_and(|l| l.is_music) {
+            self.location.tab = if query.trim().is_empty() {
+                LibraryTab::Albums
+            } else {
+                LibraryTab::Tracks
+            };
+        }
+        let tab = self.location.tab;
+        let (parent, title) = self.location.parent();
+        let title = title.to_owned();
+        let session = selection
+            .as_ref()
+            .filter(|_| !more && matches!(tab, LibraryTab::Artists | LibraryTab::Albums))
+            .and_then(|library| self.browser.session(library).ok());
+        let view = match tab {
+            LibraryTab::Artists => Some(LibraryView::Artists),
+            LibraryTab::Albums => Some(LibraryView::Albums),
+            LibraryTab::Tracks if !parent.is_empty() => Some(LibraryView::Tracks),
+            _ => None,
+        };
+        let request = match (view, selection) {
+            (Some(view), Some(library)) => self.browser.catalog(library, view, parent, more),
+            (_, selection) => self.browser.request(selection, &query, more),
+        };
+        let mut search = match request {
+            Ok(search) => search,
+            Err(error) => {
+                self.update(move |ui| ui.set_message(error.into()));
+                return false;
+            }
+        };
+        let cache = self.cache.clone();
+        self.library_index = index;
+        self.update(move |ui| {
+            ui.set_searching(true);
+            if more {
+                return;
+            }
+            library::reset(&ui);
+            let panel = ui.global::<LibraryPanel>();
+            panel.set_tab(tab);
+            panel.set_parent_title(title.into());
+            if let Some(session) = session {
+                library::thumbnails(&ui, session, cache);
+            }
+            let names: Vec<SharedString> = std::iter::once(SharedString::default())
+                .chain(
+                    libraries
+                        .into_iter()
+                        .map(|l| format!("{}  ·  {}", l.service, l.name).into()),
+                )
+                .collect();
+            ui.set_library_names(names.as_slice().into());
+            ui.set_library_index(index);
+            ui.set_search_term(query.into());
+            ui.set_has_more(false);
+        });
+        if !more {
+            self.visible_list = Arc::default();
+            self.display(&name);
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = search.fetch();
+            if let Some(tx) = tx.upgrade() {
+                let _ = tx.send(Command::Results(Box::new(search), result, more));
+            }
+        });
+        true
+    }
+
     fn dispatch(&mut self, command: Command) {
         match command {
             Command::Files(paths) => {
@@ -346,21 +436,21 @@ impl Playback {
                 self.update(|ui| ui.set_page(0));
                 self.dispatch(Command::Select(0));
             }
-            Command::Connected(source) => {
-                let name = source.name;
-                self.browser.add(source);
+            Command::Connected(sources) => {
+                let Some(name) = sources.first().map(|s| s.name) else {
+                    return;
+                };
+                for source in sources {
+                    self.browser.add(source);
+                }
                 self.dispatch(Command::Browse(name));
             }
             Command::Browse(name) => {
                 let libraries = self.browser.libraries();
-                let index = if self.browser.sources().len() == 1 {
-                    0
-                } else {
-                    libraries
-                        .iter()
-                        .position(|l| l.service == name)
-                        .map_or(0, |i| i as i32 + 1)
-                };
+                let index = libraries
+                    .iter()
+                    .position(|l| l.service == name)
+                    .map_or(0, |i| i as i32 + 1);
                 self.dispatch(Command::Search(index, String::new(), false));
             }
             Command::Refresh(query) => {
@@ -397,52 +487,29 @@ impl Playback {
                 }
             }
             Command::Search(index, query, more) => {
-                let libraries = self.browser.libraries();
-                let selection = if index == 0 {
-                    None
-                } else {
-                    let Some(library) = libraries.get((index - 1) as usize) else {
-                        return;
-                    };
-                    Some(library.clone())
-                };
-                let name = selection
-                    .as_ref()
-                    .map_or_else(String::new, |l| l.name.clone());
-                let Ok(mut search) = self.browser.request(selection, &query, more) else {
-                    return;
-                };
-                self.library_index = index;
-                self.update(move |ui| {
-                    ui.set_searching(true);
-                    if more {
-                        return;
-                    }
-                    let names: Vec<SharedString> = std::iter::once(SharedString::default())
-                        .chain(
-                            libraries
-                                .into_iter()
-                                .map(|l| format!("{}  ·  {}", l.service, l.name).into()),
-                        )
-                        .collect();
-                    ui.set_library_names(names.as_slice().into());
-                    ui.set_library_index(index);
-                    ui.set_search_term(query.into());
-                    ui.set_has_more(false);
-                });
                 if !more {
-                    self.visible_list = Arc::default();
-                    self.display(&name);
+                    self.location = library::Location::default();
                 }
-                let tx = self.tx.clone();
-                thread::spawn(move || {
-                    let result = search.fetch();
-                    if let Some(tx) = tx.upgrade() {
-                        let _ = tx.send(Command::Results(Box::new(search), result, more));
-                    }
-                });
+                self.search(index, query, more);
             }
-            Command::Results(search, result, append) => {
+            Command::Tab(tab) => {
+                if self.location.tab != LibraryTab::None {
+                    let previous =
+                        std::mem::replace(&mut self.location, library::Location::new(tab));
+                    if !self.search(self.library_index, String::new(), false) {
+                        self.location = previous;
+                    }
+                }
+            }
+            Command::Navigate(item) => {
+                let previous = self.location.clone();
+                if self.location.navigate(item)
+                    && !self.search(self.library_index, String::new(), false)
+                {
+                    self.location = previous;
+                }
+            }
+            Command::Results(mut search, result, append) => {
                 if !search.is_active() {
                     return;
                 }
@@ -456,28 +523,36 @@ impl Playback {
                         return;
                     }
                 };
+                let items = std::mem::take(&mut search.items);
                 let Ok(more) = self.browser.accept(*search, &hits) else {
                     return;
                 };
-                let playing = append && Arc::ptr_eq(&self.active, &self.visible_list);
-                Arc::make_mut(&mut self.visible_list)
-                    .extend(hits.iter().map(|(scope, t)| entry(scope, t)));
-                if playing {
-                    self.active = self.visible_list.clone();
-                    self.queue.extend(self.active.len());
+                if matches!(self.location.tab, LibraryTab::Artists | LibraryTab::Albums) {
+                    self.update(move |ui| library::append(&ui, items));
+                } else {
+                    let playing = append && Arc::ptr_eq(&self.active, &self.visible_list);
+                    Arc::make_mut(&mut self.visible_list)
+                        .extend(hits.iter().map(|(scope, t)| entry(scope, t)));
+                    if playing {
+                        self.active = self.visible_list.clone();
+                        self.queue.extend(self.active.len());
+                    }
+                    self.publish_rows();
                 }
-                self.publish_rows();
                 self.update(move |ui| {
                     ui.set_searching(false);
                     ui.set_has_more(more);
                 });
             }
             Command::Disconnect(name) => {
-                if let Some(lib) = self.browser.remove(name) {
+                let sources = self.browser.remove(name);
+                if !sources.is_empty() {
+                    let removed =
+                        |track: &Entry| sources.iter().any(|lib| lib.scope == track.provider);
                     if self
                         .queue
                         .current()
-                        .is_some_and(|i| self.active[i].provider == lib.scope)
+                        .is_some_and(|i| removed(&self.active[i]))
                     {
                         self.clear();
                         self.queue.replace(0);
@@ -485,14 +560,15 @@ impl Playback {
                     }
                     if self.library_index >= 0 && !self.browser.sources().is_empty() {
                         self.dispatch(Command::Search(0, String::new(), false));
-                    } else if self.library_index >= 0
-                        || self.visible_list.iter().any(|t| t.provider == lib.scope)
-                    {
+                    } else if self.library_index >= 0 || self.visible_list.iter().any(removed) {
                         self.browse("", self.files.clone());
                     }
                     let weak = self.ui.clone();
                     thread::spawn(move || {
-                        if lib.session.logout().is_err() {
+                        for lib in sources {
+                            if lib.session.logout().is_ok() {
+                                continue;
+                            }
                             let _ = weak.upgrade_in_event_loop(|ui| {
                                 ui.set_message(
                                     "Disconnected locally. Could not sign out on the server."
@@ -792,6 +868,7 @@ pub fn start(
             visible_list: Arc::default(),
             browser: Browser::default(),
             library_index: -1,
+            location: library::Location::default(),
             reading: None,
             positions,
             deck: false,

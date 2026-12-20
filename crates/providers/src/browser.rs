@@ -9,6 +9,22 @@ pub struct MediaLibrary {
     pub service: String,
     pub id: String,
     pub name: String,
+    pub is_music: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryView {
+    Artists,
+    Albums,
+    Tracks,
+}
+
+#[derive(Clone, Debug)]
+pub struct LibraryItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub cover_id: Option<String>,
 }
 
 pub struct Source {
@@ -20,6 +36,24 @@ pub struct Source {
 }
 
 impl Source {
+    pub fn connect_servers(
+        name: &'static str,
+        sessions: Vec<Session>,
+    ) -> Result<Vec<Self>, String> {
+        let mut sources = Vec::new();
+        let mut failure = None;
+        for session in sessions {
+            match Self::connect(name, session) {
+                Ok(source) => sources.push(source),
+                Err(error) => failure = Some(error),
+            }
+        }
+        if sources.is_empty() {
+            return Err(failure.unwrap_or_else(|| crate::INVALID.into()));
+        }
+        Ok(sources)
+    }
+
     pub fn connect(name: &'static str, session: Session) -> Result<Self, String> {
         let libraries = session
             .libraries()
@@ -48,6 +82,7 @@ impl Source {
             service: self.name.into(),
             id: lib.id.clone(),
             name: lib.name.clone(),
+            is_music: lib.is_music,
         })
     }
 }
@@ -65,6 +100,9 @@ pub struct Search {
     token: Weak<()>,
     selection: Option<MediaLibrary>,
     query: String,
+    view: LibraryView,
+    parent: String,
+    pub items: Vec<LibraryItem>,
     pending: VecDeque<(Session, MediaLibrary, Cursor)>,
 }
 
@@ -75,6 +113,14 @@ impl Browser {
 
     pub fn libraries(&self) -> Vec<MediaLibrary> {
         self.sources.iter().flat_map(Source::libraries).collect()
+    }
+
+    pub fn session(&self, selection: &MediaLibrary) -> Result<Session, String> {
+        self.sources
+            .iter()
+            .find(|s| s.scope == selection.provider && s.libraries().any(|l| l == *selection))
+            .map(|s| s.session.clone())
+            .ok_or_else(|| crate::INVALID.into())
     }
 
     pub fn reset(&mut self) {
@@ -88,10 +134,12 @@ impl Browser {
         self.sources.push(source);
     }
 
-    pub fn remove(&mut self, name: &str) -> Option<Source> {
-        let index = self.sources.iter().position(|s| s.name == name)?;
-        self.reset();
-        Some(self.sources.remove(index))
+    pub fn remove(&mut self, name: &str) -> Vec<Source> {
+        let removed: Vec<_> = self.sources.extract_if(.., |s| s.name == name).collect();
+        if !removed.is_empty() {
+            self.reset();
+        }
+        removed
     }
 
     pub fn disconnect(&mut self) -> Vec<Source> {
@@ -122,10 +170,17 @@ impl Browser {
         if !discovery.token.ptr_eq(&Arc::downgrade(&self.active)) {
             return Err("Cancelled".into());
         }
-        let libraries = discovery.libraries?;
+        // Keep the last known libraries of offline servers, and update the rest.
+        if discovery.libraries.iter().all(Result::is_err)
+            && let Some(Err(error)) = discovery.libraries.first()
+        {
+            return Err(error.clone());
+        }
         self.reset();
-        for (source, libraries) in self.sources.iter_mut().zip(libraries) {
-            source.libraries = libraries;
+        for (source, result) in self.sources.iter_mut().zip(discovery.libraries) {
+            if let Ok(libraries) = result {
+                source.libraries = libraries;
+            }
         }
         Ok(())
     }
@@ -136,11 +191,45 @@ impl Browser {
         query: &str,
         more: bool,
     ) -> Result<Search, String> {
-        let query = query.trim();
+        self.start(selection, LibraryView::Tracks, "", query.trim(), more)
+    }
+
+    pub fn catalog(
+        &mut self,
+        selection: MediaLibrary,
+        view: LibraryView,
+        parent: &str,
+        more: bool,
+    ) -> Result<Search, String> {
+        if !selection.is_music && (view != LibraryView::Tracks || !parent.is_empty()) {
+            return Err(crate::INVALID.into());
+        }
+        if !parent.is_empty() {
+            crate::path_id(parent)?;
+            if view == LibraryView::Artists {
+                return Err(crate::INVALID.into());
+            }
+        }
+        self.start(Some(selection), view, parent, "", more)
+    }
+
+    fn start(
+        &mut self,
+        selection: Option<MediaLibrary>,
+        view: LibraryView,
+        parent: &str,
+        query: &str,
+        more: bool,
+    ) -> Result<Search, String> {
         let pending = if more {
             self.search
                 .as_ref()
-                .filter(|s| s.selection == selection && s.query == query)
+                .filter(|s| {
+                    s.selection == selection
+                        && s.query == query
+                        && s.view == view
+                        && s.parent == parent
+                })
                 .ok_or(crate::INVALID)?
                 .pending
                 .clone()
@@ -163,6 +252,9 @@ impl Browser {
             token: Arc::downgrade(&self.active),
             selection,
             query: query.into(),
+            view,
+            parent: parent.into(),
+            items: Vec::new(),
             pending,
         })
     }
@@ -188,7 +280,7 @@ impl Browser {
 
 pub struct Discovery {
     token: Weak<()>,
-    libraries: Result<Vec<Vec<Library>>, String>,
+    libraries: Vec<Result<Vec<Library>, String>>,
 }
 
 impl Search {
@@ -208,7 +300,14 @@ impl Search {
                 if !self.is_active() {
                     return Err("Cancelled".into());
                 }
-                let (tracks, more) = match session.browse(&library.id, &self.query, &mut cursor) {
+                let page = if self.view == LibraryView::Tracks && self.parent.is_empty() {
+                    session
+                        .browse(&library.id, &self.query, &mut cursor)
+                        .map(|(tracks, more)| (Vec::new(), tracks, more))
+                } else {
+                    session.catalog(&library.id, self.view, &self.parent, &mut cursor)
+                };
+                let (items, tracks, more) = match page {
                     Ok(page) => page,
                     // An unreachable server keeps its cursor, so Load more retries it.
                     Err(error) => {
@@ -217,6 +316,16 @@ impl Search {
                         break;
                     }
                 };
+                if self.view != LibraryView::Tracks {
+                    if items.is_empty() && more {
+                        continue;
+                    }
+                    self.items = items;
+                    if more {
+                        self.pending.push_back((session, library, cursor));
+                    }
+                    break;
+                }
                 hits.extend(tracks.into_iter().map(|t| (library.provider.clone(), t)));
                 if more && hits.len() < crate::LIMIT {
                     continue;
@@ -247,6 +356,205 @@ mod tests {
     const OK: &str = r#"{"subsonic-response":{"status":"ok"}}"#;
     const FOLDERS: &str = r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[{"id":7,"name":"Music"}]}}}"#;
     const SONG: &str = r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"id":201,"title":"Gruß"}]}}}"#;
+
+    #[test]
+    fn connecting_and_refreshing_keep_working_servers_and_disconnect_all_of_them() {
+        let renamed = FOLDERS.replace("Music", "Jazz");
+        let (one, a) = mock(vec![(JSON, OK), (JSON, FOLDERS), (JSON, "invalid")]);
+        let (two, b) = mock(vec![(JSON, OK), (JSON, FOLDERS), (JSON, &renamed)]);
+        let (empty, c) = mock(vec![(JSON, OK), (JSON, OK)]);
+        let sessions = [one, empty, two].map(|server| navidrome(&server, "fixture").unwrap());
+        let mut browser = Browser::default();
+        for source in Source::connect_servers("Navidrome", sessions.into()).unwrap() {
+            browser.add(source);
+        }
+        let original = browser.libraries();
+        assert_eq!(original.len(), 2);
+        let refresh = browser.refresh()();
+        browser.apply(refresh).unwrap();
+        let current = browser.libraries();
+        assert_eq!(current[0], original[0]);
+        assert_eq!(current[1].name, "Jazz");
+        assert!(browser.session(&original[1]).is_err());
+        assert_eq!(browser.remove("Navidrome").len(), 2);
+        assert!(browser.libraries().is_empty());
+        for worker in [a, b, c] {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn music_pages_keep_the_library_view_and_parent_together() {
+        use LibraryView::*;
+        for emby in [false, true] {
+            let (base, worker) = mock(vec![
+                (
+                    JSON,
+                    r#"{"Items":[{"Id":"a","Name":"Music","CollectionType":"music"},{"Id":"e","Name":"Books","CollectionType":"books"}]}"#,
+                ),
+                (
+                    JSON,
+                    r#"{"Items":[{"Id":"b","Name":"Vega","ImageTags":{"Primary":"art"}}]}"#,
+                ),
+                (
+                    JSON,
+                    r#"{"Items":[{"Id":"c","Name":"Sky","AlbumArtist":"Vega"}],"TotalRecordCount":2}"#,
+                ),
+                (
+                    JSON,
+                    r#"{"Items":[{"Id":"d","Name":"Sea"}],"TotalRecordCount":2}"#,
+                ),
+                (
+                    JSON,
+                    r#"{"Items":[{"Type":"Audio","Name":"Blue","Id":"123","IndexNumber":1}]}"#,
+                ),
+            ]);
+            let mut headers = crate::HeaderMap::new();
+            if emby {
+                headers.insert("X-Emby-Token", crate::sensitive("fixture").unwrap());
+            }
+            let session = Session {
+                server: crate::Server::new(&base).unwrap(),
+                login: Arc::new(crate::Login::MediaBrowser {
+                    headers,
+                    user: "abc".into(),
+                }),
+            };
+            let mut browser = Browser::default();
+            browser.add(Source::connect(if emby { "Emby" } else { "Jellyfin" }, session).unwrap());
+            let mut libraries = browser.libraries();
+            let lib = libraries.remove(0);
+            let books = libraries.remove(0);
+            assert!(lib.is_music && !books.is_music);
+            assert!(browser.catalog(books, Albums, "", false).is_err());
+            let mut artists = browser.catalog(lib.clone(), Artists, "", false).unwrap();
+            assert!(artists.fetch().unwrap().is_empty());
+            assert_eq!(artists.items[0].cover_id.as_deref(), Some("b"));
+            let mut albums = browser.catalog(lib.clone(), Albums, "b", false).unwrap();
+            let hits = albums.fetch().unwrap();
+            assert_eq!(albums.items[0].subtitle, "Vega");
+            assert!(browser.accept(albums, &hits).unwrap());
+            assert!(browser.catalog(lib.clone(), Albums, "", true).is_err());
+            assert!(browser.catalog(lib.clone(), Tracks, "b", true).is_err());
+            let mut next = browser.catalog(lib.clone(), Albums, "b", true).unwrap();
+            let hits = next.fetch().unwrap();
+            assert_eq!(next.items[0].title, "Sea");
+            assert!(!browser.accept(next, &hits).unwrap());
+            assert!(browser.sources()[0].tracks.is_empty());
+            let mut tracks = browser.catalog(lib, Tracks, "c", false).unwrap();
+            let hits = tracks.fetch().unwrap();
+            assert!(!browser.accept(tracks, &hits).unwrap());
+            assert_eq!(browser.sources()[0].tracks["123"].title, "Blue");
+            let requests = worker.join().unwrap();
+            assert!(requests[1].starts_with("GET /media/Artists/AlbumArtists?"));
+            assert!(requests[2].contains("parentId=a"));
+            assert!(requests[2].contains(if emby {
+                "artistIds=b"
+            } else {
+                "albumArtistIds=b"
+            }));
+            assert!(requests[3].contains("startIndex=1"));
+            assert!(requests[4].contains(if emby { "parentId=c" } else { "albumIds=c" }));
+            assert!(requests[4].contains("sortBy=ParentIndexNumber%2CIndexNumber"));
+        }
+    }
+
+    #[test]
+    fn subsonic_artists_load_in_one_large_page_and_albums_come_from_the_artist() {
+        use LibraryView::*;
+        let folders = r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[{"id":7,"name":"Music"},{"id":8,"name":"Live"}]}}}"#;
+        // getArtists has no paging. A large library must not hit the 2 MiB default limit.
+        let mut list: Vec<_> = (3..50_000)
+            .map(|id| json!({"id":id,"name":"Somebody with a long artist name"}))
+            .collect();
+        list.insert(0, json!({"id":2,"name":"Vega"}));
+        let artists =
+            json!({"subsonic-response":{"status":"ok","artists":{"index":[{"artist":list}]}}})
+                .to_string();
+        assert!(artists.len() > 2 << 20);
+        let albums = r#"{"subsonic-response":{"status":"ok","artist":{"album":[{"id":201,"name":"Sky","artist":"Vega","coverArt":"al-201"}]}}}"#;
+        let songs = r#"{"subsonic-response":{"status":"ok","album":{"song":[{"id":8,"title":"A","discNumber":2,"track":1},{"id":9,"title":"Z","discNumber":1,"track":4}]}}}"#;
+        let (base, worker) = mock(vec![
+            (JSON, OK),
+            (JSON, folders),
+            (JSON, &artists),
+            (JSON, albums),
+            (JSON, songs),
+        ]);
+        let mut browser = Browser::default();
+        browser
+            .add(Source::connect("Airsonic", airsonic(&base, "test", "fixture").unwrap()).unwrap());
+        let lib = browser.libraries().remove(0);
+        assert!(
+            browser
+                .catalog(lib.clone(), Tracks, "../201", false)
+                .is_err()
+        );
+        let mut artists = browser.catalog(lib.clone(), Artists, "", false).unwrap();
+        assert!(artists.fetch().unwrap().is_empty());
+        assert_eq!(artists.items.len(), 50_000 - 2);
+        assert_eq!(artists.items[0].title, "Vega");
+        let mut albums = browser
+            .catalog(lib.clone(), Albums, &artists.items[0].id, false)
+            .unwrap();
+        assert!(albums.fetch().unwrap().is_empty());
+        assert_eq!(albums.items.len(), 1);
+        assert_eq!(albums.items[0].cover_id.as_deref(), Some("al-201"));
+        let album = albums.items[0].id.clone();
+        assert!(!browser.accept(albums, &Vec::new()).unwrap());
+        let mut tracks = browser.catalog(lib, Tracks, &album, false).unwrap();
+        let hits = tracks.fetch().unwrap();
+        assert_eq!([&hits[0].1.title, &hits[1].1.title], ["Z", "A"]);
+        assert!(!browser.accept(tracks, &hits).unwrap());
+        let requests = worker.join().unwrap();
+        assert!(requests[2].contains("getArtists.view"));
+        assert!(requests[2].contains("musicFolderId=7"));
+        assert!(requests[3].contains("getArtist.view"));
+        assert!(requests[3].ends_with("&id=2"));
+        assert!(requests[4].ends_with("&id=201"));
+    }
+
+    #[test]
+    fn navidrome_pages_artists_and_fetches_one_discography_with_a_single_folder() {
+        let artists: Vec<_> = (1..=crate::LIMIT)
+            .map(|id| json!({"id":id,"name":"Artist"}))
+            .collect();
+        let first = json!({"subsonic-response":{"status":"ok","searchResult3":{"artist":artists}}})
+            .to_string();
+        let (base, worker) = mock(vec![
+            (JSON, OK),
+            (JSON, FOLDERS),
+            (JSON, &first),
+            (
+                JSON,
+                r#"{"subsonic-response":{"status":"ok","searchResult3":{"artist":[{"id":"201","name":"Vega"}]}}}"#,
+            ),
+            (
+                JSON,
+                r#"{"subsonic-response":{"status":"ok","artist":{"album":[{"id":"91","name":"Sky"}]}}}"#,
+            ),
+        ]);
+        let mut browser = Browser::default();
+        browser.add(Source::connect("Navidrome", navidrome(&base, "fixture").unwrap()).unwrap());
+        let lib = browser.libraries().remove(0);
+        for more in [false, true] {
+            let mut page = browser
+                .catalog(lib.clone(), LibraryView::Artists, "", more)
+                .unwrap();
+            let hits = page.fetch().unwrap();
+            assert_eq!(page.items.len(), if more { 1 } else { crate::LIMIT });
+            assert_eq!(browser.accept(page, &hits).unwrap(), !more);
+        }
+        let mut albums = browser
+            .catalog(lib, LibraryView::Albums, "201", false)
+            .unwrap();
+        albums.fetch().unwrap();
+        assert_eq!(albums.items[0].title, "Sky");
+        let requests = worker.join().unwrap();
+        assert!(requests[3].contains("musicFolderId=7&artistCount=200&artistOffset=200"));
+        assert!(requests[4].contains("getArtist.view"));
+        assert!(requests[4].ends_with("&id=201"));
+    }
 
     #[test]
     fn search_scopes_server_ids_and_discards_late_responses() {

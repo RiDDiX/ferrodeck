@@ -93,6 +93,7 @@ impl Roon {
                     title,
                     artist,
                     playing: z.state == PlayState::Playing,
+                    volume: None,
                 }
             })
             .collect())
@@ -136,6 +137,7 @@ impl Roon {
 
 fn confirmed(command: Transport, before: &roon_api::Zone, after: &roon_api::Zone) -> bool {
     match command {
+        Transport::VolumeUp | Transport::VolumeDown => false,
         Transport::Play => after.state == PlayState::Playing,
         Transport::Pause => matches!(after.state, PlayState::Paused | PlayState::Stopped),
         Transport::Previous | Transport::Next => {

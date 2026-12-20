@@ -104,7 +104,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun Modifier.description(text: String) = semantics { contentDescription = text }
+internal fun Modifier.description(text: String) = semantics { contentDescription = text }
 
 private val display = Color(0xff06090a)
 private val mint = Color(0xff62d2c1)

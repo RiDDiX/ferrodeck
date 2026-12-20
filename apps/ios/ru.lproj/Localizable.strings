@@ -47,6 +47,9 @@
 "Disconnect all and delete saved keys" = "Отключить все сервисы и удалить сохранённые ключи";
 "Library" = "Медиатека";
 "Libraries" = "Медиатеки";
+"Artists" = "Исполнители";
+"Albums" = "Альбомы";
+"Tracks" = "Треки";
 "All libraries" = "Все медиатеки";
 "Title, artist or album" = "Название, исполнитель или альбом";
 "Results for “%@”" = "Результаты по запросу «%@»";
@@ -59,6 +62,10 @@
 "Server address" = "Адрес сервера";
 "Enter a private IP address and port, then approve the extension in Roon." = "Введите локальный IP-адрес и порт, затем подтвердите расширение в Roon.";
 "Use HTTP only on a trusted local network." = "Используйте HTTP только в доверенной локальной сети.";
+"Use the Music Assistant address and a token from Settings → Profile → Security. For the Home Assistant app, use the host IP and port 8095." = "Введите адрес Music Assistant и токен из раздела «Настройки → Профиль → Безопасность». Для приложения Home Assistant используйте IP-адрес хоста и порт 8095.";
+"Profile token" = "Токен профиля";
+"HTTP sends your token unencrypted. Use only a trusted network." = "По HTTP токен передаётся без шифрования. Используйте только доверенную сеть.";
+"Connect via HTTP" = "Подключиться по HTTP";
 "Username" = "Имя пользователя";
 "API key or token" = "Ключ API или токен";
 "Password" = "Пароль";

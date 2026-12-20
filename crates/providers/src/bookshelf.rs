@@ -83,7 +83,7 @@ impl Account {
             .ok_or(INVALID)?
             .iter()
             .filter(|library| library["mediaType"] == "book")
-            .map(|library| Library::new(&library["id"], &library["name"]))
+            .map(|library| Library::new(&library["id"], &library["name"], false))
             .collect::<Result<Vec<_>, _>>()?;
         if libraries.is_empty() {
             return Err("No audiobook library available.".into());

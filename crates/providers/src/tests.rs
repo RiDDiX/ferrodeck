@@ -37,6 +37,7 @@ pub(super) fn mock(
             requests.push(header);
             let (status, size) = match mime {
                 "expired" => ("401 Unauthorized", body.len()),
+                "bad-request" => ("400 Bad Request", body.len()),
                 "redirect" => ("307 Temporary Redirect\r\nLocation: /wrong", body.len()),
                 "audio/partial" => ("200 OK", body.len() + 1),
                 "audio/large" => ("200 OK", 300 * 1024 * 1024),

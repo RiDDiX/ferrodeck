@@ -7,7 +7,11 @@
     <string name="search">Найти</string>
     <string name="results_for">Результаты по запросу «%1$s»</string>
     <string name="no_libraries">Нет доступных медиатек. Подключите медиасервер, чтобы увидеть его медиатеки.</string>
-    <string name="no_tracks">Треки не найдены.</string>
+    <string name="artists">Исполнители</string>
+    <string name="albums">Альбомы</string>
+    <string name="tracks">Треки</string>
+    <string name="retry">Повторить</string>
+    <string name="no_results">Нет результатов.</string>
     <string name="load_more">Загрузить ещё</string>
     <string name="library_failed">Не удалось загрузить медиатеку. Проверьте подключение и повторите попытку.</string>
     <string name="open">Открыть</string>
@@ -94,6 +98,11 @@
     <string name="check_approval">Проверить подтверждение</string>
     <string name="roon_hint">Укажите локальный IP-адрес и порт, затем подтвердите расширение в Roon.</string>
     <string name="volumio_hint">Используйте HTTP только в доверенной локальной сети.</string>
+    <string name="assistant_hint">Введите адрес Music Assistant и токен из раздела «Настройки → Профиль → Безопасность». Для приложения Home Assistant используйте IP-адрес хоста и порт 8095.</string>
+    <string name="profile_token">Токен профиля</string>
+    <string name="http_warning">По HTTP токен передаётся без шифрования. Используйте только доверенную сеть.</string>
+    <string name="connect_http">Подключиться по HTTP</string>
+    <string name="remote_control">Дистанционное управление</string>
     <string name="server_address">Адрес сервера</string>
     <string name="username">Имя пользователя</string>
     <string name="api_key">Ключ API или токен</string>

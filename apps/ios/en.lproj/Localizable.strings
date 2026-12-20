@@ -47,6 +47,9 @@
 "Disconnect all and delete saved keys" = "Disconnect all and delete saved keys";
 "Library" = "Library";
 "Libraries" = "Libraries";
+"Artists" = "Artists";
+"Albums" = "Albums";
+"Tracks" = "Tracks";
 "All libraries" = "All libraries";
 "Title, artist or album" = "Title, artist or album";
 "Results for “%@”" = "Results for “%@”";
@@ -59,6 +62,10 @@
 "Server address" = "Server address";
 "Enter a private IP address and port, then approve the extension in Roon." = "Enter a private IP address and port, then approve the extension in Roon.";
 "Use HTTP only on a trusted local network." = "Use HTTP only on a trusted local network.";
+"Use the Music Assistant address and a token from Settings → Profile → Security. For the Home Assistant app, use the host IP and port 8095." = "Use the Music Assistant address and a token from Settings → Profile → Security. For the Home Assistant app, use the host IP and port 8095.";
+"Profile token" = "Profile token";
+"HTTP sends your token unencrypted. Use only a trusted network." = "HTTP sends your token unencrypted. Use only a trusted network.";
+"Connect via HTTP" = "Connect via HTTP";
 "Username" = "Username";
 "API key or token" = "API key or token";
 "Password" = "Password";

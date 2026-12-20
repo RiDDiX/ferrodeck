@@ -8,6 +8,7 @@ pub struct Zone {
     pub title: String,
     pub artist: String,
     pub playing: bool,
+    pub volume: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +17,8 @@ pub enum Transport {
     Play,
     Pause,
     Next,
+    VolumeUp,
+    VolumeDown,
 }
 
 #[derive(Clone)]
@@ -47,10 +50,22 @@ impl Remote {
             }
             _ => return Err("Unknown remote control.".into()),
         };
-        Ok(Self {
-            server: Server::from_address(server, matches!(device, Device::Volumio))?,
-            device,
-        })
+        let address = server.trim();
+        let server = Server::from_address(address, true)?;
+        if matches!(device, Device::MusicAssistant(_)) {
+            let url = &server.base;
+            let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+            if url.port() == Some(8123)
+                || url.path().contains("/hassio_ingress/")
+                || url.path().contains("/hassio/ingress/")
+                || (url.scheme() == "http"
+                    && (strip_http(address).is_none()
+                        || (!loopback && (url.port() != Some(8095) || url.path() != "/"))))
+            {
+                return Err("Use the direct Music Assistant address, usually on port 8095.".into());
+            }
+        }
+        Ok(Self { server, device })
     }
 
     fn assistant(&self, auth: &HeaderValue, command: &str, args: Value) -> RequestBuilder {
@@ -75,10 +90,15 @@ impl Remote {
                     title: state["title"].as_str().unwrap_or_default().into(),
                     artist: state["artist"].as_str().unwrap_or_default().into(),
                     playing: required(&state["status"])? == "play",
+                    volume: None,
                 }])
             }
             Device::MusicAssistant(auth) => {
-                let players = json(self.assistant(auth, "players/all", json!({})))?;
+                let players = json(self.assistant(
+                    auth,
+                    "players/all",
+                    json!({"return_unavailable": false}),
+                ))?;
                 players
                     .as_array()
                     .ok_or(INVALID)?
@@ -89,7 +109,6 @@ impl Remote {
                             && player["hide_in_ui"] != true
                             && player["private"] != true
                     })
-                    .take(LIMIT)
                     .map(|player| {
                         let media = &player["current_media"];
                         Ok(Zone {
@@ -101,6 +120,10 @@ impl Remote {
                             artist: media["artist"].as_str().unwrap_or_default().into(),
                             playing: player.get("playback_state").unwrap_or(&player["state"])
                                 == "playing",
+                            volume: player["volume_level"]
+                                .as_u64()
+                                .filter(|&level| level <= 100 && player["volume_control"] != "none")
+                                .map(|level| level as u32),
                         })
                     })
                     .collect()
@@ -109,12 +132,25 @@ impl Remote {
     }
 
     pub fn control(&self, id: &str, command: Transport) -> Result<(), String> {
+        let volume = match self.device {
+            Device::Volumio => None,
+            Device::MusicAssistant(_) => {
+                self.zones()?
+                    .into_iter()
+                    .find(|zone| zone.id == id)
+                    .ok_or("Zone no longer available.")?
+                    .volume
+            }
+        };
         let action = match command {
             Transport::Previous if matches!(self.device, Device::Volumio) => "prev",
             Transport::Previous => "previous",
             Transport::Play => "play",
             Transport::Pause => "pause",
             Transport::Next => "next",
+            Transport::VolumeUp if volume.is_some() => "volume_up",
+            Transport::VolumeDown if volume.is_some() => "volume_down",
+            _ => return Err("This action is unavailable for the zone.".into()),
         };
         let request = match &self.device {
             Device::Volumio if id == "volumio" => self
@@ -122,15 +158,22 @@ impl Remote {
                 .client
                 .get(self.server.url("api/v1/commands/"))
                 .query(&[("cmd", action)]),
-            Device::MusicAssistant(auth) if self.zones()?.iter().any(|zone| zone.id == id) => self
-                .assistant(
-                    auth,
-                    &format!("players/cmd/{action}"),
-                    json!({"player_id":id}),
-                ),
+            Device::MusicAssistant(auth) => self.assistant(
+                auth,
+                &format!("players/cmd/{action}"),
+                json!({"player_id":id}),
+            ),
             _ => return Err("Zone no longer available.".into()),
         };
-        let body = bytes(send(request)?)?;
+        let response = perform(request)?;
+        if matches!(self.device, Device::MusicAssistant(_)) && response.status() == 400 {
+            let body = bytes(response)?;
+            if serde_json::from_slice::<Value>(&body).is_ok_and(|error| error["error_code"] == 8) {
+                return Err("The queue is empty. Add music in Music Assistant.".into());
+            }
+            return Err("Control unavailable. Refresh the zone.".into());
+        }
+        let body = bytes(checked(response)?)?;
         if body.is_empty() {
             return Ok(());
         }
@@ -156,9 +199,10 @@ mod tests {
     const JSON: &str = "application/json";
 
     #[test]
-    fn only_volumio_accepts_an_explicit_private_http_address() {
+    fn remote_http_is_limited_to_explicit_private_addresses() {
         let local = "http://192.168.1.10:3000";
         assert!(Remote::connect("Volumio", local, "").is_ok());
+        assert!(Remote::connect("Volumio", "HTTP://192.168.1.10:3000", "").is_ok());
         assert!(Remote::connect("Volumio", local, "unexpected").is_err());
         assert!(Remote::connect("Music Assistant", local, "sample").is_err());
         assert!(Remote::connect("Music Assistant", "https://host", "").is_err());
@@ -171,6 +215,37 @@ mod tests {
             "http://192.168.1.10.example.com",
         ] {
             assert!(Remote::connect("Volumio", address, "").is_err());
+            assert!(
+                Remote::connect("Music Assistant", &format!("{address}:8095"), "sample").is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn music_assistant_uses_the_direct_server_not_home_assistant_ingress() {
+        let local = "http://192.168.1.10:8095/";
+        assert!(Server::new(local).is_err());
+        for address in [
+            local,
+            "http://10.0.0.2:8095",
+            "HTTP://10.0.0.3:8095",
+            "https://music.example/prefix",
+        ] {
+            let remote = Remote::connect("Music Assistant", address, "sample").unwrap();
+            assert_eq!(
+                remote.server.url("api").as_str(),
+                format!("{}/api", address.trim_end_matches('/').to_ascii_lowercase())
+            );
+        }
+        for address in [
+            "http://192.168.1.10:8123",
+            "http://192.168.1.10:8095/path",
+            "http://192.168.1.10:8095?token=x",
+            "http://user@192.168.1.10:8095",
+            "https://ha.example/api/hassio_ingress/session",
+            "https://ha.example/hassio/ingress/music_assistant",
+        ] {
+            assert!(Remote::connect("Music Assistant", address, "sample").is_err());
         }
     }
 
@@ -185,6 +260,8 @@ mod tests {
         let zones = remote.zones().unwrap();
         assert_eq!(zones[0].title, "Title");
         assert!(zones[0].playing);
+        assert_eq!(zones[0].volume, None);
+        assert!(remote.control("volumio", Transport::VolumeUp).is_err());
         assert!(remote.control("unknown", Transport::Next).is_err());
         remote.control(&zones[0].id, Transport::Previous).unwrap();
         assert!(remote.control(&zones[0].id, Transport::Pause).is_err());
@@ -193,6 +270,46 @@ mod tests {
         assert!(requests[1].starts_with("GET /media/api/v1/commands/?cmd=prev "));
         assert!(requests[2].starts_with("GET /media/api/v1/commands/?cmd=pause "));
         assert!(requests.iter().all(|r| !r.contains("authorization:")));
+    }
+
+    #[test]
+    fn music_assistant_volume_is_checked_against_the_current_player() {
+        const PLAYERS: &str = r#"[
+            {"player_id":"bed","name":"Room","available":true,"volume_level":0,"volume_control":"native"},
+            {"player_id":"fixed","name":"Line","available":true,"volume_level":100,"volume_control":"none"},
+            {"player_id":"unknown","name":"Deck","available":true,"volume_level":101}
+        ]"#;
+        let (base, worker) = mock(vec![
+            (JSON, PLAYERS),
+            (JSON, PLAYERS),
+            (JSON, "null"),
+            (JSON, PLAYERS),
+            (JSON, "null"),
+            (JSON, PLAYERS),
+            (JSON, PLAYERS),
+            ("bad-request", r#"{"error_code":8}"#),
+        ]);
+        let remote = Remote::connect("Music Assistant", &base, "sample").unwrap();
+        let zones = remote.zones().unwrap();
+        assert_eq!(zones[0].volume, Some(0));
+        assert_eq!(zones[1].volume, None);
+        assert_eq!(zones[2].volume, None);
+        remote.control("bed", Transport::VolumeUp).unwrap();
+        remote.control("bed", Transport::VolumeDown).unwrap();
+        assert!(remote.control("fixed", Transport::VolumeDown).is_err());
+        assert!(
+            remote
+                .control("bed", Transport::Play)
+                .unwrap_err()
+                .contains("queue")
+        );
+        let requests = worker.join().unwrap();
+        for (request, command) in [(&requests[2], "volume_up"), (&requests[4], "volume_down")] {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["command"], format!("players/cmd/{command}"));
+            assert_eq!(body["args"], json!({"player_id":"bed"}));
+        }
     }
 
     #[test]

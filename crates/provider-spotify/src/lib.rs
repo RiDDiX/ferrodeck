@@ -179,6 +179,7 @@ impl Receiver {
             title: String::new(),
             artist: String::new(),
             playing: false,
+            volume: None,
         }));
         let device = runtime.block_on(async {
             let session = Session::new(
@@ -248,6 +249,9 @@ impl Receiver {
             Transport::Pause => self.device.pause(),
             Transport::Previous => self.device.prev(),
             Transport::Next => self.device.next(),
+            Transport::VolumeUp | Transport::VolumeDown => {
+                return Err("This action is unavailable for the zone.".into());
+            }
         }
         .map_err(|_| FAILED.into())
     }

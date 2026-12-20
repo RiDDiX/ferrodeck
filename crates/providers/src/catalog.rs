@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser::{LibraryItem, LibraryView};
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -6,10 +7,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 pub struct Library {
     pub id: String,
     pub name: String,
+    pub is_music: bool,
 }
 
 impl Library {
-    pub(super) fn new(id: &Value, name: &Value) -> Result<Self, String> {
+    pub(super) fn new(id: &Value, name: &Value, is_music: bool) -> Result<Self, String> {
         let id = item_id(id)?;
         path_id(&id)?;
         let name = name
@@ -17,16 +19,18 @@ impl Library {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&id)
             .to_owned();
-        Ok(Self { id, name })
+        Ok(Self { id, name, is_music })
     }
 }
 
-fn item_id(id: &Value) -> Result<String, String> {
+pub(super) fn item_id(id: &Value) -> Result<String, String> {
     match id.as_u64() {
         Some(n) => Ok(n.to_string()),
         None => Ok(required(id)?.into()),
     }
 }
+
+pub(super) type Page = (Vec<LibraryItem>, Vec<Track>, bool);
 
 /// Each cursor belongs to one library and query.
 #[derive(Clone, Default)]
@@ -65,6 +69,168 @@ impl Cursor {
 }
 
 impl Session {
+    pub(super) fn catalog(
+        &self,
+        library: &str,
+        view: LibraryView,
+        parent: &str,
+        cursor: &mut Cursor,
+    ) -> Result<Page, String> {
+        match &*self.login {
+            Login::Plex(account) => account.catalog(&self.server, library, view, parent, cursor),
+            Login::MediaBrowser { headers, user } => {
+                let path = if view == LibraryView::Artists {
+                    "Artists/AlbumArtists"
+                } else {
+                    "Items"
+                };
+                let mut request = self
+                    .server
+                    .client
+                    .get(self.server.url(path))
+                    .headers(headers.clone())
+                    .query(&[("userId", user)]);
+                let mut folder = library;
+                let mut sort = "SortName";
+                match view {
+                    LibraryView::Artists => {}
+                    LibraryView::Albums => {
+                        request = request.query(&[("includeItemTypes", "MusicAlbum")]);
+                        if !parent.is_empty() {
+                            let field = if headers.contains_key("x-emby-token") {
+                                "artistIds"
+                            } else {
+                                "albumArtistIds"
+                            };
+                            request = request.query(&[(field, parent)]);
+                        }
+                    }
+                    LibraryView::Tracks => {
+                        sort = "ParentIndexNumber,IndexNumber";
+                        request = request.query(&[
+                            ("includeItemTypes", "Audio"),
+                            ("fields", "Genres,MediaStreams"),
+                        ]);
+                        if headers.contains_key("x-emby-token") {
+                            folder = parent;
+                        } else {
+                            request = request.query(&[("albumIds", parent)]);
+                        }
+                    }
+                }
+                let data = json(request.query(&[
+                    ("parentId", folder),
+                    ("recursive", "true"),
+                    ("limit", &LIMIT.to_string()),
+                    ("startIndex", &cursor.offset.to_string()),
+                    ("sortBy", sort),
+                    ("sortOrder", "Ascending"),
+                ]))?;
+                let rows = data["Items"].as_array().ok_or(INVALID)?;
+                let mut items = Vec::new();
+                let mut tracks = Vec::new();
+                for row in rows {
+                    if view == LibraryView::Tracks {
+                        tracks.push(media_track(row)?);
+                    } else {
+                        let id = path_id(required(&row["Id"])?)?;
+                        items.push(LibraryItem {
+                            id: id.into(),
+                            title: required(&row["Name"])?.into(),
+                            subtitle: row["AlbumArtist"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .or_else(|| names(&row["Artists"]))
+                                .unwrap_or_default(),
+                            cover_id: row["ImageTags"]["Primary"].is_string().then(|| id.into()),
+                        });
+                    }
+                }
+                Ok((
+                    items,
+                    tracks,
+                    cursor.advance(rows, &data["TotalRecordCount"])?,
+                ))
+            }
+            Login::Navidrome(_) | Login::Airsonic { .. } => {
+                self.subsonic_catalog(library, view, parent, cursor)
+            }
+            Login::Audiobookshelf(_) => Err(INVALID.into()),
+        }
+    }
+
+    fn subsonic_catalog(
+        &self,
+        library: &str,
+        view: LibraryView,
+        parent: &str,
+        cursor: &mut Cursor,
+    ) -> Result<Page, String> {
+        let mut items = Vec::new();
+        let mut tracks = Vec::new();
+        let mut more = false;
+        match view {
+            LibraryView::Artists if matches!(&*self.login, Login::Navidrome(_)) => {
+                let data = self.subsonic_json(
+                    "search3",
+                    &[
+                        ("query", ""),
+                        ("musicFolderId", library),
+                        ("artistCount", &LIMIT.to_string()),
+                        ("artistOffset", &cursor.offset.to_string()),
+                        ("albumCount", "0"),
+                        ("songCount", "0"),
+                    ],
+                )?;
+                let rows = optional_items(&data["searchResult3"]["artist"])?;
+                items = rows.iter().map(subsonic_item).collect::<Result<_, _>>()?;
+                more = cursor.advance(rows, &Value::Null)?;
+            }
+            LibraryView::Artists => {
+                // getArtists has no paging. Allow large libraries in one response.
+                let data =
+                    self.subsonic_limited("getArtists", &[("musicFolderId", library)], 8 << 20)?;
+                for index in optional_items(&data["artists"]["index"])? {
+                    for artist in optional_items(&index["artist"])? {
+                        items.push(subsonic_item(artist)?);
+                    }
+                }
+            }
+            // getArtist is account-wide, so albums from the artist's other folders show too.
+            // Filtering the folder's album list instead costs one request per 200 albums.
+            LibraryView::Albums if !parent.is_empty() => {
+                let data = self.subsonic_json("getArtist", &[("id", parent)])?;
+                items = optional_items(&data["artist"]["album"])?
+                    .iter()
+                    .map(subsonic_item)
+                    .collect::<Result<_, _>>()?;
+            }
+            LibraryView::Albums => {
+                let data = self.subsonic_json(
+                    "getAlbumList2",
+                    &[
+                        ("type", "alphabeticalByName"),
+                        ("musicFolderId", library),
+                        ("size", &LIMIT.to_string()),
+                        ("offset", &cursor.offset.to_string()),
+                    ],
+                )?;
+                let rows = optional_items(&data["albumList2"]["album"])?;
+                items = rows.iter().map(subsonic_item).collect::<Result<_, _>>()?;
+                more = cursor.advance(rows, &Value::Null)?;
+            }
+            LibraryView::Tracks => {
+                let data = self.subsonic_json("getAlbum", &[("id", parent)])?;
+                let mut songs: Vec<_> = optional_items(&data["album"]["song"])?.iter().collect();
+                songs.sort_by_key(|s| (positive(&s["discNumber"]), positive(&s["track"])));
+                for song in songs {
+                    tracks.push(subsonic_track(song)?);
+                }
+            }
+        }
+        Ok((items, tracks, more))
+    }
+
     pub fn libraries(&self) -> Result<Vec<Library>, String> {
         match &*self.login {
             Login::Audiobookshelf(account) => account.libraries(&self.server),
@@ -86,24 +252,25 @@ impl Session {
                     .as_array()
                     .ok_or(INVALID)?
                     .iter()
-                    .filter(|view| {
+                    .filter_map(|view| {
                         let kind = view["CollectionType"]
                             .as_str()
                             .unwrap_or_default()
                             .to_ascii_lowercase();
-                        matches!(
-                            kind.as_str(),
-                            "" | "music" | "mixed" | "books" | "audiobooks" | "unknown"
-                        )
+                        let is_music = match kind.as_str() {
+                            "" | "music" | "mixed" | "unknown" => true,
+                            "books" | "audiobooks" => false,
+                            _ => return None,
+                        };
+                        Some(Library::new(&view["Id"], &view["Name"], is_music))
                     })
-                    .map(|view| Library::new(&view["Id"], &view["Name"]))
                     .collect()
             }
             Login::Navidrome(_) | Login::Airsonic { .. } => {
                 let data = self.subsonic_json("getMusicFolders", &[])?;
                 optional_items(&data["musicFolders"]["musicFolder"])?
                     .iter()
-                    .map(|folder| Library::new(&folder["id"], &folder["name"]))
+                    .map(|folder| Library::new(&folder["id"], &folder["name"], true))
                     .collect()
             }
         }
@@ -319,5 +486,16 @@ fn subsonic_track(item: &Value) -> Result<Track, String> {
         genre: names(&item["genres"]).or_else(|| item["genre"].as_str().map(str::to_owned)),
         bit_depth: positive(&item["bitDepth"]),
         bitrate_kbps: positive(&item["bitRate"]),
+    })
+}
+
+fn subsonic_item(item: &Value) -> Result<LibraryItem, String> {
+    let id = item_id(&item["id"])?;
+    path_id(&id)?;
+    Ok(LibraryItem {
+        id,
+        title: required(&item["name"])?.into(),
+        subtitle: item["artist"].as_str().unwrap_or_default().into(),
+        cover_id: item["coverArt"].as_str().map(str::to_owned),
     })
 }

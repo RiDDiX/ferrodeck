@@ -2,7 +2,7 @@
 use super::{PlaybackError, PlaybackError::Unavailable};
 use ferrodeck_cache::{Cache, Usage as CacheInfo};
 use ferrodeck_playlists::{Format, Library, Playlist as SavedList, Track as MusicTrack};
-use ferrodeck_providers::browser::{Browser, MediaLibrary, Source};
+use ferrodeck_providers::browser::{Browser, LibraryItem, LibraryView, MediaLibrary, Source};
 use ferrodeck_providers::{
     self as providers, Book, Chapter, OAuth, Remote, Roon, Session, Track, Transport, Zone,
 };
@@ -34,10 +34,33 @@ pub struct MediaLibrary {
     pub service: String,
     pub id: String,
     pub name: String,
+    pub is_music: bool,
 }
 
 #[derive(uniffi::Record)]
 pub struct TrackPage {
+    pub tracks: Vec<MusicTrack>,
+    pub has_more: bool,
+}
+
+#[uniffi::remote(Enum)]
+pub enum LibraryView {
+    Artists,
+    Albums,
+    Tracks,
+}
+
+#[uniffi::remote(Record)]
+pub struct LibraryItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub cover_id: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct CatalogPage {
+    pub items: Vec<LibraryItem>,
     pub tracks: Vec<MusicTrack>,
     pub has_more: bool,
 }
@@ -63,6 +86,7 @@ pub struct Zone {
     pub title: String,
     pub artist: String,
     pub playing: bool,
+    pub volume: Option<u32>,
 }
 
 #[uniffi::remote(Enum)]
@@ -71,6 +95,8 @@ pub enum Transport {
     Play,
     Pause,
     Next,
+    VolumeUp,
+    VolumeDown,
 }
 
 #[uniffi::remote(Record)]
@@ -97,7 +123,7 @@ enum Challenge {
 }
 
 enum Device {
-    Http(Remote),
+    Http(Remote, Option<Vec<Zone>>),
     Roon(Box<Roon>),
 }
 
@@ -135,10 +161,27 @@ impl MusicLibrary {
         self.browser.lock().map_err(|_| Unavailable)
     }
 
-    fn register(&self, name: &'static str, session: Session) -> Result<()> {
-        let source = Source::connect(name, session)?;
-        self.browser()?.add(source);
+    fn register(&self, name: &'static str, sessions: Vec<Session>) -> Result<()> {
+        let sources = Source::connect_servers(name, sessions)?;
+        let mut browser = self.browser()?;
+        for source in sources {
+            browser.add(source);
+        }
         Ok(())
+    }
+
+    fn fetch(&self, mut search: providers::browser::Search) -> Result<CatalogPage> {
+        let hits = search.fetch()?;
+        let items = std::mem::take(&mut search.items);
+        let has_more = self.browser()?.accept(search, &hits)?;
+        Ok(CatalogPage {
+            items,
+            tracks: hits
+                .iter()
+                .map(|(scope, track)| music_track(scope, track))
+                .collect(),
+            has_more,
+        })
     }
 
     // An imported reference does not grant access to arbitrary server paths.
@@ -285,16 +328,30 @@ impl MusicLibrary {
         query: String,
         more: bool,
     ) -> Result<TrackPage> {
-        let mut search = self.browser()?.request(selection, &query, more)?;
-        let hits = search.fetch()?;
-        let has_more = self.browser()?.accept(search, &hits)?;
+        let search = self.browser()?.request(selection, &query, more)?;
+        let page = self.fetch(search)?;
         Ok(TrackPage {
-            tracks: hits
-                .iter()
-                .map(|(scope, track)| music_track(scope, track))
-                .collect(),
-            has_more,
+            tracks: page.tracks,
+            has_more: page.has_more,
         })
+    }
+
+    pub fn catalog(
+        &self,
+        selection: MediaLibrary,
+        view: LibraryView,
+        parent: String,
+        more: bool,
+    ) -> Result<CatalogPage> {
+        let search = self.browser()?.catalog(selection, view, &parent, more)?;
+        self.fetch(search)
+    }
+
+    pub fn artwork(&self, selection: MediaLibrary, cover_id: String) -> Result<Vec<u8>> {
+        let session = self.browser()?.session(&selection)?;
+        Ok(self
+            .cache
+            .cover(&selection.provider, &cover_id, || session.cover(&cover_id))?)
     }
 
     pub fn cover(&self, track: MusicTrack) -> Result<Vec<u8>> {
@@ -375,36 +432,43 @@ impl MusicLibrary {
                 let device = if service == "Roon Server" {
                     Device::Roon(Box::new(Roon::connect(&server)?))
                 } else {
-                    Device::Http(Remote::connect(&service, &server, &secret)?)
+                    let remote = Remote::connect(&service, &server, &secret)?;
+                    // Mobile clients save the token on success and immediately request the players.
+                    let initial = (service == "Music Assistant")
+                        .then(|| remote.zones())
+                        .transpose()?;
+                    Device::Http(remote, initial)
                 };
                 *self.remote.lock().map_err(|_| Unavailable)? = Some(device);
                 return Ok(None);
             }
             _ => return Err(PlaybackError::invalid("service")),
         };
-        self.register(name, session)?;
+        self.register(name, vec![session])?;
         Ok(None)
     }
 
     pub fn confirm_login(&self) -> Result<bool> {
         let mut pending = self.pending.lock().map_err(|_| Unavailable)?;
-        let (name, session) = match pending.as_ref().ok_or(Unavailable)? {
+        let (name, sessions) = match pending.as_ref().ok_or(Unavailable)? {
             Challenge::Plex(pin) => ("Plex", pin.poll()?),
-            Challenge::Jellyfin(pin) => ("Jellyfin", pin.poll()?),
+            Challenge::Jellyfin(pin) => ("Jellyfin", pin.poll()?.map(|s| vec![s])),
         };
-        let Some(session) = session else {
+        let Some(sessions) = sessions else {
             return Ok(false);
         };
         pending.take();
-        self.register(name, session)?;
+        self.register(name, sessions)?;
         Ok(true)
     }
 
     pub fn zones(&self) -> Result<Vec<Zone>> {
         Ok(
-            match self.remote.lock().map_err(|_| Unavailable)?.as_ref() {
+            match self.remote.lock().map_err(|_| Unavailable)?.as_mut() {
                 None => Vec::new(),
-                Some(Device::Http(remote)) => remote.zones()?,
+                Some(Device::Http(remote, initial)) => {
+                    initial.take().map_or_else(|| remote.zones(), Ok)?
+                }
                 Some(Device::Roon(roon)) => roon.zones()?,
             },
         )
@@ -415,10 +479,13 @@ impl MusicLibrary {
             .remote
             .lock()
             .map_err(|_| Unavailable)?
-            .as_ref()
+            .as_mut()
             .ok_or(Unavailable)?
         {
-            Device::Http(remote) => remote.control(&zone, action)?,
+            Device::Http(remote, initial) => {
+                initial.take();
+                remote.control(&zone, action)?;
+            }
             Device::Roon(roon) => roon.control(&zone, action)?,
         }
         Ok(())

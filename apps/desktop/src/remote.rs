@@ -56,6 +56,8 @@ impl Target {
             RemoteAction::Next => Some(Transport::Next),
             RemoteAction::Play => Some(Transport::Play),
             RemoteAction::Pause => Some(Transport::Pause),
+            RemoteAction::VolumeDown => Some(Transport::VolumeDown),
+            RemoteAction::VolumeUp => Some(Transport::VolumeUp),
         };
         match self {
             #[cfg(feature = "spotify")]
@@ -83,6 +85,7 @@ impl Target {
 
 pub fn bind(ui: &PlayerWindow) {
     let panel = ui.global::<RemotePanel>();
+    panel.on_uses_http(|address| address.trim().to_ascii_lowercase().starts_with("http://"));
     let controller = Rc::new(RefCell::new(None::<Controller>));
     let weak = ui.as_weak();
     panel.on_disconnect({
@@ -136,7 +139,7 @@ pub fn bind(ui: &PlayerWindow) {
             let target = Target::connect(&name, &address, &key, &active);
             drop(key);
             let first = std::iter::once((String::new(), RemoteAction::Refresh));
-            for request in first.chain(rx) {
+            for (index, request) in first.chain(rx).enumerate() {
                 if !active.load(Ordering::Relaxed) {
                     break;
                 }
@@ -144,7 +147,8 @@ pub fn bind(ui: &PlayerWindow) {
                     .as_ref()
                     .map_err(Clone::clone)
                     .and_then(|t| t.perform(request));
-                let failed = target.is_err();
+                let failed =
+                    target.is_err() || (index == 0 && name == "Music Assistant" && result.is_err());
                 let live = active.clone();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     if !live.load(Ordering::Relaxed) {
@@ -174,6 +178,7 @@ pub fn bind(ui: &PlayerWindow) {
                                     id: z.id.into(),
                                     name: z.name.into(),
                                     playing: z.playing,
+                                    volume: z.volume.map_or(-1, |v| v as i32),
                                     track: [z.title, z.artist]
                                         .into_iter()
                                         .filter(|s| !s.is_empty())

@@ -4,9 +4,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.*
 import org.junit.Test
+import uniffi.ferrodeck_ffi.CatalogPage
+import uniffi.ferrodeck_ffi.LibraryItem
+import uniffi.ferrodeck_ffi.LibraryView
 import uniffi.ferrodeck_ffi.MediaLibrary
 import uniffi.ferrodeck_ffi.MusicTrack
-import uniffi.ferrodeck_ffi.TrackPage
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -14,8 +16,8 @@ import kotlin.coroutines.suspendCoroutine
 
 class LibraryBrowserTest {
     private val scope = CoroutineScope(Dispatchers.Unconfined)
-    private val music = MediaLibrary(provider = "account-A", service = "Jellyfin", id = "1", name = "Music")
-    private val jazz = MediaLibrary(provider = "account-B", service = "Plex", id = "1", name = "Jazz")
+    private val music = MediaLibrary(provider = "account-A", service = "Jellyfin", id = "1", name = "Music", isMusic = true)
+    private val jazz = MediaLibrary(provider = "account-B", service = "Plex", id = "1", name = "Jazz", isMusic = true)
     private val first = MusicTrack(music.provider, "1", "", "One", "Artist", "Album", null)
     private val second = MusicTrack(jazz.provider, "1", "", "Two", "Artist", "Album", null)
 
@@ -27,7 +29,7 @@ class LibraryBrowserTest {
                 check(online)
                 listOf(music, jazz)
             }
-        }) { _, _, _ -> error("Opening the overview must not fetch tracks") }
+        }) { _, _ -> error("Opening the overview must not fetch tracks") }
         browser.refresh(false)
         assertEquals(listOf(music), browser.libraries)
         browser.refresh(true)
@@ -43,15 +45,16 @@ class LibraryBrowserTest {
     @Test
     fun searchAppendsPagesAndKeepsThePlayingQueueWhenSwitchingLibraries() {
         val calls = mutableListOf<Triple<MediaLibrary?, String, Boolean>>()
-        val browser = LibraryBrowser(scope, { listOf(music, jazz) }) { library, query, more ->
-            calls += Triple(library, query, more)
-            if (more || library == jazz) TrackPage(listOf(second), false) else TrackPage(listOf(first), true)
+        val browser = LibraryBrowser(scope, { listOf(music, jazz) }) { request, more ->
+            calls += Triple(request.selection, request.query, more)
+            if (more || request.selection == jazz) CatalogPage(emptyList(), listOf(second), false)
+            else CatalogPage(emptyList(), listOf(first), true)
         }
         browser.search(null, "  Ночь  ")
         browser.more()
         browser.more()
         val playing = browser.results!!.tracks
-        browser.search(jazz, "")
+        browser.open(LibraryResults(jazz, view = LibraryView.TRACKS))
         assertEquals(listOf(Triple(null, "Ночь", false), Triple(null, "Ночь", true), Triple(jazz, "", false)), calls)
         assertEquals(listOf(first, second), playing)
         assertEquals(listOf(second), browser.results!!.tracks)
@@ -61,13 +64,13 @@ class LibraryBrowserTest {
 
     @Test
     fun onlyOneNextPageMayRunAndFailureLeavesItRetryable() {
-        lateinit var pending: Continuation<TrackPage>
+        lateinit var pending: Continuation<CatalogPage>
         var requests = 0
-        val browser = LibraryBrowser(scope, { listOf(music) }) { _, _, more ->
+        val browser = LibraryBrowser(scope, { listOf(music) }) { _, more ->
             if (more) {
                 requests++
                 suspendCoroutine { pending = it }
-            } else TrackPage(listOf(first), true)
+            } else CatalogPage(emptyList(), listOf(first), true)
         }
         browser.search(music, "Artist")
         browser.more()
@@ -78,7 +81,7 @@ class LibraryBrowserTest {
         assertNotNull(browser.error)
         assertEquals(listOf(first), browser.results!!.tracks)
         browser.more()
-        pending.resume(TrackPage(listOf(second), false))
+        pending.resume(CatalogPage(emptyList(), listOf(second), false))
         assertEquals(2, requests)
         assertNull(browser.error)
         assertEquals(listOf(first, second), browser.results!!.tracks)
@@ -86,19 +89,56 @@ class LibraryBrowserTest {
 
     @Test
     fun latePagesAndErrorsCannotReplaceNewerResultsOrReopenTheOverview() {
-        lateinit var pending: Continuation<TrackPage>
-        val browser = LibraryBrowser(scope, { listOf(music, jazz) }) { library, _, _ ->
-            if (library == jazz) TrackPage(listOf(second), false) else suspendCoroutine { pending = it }
+        lateinit var pending: Continuation<CatalogPage>
+        val browser = LibraryBrowser(scope, { listOf(music, jazz) }) { request, _ ->
+            if (request.selection == jazz) CatalogPage(emptyList(), listOf(second), false)
+            else suspendCoroutine { pending = it }
         }
         browser.search(music, "old")
         browser.search(jazz, "new")
-        pending.resume(TrackPage(listOf(first), true))
-        assertEquals(LibraryResults(jazz, "new", listOf(second)), browser.results)
+        pending.resume(CatalogPage(emptyList(), listOf(first), true))
+        assertEquals(LibraryResults(jazz, "new", tracks = listOf(second)), browser.results)
         browser.search(null, "old")
         browser.overview()
         pending.resumeWithException(IllegalStateException())
         assertNull(browser.results)
         assertNull(browser.error)
         assertFalse(browser.loading)
+    }
+
+    @Test
+    fun artistAlbumAndTrackNavigationKeepsTheSelectedPlexLibrary() {
+        val artist = LibraryItem("17", "Nord", "", null)
+        val album = LibraryItem("34", "Jazz", "Nord", "art")
+        val other = album.copy(id = "35")
+        val browser = LibraryBrowser(scope, { listOf(music, jazz) }) { request, more ->
+            assertEquals(jazz, request.selection)
+            when (request.view) {
+                LibraryView.ARTISTS -> CatalogPage(listOf(artist), emptyList(), false)
+                LibraryView.ALBUMS -> {
+                    if (request.artist != null) assertEquals("17", request.parent!!.id)
+                    CatalogPage(listOf(if (more) other else album), emptyList(), !more)
+                }
+                LibraryView.TRACKS -> {
+                    assertEquals("35", request.parent!!.id)
+                    CatalogPage(emptyList(), listOf(second), false)
+                }
+            }
+        }
+        browser.search(jazz, "")
+        assertEquals(LibraryView.ALBUMS, browser.results!!.view)
+        browser.open(LibraryResults(jazz, view = LibraryView.ARTISTS))
+        browser.enter(artist)
+        browser.more()
+        assertEquals(listOf(album, other), browser.results!!.items)
+        browser.enter(other)
+        assertEquals(listOf(second), browser.results!!.tracks)
+        browser.back()
+        assertEquals(artist, browser.results!!.parent)
+        browser.back()
+        assertEquals(listOf(artist), browser.results!!.items)
+        browser.back()
+        assertNull(browser.results)
+        assertEquals(LibraryView.TRACKS, LibraryResults(music.copy(name = "Books", isMusic = false)).view)
     }
 }

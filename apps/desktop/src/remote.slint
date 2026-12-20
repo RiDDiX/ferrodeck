@@ -8,15 +8,17 @@ export struct ZoneView {
     name: string,
     track: string,
     playing: bool,
+    volume: int,
 }
 
-export enum RemoteAction { refresh, previous, play, pause, next }
+export enum RemoteAction { refresh, previous, play, pause, next, volume-down, volume-up }
 
 export global RemotePanel {
     in property <string> name;
-    in property <string> status;
+    in-out property <string> status;
     in property <bool> busy;
     in property <[ZoneView]> zones;
+    pure callback uses-http(string) -> bool;
     callback connect(string, string, string);
     callback send(string, RemoteAction);
     callback disconnect;
@@ -26,24 +28,35 @@ export component RemoteView inherits VerticalLayout {
     in property <string> service;
     in property <bool> active;
     private property <bool> roon: service == "Roon Server";
+    private property <bool> assistant: service == "Music Assistant";
+    private property <string> server;
     private property <int> index;
+    changed service => { server = ""; index = 0; }
     private property <ZoneView> zone: RemotePanel.zones[max(0, min(index, RemotePanel.zones.length - 1))];
     alignment: start; spacing: 8px;
     if RemotePanel.name == "" : VerticalLayout {
         spacing: 8px;
         private property <string> service-name: root.service;
-        changed service-name => { address.text = ""; key.text = ""; }
+        private property <bool> http: root.assistant && RemotePanel.uses-http(address.text);
+        changed service-name => { key.text = ""; }
         address := LineEdit {
+            text <=> root.server;
             height: 34px;
-            placeholder-text: root.service == "Spotify" ? I18n.tr("Spotify client ID") : root.roon ? "192.168.1.10:9330" : root.service == "Volumio" ? "http://192.168.1.10" : "https://server.example";
+            placeholder-text: root.service == "Spotify" ? I18n.tr("Spotify client ID") : root.roon ? "192.168.1.10:9330"
+                : root.assistant ? "http://192.168.1.10:8095" : root.service == "Volumio" ? "http://192.168.1.10" : "https://server.example";
             accessible-label: root.service == "Spotify" ? I18n.tr("Spotify client ID") : I18n.tr("Address");
+            edited => { key.text = ""; }
         }
         key := LineEdit {
-            visible: root.service == "Music Assistant"; height: self.visible ? 34px : 0px;
+            visible: root.assistant; height: self.visible ? 34px : 0px;
             placeholder-text: I18n.tr("Profile token"); input-type: password; accessible-label: self.placeholder-text;
         }
+        if http : Text {
+            text: I18n.tr("HTTP sends your token unencrypted. Use only a trusted network.");
+            color: Theme.text; font-size: 13px; wrap: word-wrap;
+        }
         Button {
-            label: root.roon ? I18n.tr("Pair") : I18n.tr("Connect"); primary: true;
+            label: root.roon ? I18n.tr("Pair") : http ? I18n.tr("Connect via HTTP") : I18n.tr("Connect"); primary: true;
             clicked => { RemotePanel.connect(root.service, address.text, key.text); key.text = ""; }
         }
     }
@@ -62,7 +75,7 @@ export component RemoteView inherits VerticalLayout {
             }
         }
         Marquee { height: 22px; text: root.zone.track; active: root.active; color: Theme.text; background: Theme.panel; }
-        if !RemotePanel.busy : HorizontalLayout {
+        HorizontalLayout {
             height: 32px; alignment: center; spacing: 10px;
             Action {
                 label: I18n.tr("Previous track in zone"); solid: true; icon: "M4 4 H7 V20 H4 Z M20 4 V20 L8 12 Z";
@@ -78,6 +91,21 @@ export component RemoteView inherits VerticalLayout {
                 clicked => { RemotePanel.send(root.zone.id, RemoteAction.next); }
             }
         }
+        if root.zone.volume >= 0 : HorizontalLayout {
+            height: 32px; alignment: center; spacing: 10px;
+            Action {
+                label: I18n.tr("Volume down"); icon: "M4 12 H20";
+                clicked => { RemotePanel.send(root.zone.id, RemoteAction.volume-down); }
+            }
+            Text {
+                text: I18n.tr("Volume") + " \{root.zone.volume}%";
+                font-size: 13px; color: Theme.text; vertical-alignment: center;
+            }
+            Action {
+                label: I18n.tr("Volume up"); icon: "M4 12 H20 M12 4 V20";
+                clicked => { RemotePanel.send(root.zone.id, RemoteAction.volume-up); }
+            }
+        }
     }
     if RemotePanel.name != "" : HorizontalLayout {
         spacing: 4px;
@@ -87,7 +115,7 @@ export component RemoteView inherits VerticalLayout {
         }
         Button {
             label: RemotePanel.busy ? I18n.tr("Cancel") : RemotePanel.name == root.service ? I18n.tr("Disconnect") : I18n.arg("Disconnect %1", RemotePanel.name);
-            selected: true; clicked => { RemotePanel.disconnect(); }
+            selected: true; clicked => { root.server = ""; root.index = 0; RemotePanel.disconnect(); }
         }
     }
     if I18n.tr(RemotePanel.status) != "" && (RemotePanel.name == "" || root.service == RemotePanel.name) : Text {

@@ -71,7 +71,7 @@ fn stem(path: &Path) -> String {
         .into_owned()
 }
 
-pub fn decode_art(data: &[u8]) -> Option<RgbaImage> {
+pub fn decode_art(data: &[u8], size: u32) -> Option<RgbaImage> {
     let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()?;
@@ -81,8 +81,8 @@ pub fn decode_art(data: &[u8]) -> Option<RgbaImage> {
     limits.max_alloc = Some(48 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode().ok()?;
-    Some(if image.width().max(image.height()) > 640 {
-        image.thumbnail(640, 640).into_rgba8()
+    Some(if image.width().max(image.height()) > size {
+        image.thumbnail(size, size).into_rgba8()
     } else {
         image.into_rgba8()
     })
@@ -176,7 +176,10 @@ impl Metadata {
                 tag.date().map(|t| t.year.to_string()),
                 tag.genre().map(|s| s.into_owned()),
             );
-            info.art = tag.pictures().first().and_then(|p| decode_art(p.data()));
+            info.art = tag
+                .pictures()
+                .first()
+                .and_then(|p| decode_art(p.data(), 640));
         }
         info
     }
@@ -247,7 +250,7 @@ mod tests {
 
     #[test]
     fn malformed_art_and_missing_tags_do_not_lose_title() {
-        assert!(decode_art(b"not an image").is_none());
+        assert!(decode_art(b"not an image", 640).is_none());
         assert_eq!(Metadata::read(Path::new("Track 01.flac")).title, "Track 01");
     }
 }

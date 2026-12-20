@@ -90,7 +90,8 @@ struct Accounts: View {
     @State private var busy = false
 
     private var account: Bool { ["Emby", "Airsonic", "Audiobookshelf"].contains(service) }
-    private var token: Bool { ["Navidrome", "Music Assistant"].contains(service) }
+    private var assistant: Bool { service == "Music Assistant" }
+    private var token: Bool { service == "Navidrome" || assistant }
     private var client: String {
         let key = service == "Spotify" ? "SpotifyClientID" : "TidalClientID"
         return Bundle.main.object(forInfoDictionaryKey: key) as? String ?? ""
@@ -146,6 +147,14 @@ struct Accounts: View {
                                 Button(Display.text(zone.playing ? "Pause" : "Play")) { send(zone.playing ? .pause : .play, zone) }
                                 Button("Next") { send(.next, zone) }
                             }.buttonStyle(.bordered)
+                            if let volume = zone.volume {
+                                HStack {
+                                    Button("Volume down", systemImage: "minus") { send(.volumeDown, zone) }
+                                    Text("Volume")
+                                    Text(verbatim: "\(volume)%")
+                                    Button("Volume up", systemImage: "plus") { send(.volumeUp, zone) }
+                                }.labelStyle(.iconOnly).buttonStyle(.bordered)
+                            }
                         }
                     }
                 }
@@ -176,7 +185,8 @@ struct Accounts: View {
     }
 
     private func browse(_ selection: MediaLibrary?) -> some View {
-        LibraryBrowser(library: library, selection: selection, libraries: libraries, player: player, close: dismiss)
+        LibraryBrowser(library: library, selection: selection, libraries: libraries, player: player,
+                       close: dismiss, parent: nil)
     }
 
     @ViewBuilder private var serverFields: some View {
@@ -195,8 +205,12 @@ struct Accounts: View {
             }
             Button("Cancel") { self.code = nil }
         } else {
+            let http = assistant && server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("http://")
+            if assistant {
+                Text("Use the Music Assistant address and a token from Settings → Profile → Security. For the Home Assistant app, use the host IP and port 8095.")
+            }
             if service != "Plex" {
-                TextField("Server address", text: $server)
+                TextField("Server address", text: $server, prompt: assistant ? Text(verbatim: "http://192.168.1.10:8095") : nil)
                     .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.URL)
                     .onChange(of: server) { _, _ in secret = "" }
             }
@@ -204,10 +218,11 @@ struct Accounts: View {
             if service == "Volumio" { Text("Use HTTP only on a trusted local network.") }
             if account { TextField("Username", text: $username).autocorrectionDisabled().textInputAutocapitalization(.never) }
             if account || token {
-                SecureField(Display.text(token ? "API key or token" : "Password"), text: $secret)
+                SecureField(Display.text(assistant ? "Profile token" : token ? "API key or token" : "Password"), text: $secret)
             }
             if token { Text("The key is saved in Keychain. Leave this field blank to sign in again.") }
-            Button("Connect") { perform { try await connect() } }
+            if http { Text("HTTP sends your token unencrypted. Use only a trusted network.").foregroundStyle(.red) }
+            Button(Display.text(http ? "Connect via HTTP" : "Connect")) { perform { try await connect() } }
         }
     }
 
@@ -244,10 +259,12 @@ struct Accounts: View {
             defer { busy = false }
             do {
                 try await action()
-                libraries = try await Task.detached {
+                let catalog = await Task.detached {
                     try refresh ? library.refreshLibraries() : library.libraries()
-                }.value
+                }.result
+                if case .success(let items) = catalog { libraries = items }
                 zones = try await Task.detached { try library.zones() }.value
+                _ = try catalog.get()
             } catch let error as PlaybackError {
                 notice = error.message
             } catch { notice = Display.text("The operation failed or was cancelled.") }
@@ -256,9 +273,48 @@ struct Accounts: View {
 }
 
 private extension MusicLibrary {
-    func page(selection: MediaLibrary?, request: LibraryResults<MusicTrack>.Request) async throws -> TrackPage {
+    func page(selection: MediaLibrary?, view: LibraryView, parent: LibraryItem?,
+              request: LibraryResults<MusicTrack, LibraryItem>.Request) async throws -> CatalogPage {
         try Task.checkCancellation()
-        return try browse(selection: selection, query: request.query, more: request.more)
+        if let selection, selection.isMusic, request.query.isEmpty {
+            return try catalog(selection: selection, view: view, parent: parent?.id ?? "", more: request.more)
+        }
+        let page = try browse(selection: selection, query: request.query, more: request.more)
+        return CatalogPage(items: [], tracks: page.tracks, hasMore: page.hasMore)
+    }
+}
+
+private struct LibraryRow: View {
+    let library: MusicLibrary
+    let selection: MediaLibrary
+    let item: LibraryItem
+    let artist: Bool
+    @State private var image: CGImage?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Color.secondary.opacity(0.12)
+                if let image { Image(decorative: image, scale: 1).resizable().scaledToFill() }
+                else { Image(systemName: artist ? "person.fill" : "music.note").foregroundStyle(.secondary) }
+            }
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: artist ? 24 : 6))
+            .accessibilityHidden(true)
+            VStack(alignment: .leading) {
+                Text(item.title)
+                if !item.subtitle.isEmpty { Text(item.subtitle).font(.subheadline).foregroundStyle(.secondary) }
+            }
+        }
+        .task(id: item.coverId) {
+            image = nil
+            guard let id = item.coverId else { return }
+            let thumbnail = await Task.detached(priority: .utility) { () -> CGImage? in
+                guard let data = try? library.artwork(selection: selection, coverId: id) else { return nil }
+                return Track.thumbnail(data, size: 160)
+            }.value
+            if !Task.isCancelled { image = thumbnail }
+        }
     }
 }
 
@@ -268,16 +324,50 @@ private struct LibraryBrowser: View {
     let libraries: [MediaLibrary]
     let player: Player
     let close: DismissAction
+    let parent: LibraryItem?
+    @State var view: LibraryView = .albums
     @State private var draft = ""
-    @State private var results = LibraryResults<MusicTrack>()
+    @State private var results = LibraryResults<MusicTrack, LibraryItem>()
 
     var body: some View {
+        if parent == nil {
+            content
+                .searchable(text: $draft, placement: .navigationBarDrawer(displayMode: .always), prompt: "Title, artist or album")
+                .onSubmit(of: .search) {
+                    view = .tracks
+                    results.search(draft)
+                }
+        } else { content }
+    }
+
+    private var content: some View {
         List {
+            if let selection, selection.isMusic, parent == nil {
+                Picker("Library", selection: Binding(get: { view }, set: { tab in
+                    view = tab
+                    draft = ""
+                    results.search("")
+                })) {
+                    Text("Artists").tag(LibraryView.artists)
+                    Text("Albums").tag(LibraryView.albums)
+                    Text("Tracks").tag(LibraryView.tracks)
+                }.pickerStyle(.segmented)
+            }
             if !results.query.isEmpty {
                 Section(Display.text("Results for “%@”", results.query)) {
                     Button("Show all tracks") {
                         draft = ""
                         results.search("")
+                    }
+                }
+            }
+            if let selection {
+                ForEach(results.items, id: \.id) { item in
+                    NavigationLink {
+                        LibraryBrowser(library: library, selection: selection, libraries: libraries, player: player,
+                                       close: close, parent: item, view: view == .artists ? .albums : .tracks)
+                    } label: {
+                        LibraryRow(library: library, selection: selection, item: item, artist: view == .artists)
                     }
                 }
             }
@@ -306,19 +396,21 @@ private struct LibraryBrowser: View {
                 }
             } else if results.hasMore {
                 Button("Load more") { results.loadMore() }
-            } else if results.tracks.isEmpty {
+            } else if results.tracks.isEmpty && results.items.isEmpty {
                 Text("No results.")
             }
         }
-        .navigationTitle(selection?.name ?? Display.text("All libraries"))
-        .searchable(text: $draft, placement: .navigationBarDrawer(displayMode: .always), prompt: "Title, artist or album")
-        .onSubmit(of: .search) { results.search(draft) }
+        .navigationTitle(parent?.title ?? selection?.name ?? Display.text("All libraries"))
+        .onAppear {
+            // Opening a child replaces the server cursor for the previous list.
+            if results.hasMore { results.search(results.query) }
+        }
         .task(id: results.request) { [request = results.request] in
             guard let request else { return }
             do {
-                let page = try await library.page(selection: selection, request: request)
+                let page = try await library.page(selection: selection, view: view, parent: parent, request: request)
                 guard !Task.isCancelled else { return }
-                results.receive(request, tracks: page.tracks, hasMore: page.hasMore)
+                results.receive(request, items: page.items, tracks: page.tracks, hasMore: page.hasMore)
             } catch {
                 guard !Task.isCancelled else { return }
                 let message = (error as? PlaybackError)?.message ?? Display.text("The operation failed or was cancelled.")

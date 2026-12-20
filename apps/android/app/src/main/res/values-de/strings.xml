@@ -7,7 +7,11 @@
     <string name="search">Suchen</string>
     <string name="results_for">Ergebnisse für „%1$s“</string>
     <string name="no_libraries">Keine Bibliotheken verfügbar. Verbinde einen Medienserver, um seine Bibliotheken zu sehen.</string>
-    <string name="no_tracks">Keine Titel gefunden.</string>
+    <string name="artists">Interpreten</string>
+    <string name="albums">Alben</string>
+    <string name="tracks">Titel</string>
+    <string name="retry">Erneut versuchen</string>
+    <string name="no_results">Keine Ergebnisse.</string>
     <string name="load_more">Mehr laden</string>
     <string name="library_failed">Bibliothek konnte nicht geladen werden. Prüfe die Verbindung und versuche es erneut.</string>
     <string name="open">Öffnen</string>
@@ -94,6 +98,11 @@
     <string name="check_approval">Freigabe prüfen</string>
     <string name="roon_hint">Private IP-Adresse und Port eingeben und die Erweiterung in Roon bestätigen.</string>
     <string name="volumio_hint">HTTP nur im vertrauten lokalen Netz verwenden.</string>
+    <string name="assistant_hint">Adresse von Music Assistant und Token aus Einstellungen → Profil → Sicherheit eingeben. Für die Home Assistant-App die IP-Adresse des Hosts und Port 8095 verwenden.</string>
+    <string name="profile_token">Profil-Token</string>
+    <string name="http_warning">Über HTTP wird das Token unverschlüsselt übertragen. Nur in einem vertrauenswürdigen Netzwerk verwenden.</string>
+    <string name="connect_http">Über HTTP verbinden</string>
+    <string name="remote_control">Fernsteuerung</string>
     <string name="server_address">Serveradresse</string>
     <string name="username">Benutzer</string>
     <string name="api_key">API-Key oder Token</string>

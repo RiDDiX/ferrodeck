@@ -26,7 +26,7 @@ precondition(Display.limit(10000) == "10 GB")
 precondition(Display.cacheSize("768") == 768)
 for invalid in ["", "-1", "0", "xyz", String(UInt64.max)] { precondition(Display.cacheSize(invalid) == nil) }
 
-var results = LibraryResults<Int>()
+var results = LibraryResults<Int, String>()
 let initial = results.request!
 precondition(initial.query.isEmpty && !initial.more)
 results.search("  Музыка \n")
@@ -52,6 +52,15 @@ results.fail(search, message: "Stale")
 precondition(results.request != search && results.error == nil && results.tracks.isEmpty)
 results.search("   ")
 precondition(results.request!.query.isEmpty && !results.request!.more)
+results.receive(results.request!, items: ["One"], tracks: [], hasMore: true)
+results.loadMore()
+results.receive(results.request!, items: ["Two"], tracks: [], hasMore: true)
+precondition(results.items == ["One", "Two"] && results.tracks.isEmpty)
+results.loadMore()
+let albums = results.request!
+results.search("")
+results.receive(albums, items: ["Late"], tracks: [], hasMore: false)
+precondition(results.items.isEmpty && results.request != nil)
 
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 

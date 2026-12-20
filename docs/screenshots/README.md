@@ -19,7 +19,11 @@ The [ARM64 package running under QEMU](linux-arm64.png) shows the smaller Deck a
 
 ## Server libraries
 
-The desktop screenshots use a local Jellyfin test fixture with three music libraries. The first page shows 200 tracks. Searching for “Melody 233” finds the track without loading the next page first.
+The desktop screenshots use local Jellyfin test fixtures. Select a library to browse albums with cover art, look up an artist or open the track list.
+
+![Music library showing album covers and the Artists, Albums and Tracks tabs](library-albums.png)
+
+In the larger test collection, the first page shows 200 tracks. Searching for “Melody 233” finds the track without loading the next page first.
 
 ![All libraries selected with Albums, Live Sessions and Archive in the sidebar](libraries.png)
 
