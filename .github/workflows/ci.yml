@@ -276,8 +276,14 @@ jobs:
           for _ in {1..10}; do
             sleep 3
             adb shell uiautomator dump /sdcard/check.xml &&
-              adb exec-out cat /sdcard/check.xml > check.xml &&
-              grep -q 'Choose music' check.xml && break
+              adb exec-out cat /sdcard/check.xml > check.xml || continue
+            grep -q 'Choose music' check.xml && break
+            # A stalled system app can cover FerroDeck with "isn't responding". Choose Wait.
+            bounds=$(grep -o 'resource-id="android:id/aerr_wait"[^>]*bounds="[^"]*"' check.xml |
+              grep -o '[0-9]\+' | tail -4 | tr '\n' ' ' || true)
+            if read -r x1 y1 x2 y2 <<< "$bounds" && [ -n "$y2" ]; then
+              adb shell input tap "$(( (x1 + x2) / 2 ))" "$(( (y1 + y2) / 2 ))"
+            fi
           done
           adb exec-out screencap -p > android.png
           grep -q 'Choose music' check.xml || { adb logcat -d -b crash; exit 1; }
