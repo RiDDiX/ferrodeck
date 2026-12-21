@@ -10,13 +10,13 @@ pub static SERVICES: &[Service] = &[
     Service {
         name: "Navidrome",
         method: "API key",
-        detail: "Create an API key in Navidrome. It stays in memory until you disconnect.",
+        detail: "Create an API key in Navidrome.",
         url: None,
     },
     Service {
         name: "Airsonic",
         method: "Username and password",
-        detail: "Airsonic uses a token and salt. The password stays in memory until you disconnect.",
+        detail: "Airsonic uses a token and salt. The password itself is never sent.",
         url: None,
     },
     Service {

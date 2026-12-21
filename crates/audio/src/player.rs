@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
@@ -13,13 +13,14 @@ use rodio::conversions::{ChannelCountConverter, SampleRateConverter};
 use rodio::{Decoder, Source};
 use rtrb::{Consumer, RingBuffer};
 
+use crate::opus::{self, Opus};
 use crate::{EQ_HZ, band};
 
 type Stereo = [f32; 2];
 type OnFinished = Arc<dyn Fn() + Send + Sync>;
-trait Media: Read + Seek + Send + Sync {}
+pub(crate) trait Media: Read + Seek + Send + Sync {}
 impl<T: Read + Seek + Send + Sync> Media for T {}
-type Input = Decoder<BufReader<Box<dyn Media>>>;
+type Input = Box<dyn Source + Send>;
 
 /// Opening and seeking can block. Wait for device approval before playback.
 pub struct Prepared {
@@ -62,11 +63,17 @@ impl Prepared {
         seconds: f64,
     ) -> Result<Self, String> {
         let reader: Box<dyn Media> = Box::new(reader);
-        let mut builder = Decoder::builder().with_data(BufReader::new(reader));
-        if let Some(len) = bytes {
-            builder = builder.with_byte_len(len).with_seekable(random_access);
-        }
-        let mut input = builder.build().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(reader);
+        let head = reader.fill_buf().map_err(|e| e.to_string())?;
+        let mut input: Input = if opus::detect(head) {
+            Box::new(Opus::new(reader, bytes, random_access)?)
+        } else {
+            let mut builder = Decoder::builder().with_data(reader);
+            if let Some(len) = bytes {
+                builder = builder.with_byte_len(len).with_seekable(random_access);
+            }
+            Box::new(builder.build().map_err(|e| e.to_string())?)
+        };
         let position = Duration::try_from_secs_f64(seconds).map_err(|_| "Invalid position.")?;
         if !position.is_zero() {
             input.try_seek(position).map_err(|e| e.to_string())?;
@@ -427,8 +434,13 @@ impl Player {
         self.on_finished = Some(Arc::new(notify));
     }
 
-    pub fn open(&mut self, path: &Path) -> Result<(), String> {
-        self.start(decode(path, 0.)?, false)?;
+    /// Start at the beginning if the file cannot seek to the requested position.
+    pub fn open(&mut self, path: &Path, seconds: f64) -> Result<(), String> {
+        let input = match decode(path, seconds) {
+            Err(_) if seconds > 0. => decode(path, 0.)?,
+            result => result?,
+        };
+        self.start(input, false)?;
         self.path = Some(path.to_owned());
         Ok(())
     }
@@ -734,11 +746,63 @@ mod tests {
     }
 
     #[test]
+    fn every_listed_format_decodes_and_seeks() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        for name in [
+            "tone.aiff",
+            "tone.caf",
+            "tone.mka",
+            "tone.mp2",
+            "tone.opus",
+            "tone-opus.mka",
+        ] {
+            let read = |seconds| {
+                let input = decode(&data.join(name), seconds)
+                    .unwrap_or_else(|e| panic!("{name}: {e}"))
+                    .input;
+                let rate = f64::from(input.sample_rate().get() * u32::from(input.channels().get()));
+                let samples: Vec<_> = input.collect();
+                assert!(samples.iter().any(|s| s.abs() > 0.05), "{name}");
+                samples.len() as f64 / rate
+            };
+            let full = read(0.);
+            assert!((full - 0.5).abs() < 0.08, "{name} {full}");
+            // Matroska seeks to the start of a FLAC block.
+            let rest = read(0.3);
+            assert!((full - rest - 0.3).abs() < 0.1, "{name} {full} {rest}");
+        }
+    }
+
+    #[test]
+    fn opus_seek_matches_continuous_playback_and_streams_without_a_length() {
+        let bytes = include_bytes!("../tests/data/sweep.opus");
+        let open = |length, seconds| {
+            Prepared::from_reader(std::io::Cursor::new(bytes), length, true, seconds)
+                .unwrap()
+                .input
+        };
+        let input = open(Some(bytes.len() as u64), 0.);
+        let length = input.total_duration().unwrap().as_secs_f64();
+        assert!((length - 2.5).abs() < 0.001, "{length}");
+        let all: Vec<_> = input.collect();
+        assert_eq!(all.len(), 240_000);
+        // Without a length the padding after the last packet stays.
+        assert!(open(None, 0.).count() >= all.len());
+        let late: Vec<_> = open(Some(bytes.len() as u64), 1.7).collect();
+        assert_eq!(late.len(), 76_800);
+        // The decoder settles within the first 300 ms.
+        let settled = &late[28_800..];
+        let same = &all[all.len() - settled.len()..];
+        let close = settled.iter().zip(same).all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(close);
+    }
+
+    #[test]
     fn idle_and_invalid_input_need_no_output_device() {
         let mut player = Player::default();
         assert!(player.toggle().is_err());
         assert!(player.seek(f64::NAN).is_err());
-        assert!(player.open(Path::new("")).is_err());
+        assert!(player.open(Path::new(""), 0.).is_err());
         assert!(!player.playing() && !player.finished());
         assert_eq!(player.duration(), None);
         assert_eq!(player.position(), 0.);

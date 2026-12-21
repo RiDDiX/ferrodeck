@@ -1,6 +1,6 @@
 //! Audiobookshelf 2.26 and later. Desktop downloads only authorized single files.
 use super::*;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 struct Tokens {
     auth: HeaderValue,
@@ -18,7 +18,13 @@ impl Tokens {
     }
 }
 
-pub(super) struct Account(Mutex<Tokens>, pub(super) String);
+type Renewed = Box<dyn Fn(Credential) + Send + Sync>;
+
+pub(super) struct Account {
+    tokens: Mutex<Tokens>,
+    pub(super) user: String,
+    pub(super) renewed: OnceLock<Renewed>,
+}
 
 pub fn audiobookshelf(server: &str, username: &str, password: &str) -> Result<Session, String> {
     if username.trim().is_empty() {
@@ -32,7 +38,11 @@ pub fn audiobookshelf(server: &str, username: &str, password: &str) -> Result<Se
             .header("x-return-tokens", "true")
             .json(&json!({"username": username, "password": password})),
     )?;
-    let account = Account(Mutex::new(Tokens::from_response(&result)?), username.into());
+    let account = Account {
+        tokens: Mutex::new(Tokens::from_response(&result)?),
+        user: username.into(),
+        renewed: OnceLock::new(),
+    };
     Ok(Session {
         server,
         login: Arc::new(Login::Audiobookshelf(account)),
@@ -40,19 +50,46 @@ pub fn audiobookshelf(server: &str, username: &str, password: &str) -> Result<Se
 }
 
 impl Account {
+    pub(super) fn restore(user: String, auth: &str, refresh: &str) -> Result<Self, String> {
+        Ok(Self {
+            tokens: Mutex::new(Tokens {
+                auth: sensitive(auth)?,
+                refresh: sensitive(refresh)?,
+            }),
+            user,
+            renewed: OnceLock::new(),
+        })
+    }
+
+    pub(super) fn credential(&self, server: &Server) -> Result<Credential, String> {
+        self.encode(server, &*self.tokens.lock().map_err(|_| INVALID)?)
+    }
+
+    fn encode(&self, server: &Server, tokens: &Tokens) -> Result<Credential, String> {
+        let text = |value: &HeaderValue| value.to_str().map(str::to_owned).map_err(|_| INVALID);
+        let secrets = [text(&tokens.auth)?, text(&tokens.refresh)?].map(zeroize::Zeroizing::new);
+        let [auth, refresh] = &secrets;
+        Ok(saved::encode(
+            server,
+            "Audiobookshelf",
+            &self.user,
+            [auth, refresh],
+        ))
+    }
+
     pub(super) fn request(
         &self,
         server: &Server,
         request: RequestBuilder,
     ) -> Result<Response, String> {
-        let auth = self.0.lock().map_err(|_| INVALID)?.auth.clone();
+        let auth = self.tokens.lock().map_err(|_| INVALID)?.auth.clone();
         let first = request.try_clone().ok_or(INVALID)?;
         let response = perform(first.header(AUTHORIZATION, &auth))?;
         if response.status() != 401 {
             return Ok(response);
         }
         // Refresh only the expired token even during concurrent artwork requests.
-        let mut tokens = self.0.lock().map_err(|_| INVALID)?;
+        let mut tokens = self.tokens.lock().map_err(|_| INVALID)?;
         if tokens.auth == auth {
             let result = json(
                 server
@@ -61,6 +98,10 @@ impl Account {
                     .header("x-refresh-token", &tokens.refresh),
             )?;
             *tokens = Tokens::from_response(&result)?;
+            // The server has already revoked the previous refresh token.
+            if let Some(save) = self.renewed.get() {
+                let _ = self.encode(server, &tokens).map(save);
+            }
         }
         let retry = request.header(AUTHORIZATION, &tokens.auth);
         drop(tokens);
@@ -166,7 +207,7 @@ impl Account {
     }
 
     pub(super) fn logout(&self, server: &Server) -> Result<(), String> {
-        let tokens = self.0.lock().map_err(|_| INVALID)?;
+        let tokens = self.tokens.lock().map_err(|_| INVALID)?;
         send(
             server
                 .client

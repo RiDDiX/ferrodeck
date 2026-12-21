@@ -1,5 +1,6 @@
 //! Playback and frequency response of the ten-band equalizer.
 
+mod opus;
 mod player;
 mod spectrum;
 

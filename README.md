@@ -27,7 +27,7 @@ The Windows files have no Authenticode signature. Compare your download’s chec
 
 ## Run from source
 
-Rustup uses the version in [rust-toolchain.toml](rust-toolchain.toml). Windows builds require LLVM with `llvm-rc` on your PATH. Building the installer also requires NSIS 3. On Debian and Ubuntu, install a C compiler, `pkg-config`, `libfontconfig-dev` and `libasound2-dev`. Playback requires an X11 or Wayland graphical session and an ALSA output device. X11 needs `libxkbcommon-x11-0`. Set up a desktop portal for the Linux file picker.
+Rustup uses the version in [rust-toolchain.toml](rust-toolchain.toml). All builds require CMake for the bundled Opus decoder. Windows builds require LLVM with `llvm-rc` on your PATH. Building the installer also requires NSIS 3. On Debian and Ubuntu, install a C compiler, CMake, `pkg-config`, `libfontconfig-dev` and `libasound2-dev`. Playback requires an X11 or Wayland graphical session and an ALSA output device. X11 needs `libxkbcommon-x11-0`. Set up a desktop portal for the Linux file picker.
 
 ```sh
 cargo run --release --locked -p ferrodeck-desktop
@@ -50,11 +50,12 @@ FerroDeck follows your system language. English, German and Russian are availabl
 
 ### Desktop controls
 
-- **Ctrl+O** opens the file picker. Your selection replaces the queue. Supported formats include FLAC, MP3, PCM-WAV, Ogg Vorbis and M4A with AAC or ALAC. Search the queue by title or artist.
+- **Ctrl+O** opens the file picker. Your selection replaces the queue. Supported formats include FLAC, MP3, MP2, PCM-WAV, AIFF, CAF, Ogg Vorbis, mono or stereo Opus and M4A with AAC or ALAC. Matroska audio (MKA) can contain FLAC, AAC, MP3, Vorbis or Opus. Search the queue by title or artist.
 - **Ctrl+Shift+O** opens a folder, including a mounted NAS share. FerroDeck scans subfolders in the background, skips symbolic links and starts a sorted queue when the scan completes. **Esc** cancels the scan. Choose a smaller folder if the scan exceeds 10,000 files, 4 MiB of paths or 64 directory levels.
 - **Space** pauses or resumes playback. Click the progress bar to seek. Click the clock to switch between elapsed and remaining time. Shuffle and repeat apply to the list.
 - **Ctrl+D** switches between Full and Deck. Each mode remembers its window size during the session. Long lines scroll during playback with a 1.5 s pause at each end. Pausing playback also stops scrolling. Hover to pause a line. You can turn scrolling off in **Settings**.
 - **Ctrl+E** opens the 10-band EQ. Choose a preset or drag the sliders. Double-click a slider to reset it to 0 dB. The preamp ranges from −24 to +12 dB. Press **Esc** to return to the player.
+- FerroDeck reopens with your last queue, position, volume, EQ, shuffle and repeat settings. Press play to continue. If a second copy is running, only the first one saves these.
 - Under **Sources**, [connect a service](docs/PROVIDERS.md). The bottom bar and EQ control this device. Remote controls for Volumio, Roon, MPD and [Music Assistant](docs/PROVIDERS.md#music-assistant) appear under their respective sources.
 
 ### Artwork and spectrum
@@ -64,6 +65,8 @@ The player picks an accent from the current cover and falls back to teal when no
 ### Server libraries
 
 Connect a server under **Sources** and choose a music library. To connect another account of the same type, choose **Add another server** on desktop or sign in again on mobile. Select a server before disconnecting it on desktop, use **Disconnect server** in Android Libraries or swipe the library row on iOS. One Plex sign-in lists all reachable servers you own. **WebDAV** accepts the direct HTTPS address of a music folder.
+
+On desktop, **Remember this sign-in on this device** keeps other server accounts in the system credential store and reconnects them at launch. Disconnecting a server removes its saved sign-in. [Storage and recovery](docs/PROVIDERS.md#remembering-other-servers) covers the details.
 
 For Plex, leave **Remember Plex on this device** enabled to keep the registered device key in the system credential store. Desktop restores it at launch. On mobile choose **Use saved Plex sign-in**. A first link is required after upgrading from v0.1.8. [Storage, macOS signing and recovery](docs/PROVIDERS.md#remembering-plex) explain when you may see another prompt.
 
@@ -91,9 +94,9 @@ Press **Ctrl+P** to open playlists. In Deck, use the musical note button. Choose
 
 Press **Ctrl+,** or open **Settings → Offline cache** to manage storage. The cache is off by default. Choose 256 MB, 512 MB, 1 GB, 2 GB, 5 GB, 10 GB or a custom whole number of MB. Audio and covers share the limit. “Cache tracks as you listen” controls new audio entries. Disabling the cache also removes cached media.
 
-Once FerroDeck has read a complete track, it can play it again without fetching the audio while the mapping remains valid. Incomplete downloads do not count as hits. The cache evicts the least recently used files first. It provides temporary storage only. After restarting, sign in again to load the server list. Cache only media you own or have permission to store locally.
+Once FerroDeck has read a complete track, it can play it again without fetching the audio while the mapping remains valid. Incomplete downloads do not count as hits. The cache evicts the least recently used files first. It provides temporary storage only. Cache only media you own or have permission to store locally.
 
-The player reads the original file during playback. The queue between the network and decoder holds up to 512 KiB. Seeking may take much longer on servers without HTTP partial responses. Gapless transitions and persistent account storage are still pending.
+The player reads the original file during playback. The queue between the network and decoder holds up to 512 KiB. Seeking may take much longer on servers without HTTP partial responses. Gapless transitions and saved mobile sign-ins for services other than Plex are still pending.
 
 ## Mobile apps
 

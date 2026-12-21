@@ -40,7 +40,7 @@ Name=FerroDeck
 Exec=ferrodeck %F
 Icon=ferrodeck
 Categories=AudioVideo;Audio;Player;
-MimeType=audio/flac;audio/mpeg;audio/ogg;audio/mp4;audio/x-wav;
+MimeType=audio/flac;audio/mpeg;audio/ogg;audio/mp4;audio/x-wav;audio/x-opus+ogg;audio/x-aiff;audio/x-caf;audio/x-matroska;audio/mp2;
 EOF
 size=$(du -sb "$root/usr" | cut -f1)
 

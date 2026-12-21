@@ -10,6 +10,16 @@ export struct Source {
     external: bool,
     accounts: [string],
     scopes: [string],
+    offline: bool,
+}
+
+export global AccountLogin {
+    in property <bool> enabled;
+    in-out property <bool> remember: true;
+    // An index outside the list restores every saved account.
+    callback restore(int);
+    callback forget(int);
+    callback signed-in(string);
 }
 
 export global PlexLogin {
@@ -111,6 +121,11 @@ export component Sources inherits Rectangle {
                 Button { label: I18n.tr("Retry saved sign-in"); primary: true; clicked => { PlexLogin.restore(); } }
                 if PlexLogin.saved : Button { label: I18n.tr("Forget saved sign-in"); clicked => { PlexLogin.forget(); } }
             }
+            if root.service.offline && root.pending == "" : VerticalLayout {
+                spacing: 8px;
+                Button { label: I18n.tr("Retry saved sign-in"); primary: true; clicked => { AccountLogin.restore(max(0, root.selected)); } }
+                Button { label: I18n.tr("Forget saved sign-in"); clicked => { AccountLogin.forget(max(0, root.selected)); } }
+            }
             if root.direct && (!root.online || root.adding) && root.pending == "" && !(root.plex && (PlexLogin.saved || PlexLogin.busy)) : VerticalLayout {
                 spacing: 8px;
                 changed-guard := Rectangle {
@@ -135,6 +150,10 @@ export component Sources inherits Rectangle {
                 if root.plex && PlexLogin.enabled : CheckBox {
                     text: I18n.tr("Remember Plex on this device");
                     checked <=> PlexLogin.remember;
+                }
+                if !root.plex && AccountLogin.enabled : CheckBox {
+                    text: I18n.tr("Remember this sign-in on this device");
+                    checked <=> AccountLogin.remember;
                 }
                 Button {
                     label: root.pin ? I18n.tr("Request code") : I18n.tr("Connect");

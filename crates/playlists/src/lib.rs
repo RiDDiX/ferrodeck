@@ -213,7 +213,8 @@ fn reorder<T>(items: &mut [T], from: usize, to: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn write(path: &Path, data: &[u8]) -> io::Result<()> {
+/// Write a complete file next to the old one, then swap them.
+pub fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut file = NamedTempFile::new_in(path.parent().ok_or_else(index_error)?)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
@@ -274,7 +275,7 @@ impl Library {
         validate(&lists)?;
         let data = serde_json::to_vec(&lists)?;
         check_size(data.len())?;
-        write(&self.path, &data)?;
+        replace_file(&self.path, &data)?;
         self.lists = lists;
         Ok(result)
     }
@@ -402,7 +403,7 @@ impl Library {
             return Err(invalid("Select a different destination file."));
         }
         let data = self.export(index, format)?;
-        write(path, data.as_bytes())
+        replace_file(path, data.as_bytes())
     }
 
     pub fn export(&self, index: usize, format: Format) -> io::Result<String> {

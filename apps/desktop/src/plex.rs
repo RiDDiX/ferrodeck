@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc::Sender};
 use std::thread;
 use zeroize::Zeroizing;
 
-fn entry() -> keyring_core::Result<Entry> {
+pub fn entry(user: &str) -> keyring_core::Result<Entry> {
     #[cfg(target_os = "macos")]
     use apple_native_keyring_store::keychain::Store;
     #[cfg(windows)]
@@ -14,10 +14,10 @@ fn entry() -> keyring_core::Result<Entry> {
     #[cfg(all(unix, not(target_os = "macos")))]
     use zbus_secret_service_keyring_store::Store;
 
-    // The device key must not roam with a Windows domain account.
+    // Sign-ins must not roam with a Windows domain account.
     let options =
         cfg!(windows).then(|| std::collections::HashMap::from([("persistence", "Local")]));
-    Store::new()?.build("app.ferrodeck.desktop", "Plex", options.as_ref())
+    Store::new()?.build("app.ferrodeck.desktop", user, options.as_ref())
 }
 
 enum Restore {
@@ -38,7 +38,7 @@ fn restore(credential: keyring_core::Result<Vec<u8>>) -> Restore {
 }
 
 pub fn bind(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
-    if cfg!(windows) && std::env::current_exe().is_ok_and(|p| crate::portable_data(&p).is_some()) {
+    if crate::portable() {
         return;
     }
     let Some(index) = SERVICES.iter().position(|s| s.name == "Plex") else {
@@ -68,7 +68,7 @@ pub fn bind(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
         login.set_status("Connecting…".into());
         let (weak, tx) = (weak.clone(), tx.clone());
         thread::spawn(move || {
-            let result = restore(entry().and_then(|e| e.get_secret()));
+            let result = restore(entry("Plex").and_then(|e| e.get_secret()));
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 let login = ui.global::<PlexLogin>();
                 login.set_busy(false);
@@ -115,7 +115,7 @@ fn store(ui: &PlayerWindow, credential: Option<Zeroizing<Vec<u8>>>) {
     let weak = ui.as_weak();
     thread::spawn(move || {
         let saving = credential.is_some();
-        let result = entry().and_then(|e| match credential {
+        let result = entry("Plex").and_then(|e| match credential {
             Some(data) => e.set_secret(&data),
             None => match e.delete_credential() {
                 Err(Error::NoEntry) => Ok(()),

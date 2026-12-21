@@ -131,6 +131,10 @@ impl Metadata {
             "audio/mp4" | "audio/x-m4a" => "M4A",
             "audio/flac" | "audio/x-flac" => "FLAC",
             "audio/aac" => "AAC",
+            "audio/opus" => "Opus",
+            "audio/aiff" | "audio/x-aiff" => "AIFF",
+            "audio/x-caf" => "CAF",
+            "audio/matroska" | "audio/x-matroska" => "Matroska",
             _ => "Stream",
         };
         Self {
@@ -145,6 +149,17 @@ impl Metadata {
             codec: codec.into(),
             bit_depth: track.bit_depth,
             bitrate_kbps: track.bitrate_kbps,
+            ..Self::default()
+        }
+    }
+
+    /// Shown for a restored server track until it plays again.
+    pub fn saved(track: &Entry) -> Self {
+        Self {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            codec: "Stream".into(),
             ..Self::default()
         }
     }

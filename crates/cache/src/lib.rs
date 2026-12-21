@@ -14,6 +14,7 @@ pub const PRESETS_MB: [u64; 7] = [0, 256, 512, 1000, 2000, 5000, 10000];
 const MAX_COVER: u64 = 2 * 1024 * 1024;
 
 // Restrict file extensions to known formats regardless of HTTP headers.
+// The index names the file, so append new entries.
 const FORMATS: &[&str] = &[
     "application/octet-stream",
     "audio/mpeg",
@@ -27,6 +28,12 @@ const FORMATS: &[&str] = &[
     "audio/flac",
     "audio/x-flac",
     "audio/aac",
+    "audio/opus",
+    "audio/aiff",
+    "audio/x-aiff",
+    "audio/x-caf",
+    "audio/matroska",
+    "audio/x-matroska",
 ];
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]

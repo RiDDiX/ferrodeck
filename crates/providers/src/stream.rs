@@ -80,7 +80,7 @@ impl Session {
                 }
             }
             Login::WebDav { user, .. } => ("WebDAV", user),
-            Login::Audiobookshelf(account) => ("Audiobookshelf", &account.1),
+            Login::Audiobookshelf(account) => ("Audiobookshelf", &account.user),
             // OpenSubsonic ping omits the account ID for API key authentication.
             Login::Subsonic { service, auth } => match auth {
                 SubsonicAuth::Key(key) if *service == "OpenSubsonic" => ("OpenSubsonic-key", key),

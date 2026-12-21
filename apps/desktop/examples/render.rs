@@ -64,7 +64,9 @@ fn check_frame(ui: &PlayerWindow, width: u32, height: u32, scale: f32) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scale: f32 = std::env::var("SLINT_SCALE_FACTOR")?.parse()?;
     std::fs::create_dir_all("target/rendering")?;
-    let ui = ferrodeck_desktop::create_ui()?;
+    // Neither depend on nor change the settings of an installed copy.
+    let data = std::env::temp_dir().join(format!("ferrodeck-render-{}", std::process::id()));
+    let ui = ferrodeck_desktop::create_ui_in(data.clone(), data.join("cache"))?;
     ui.invoke_preset(1);
     let mut cases = [
         (Key::F1, 640, 480),
@@ -97,5 +99,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     ui.run()?;
+    let _ = std::fs::remove_dir_all(data);
     Ok(())
 }

@@ -3,7 +3,7 @@ import { I18n } from "i18n.slint";
 import { Collections, CollectionState, PlaylistPicker } from "collections.slint";
 export { CollectionState, CollectionAction } from "collections.slint";
 export { RemotePanel, RemoteAction, RemoteRow, ZoneView } from "remote.slint";
-export { PlexLogin } from "sources.slint";
+export { PlexLogin, AccountLogin } from "sources.slint";
 export { LibraryPanel, LibraryTab, LibraryRow } from "library.slint";
 export { TextDirection } from "marquee.slint";
 import "../fonts/B612Mono-Regular.ttf";
@@ -69,6 +69,7 @@ export component PlayerWindow inherits Window {
     callback cancel-folder;
     in property <bool> scanning-folder;
     callback files([string]);
+    callback restore-queue;
     pure callback filter([ResultRow], string) -> [ResultRow];
     pure callback captions([ResultRow]) -> [string];
     callback refresh-eq;

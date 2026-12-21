@@ -198,7 +198,7 @@ impl Playback {
         }
         let mut state = self.lock()?;
         state.stream = None;
-        state.player.open(path)?;
+        state.player.open(path, 0.)?;
         Ok(())
     }
 

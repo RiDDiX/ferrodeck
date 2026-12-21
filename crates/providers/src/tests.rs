@@ -5,6 +5,13 @@ use std::thread;
 
 const JSON: &str = "application/json";
 
+/// The same sign-in after a restart.
+pub(super) fn reopened(session: Session) -> Session {
+    let copy = restore(&session.credential().unwrap()).unwrap();
+    assert_eq!(copy.cache_scope(), session.cache_scope());
+    copy
+}
+
 pub(super) fn mock(
     responses: Vec<(&'static str, &str)>,
 ) -> (String, thread::JoinHandle<Vec<String>>) {
@@ -121,7 +128,7 @@ fn jellyfin_authorization_and_direct_play() {
     let challenge = begin(&base).unwrap();
     assert_eq!(challenge.code, "123456");
     assert!(challenge.poll().unwrap().is_none());
-    let session = challenge.poll().unwrap().unwrap();
+    let session = reopened(challenge.poll().unwrap().unwrap());
     let scope = session.cache_scope();
     assert!(session.saved_track(&scope, "a3-b7").is_some());
     assert!(session.saved_track(&scope, "xyz").is_none());
@@ -182,7 +189,7 @@ fn navidrome_key_only_and_http_200_errors() {
         ),
         (JSON, "[]"),
     ]);
-    let session = navidrome(&base, "sample+key").unwrap();
+    let session = reopened(navidrome(&base, "sample+key").unwrap());
     let scope = session.cache_scope();
     assert_eq!(
         session.saved_track(&scope, "old_123").unwrap().id,
@@ -272,7 +279,7 @@ fn opensubsonic_uses_form_auth_for_search_art_and_streaming() {
         (JSON, EXTENSIONS),
         (JSON, OK),
     ]);
-    let session = opensubsonic(&base, "alice", "fixture").unwrap();
+    let session = reopened(opensubsonic(&base, "alice", "fixture").unwrap());
     let library = &session.libraries().unwrap()[0];
     let (songs, _) = session
         .browse(&library.id, "", &mut Cursor::default())
@@ -291,7 +298,7 @@ fn opensubsonic_uses_form_auth_for_search_art_and_streaming() {
         .read_to_end(&mut audio)
         .unwrap();
     assert_eq!(audio, b"audio");
-    let by_key = opensubsonic(&base, "", "alice").unwrap();
+    let by_key = reopened(opensubsonic(&base, "", "alice").unwrap());
     assert_ne!(session.cache_scope(), by_key.cache_scope());
     let requests = worker.join().unwrap();
     for request in &requests[1..6] {
@@ -327,7 +334,7 @@ fn airsonic_fresh_salt_per_request() {
             r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"id":"42","title":"Test"}]}}}"#,
         ),
     ]);
-    let session = airsonic(&base, "alice", "fixture").unwrap();
+    let session = reopened(airsonic(&base, "alice", "fixture").unwrap());
     let mut cursor = Cursor::default();
     let (root, more) = session.browse("1", "", &mut cursor).unwrap();
     assert!(more && root.is_empty());
@@ -371,7 +378,7 @@ fn emby_uses_its_own_token_and_api_path() {
         ("Application/Ogg; codecs=vorbis", "track"),
         (JSON, ""),
     ]);
-    let session = emby(&base, "user", "fixture").unwrap();
+    let session = reopened(emby(&base, "user", "fixture").unwrap());
     let (tracks, more) = session.browse("7", "", &mut Cursor::default()).unwrap();
     assert!(!more);
     assert_eq!(tracks[0].artist, "Band");
@@ -417,10 +424,14 @@ fn bookshelf_refresh_and_single_file_download() {
         ("audio/mpeg", "audio"),
         (JSON, ""),
     ]);
-    let session = audiobookshelf(&base, "reader", "fixture").unwrap();
+    let session = reopened(audiobookshelf(&base, "reader", "fixture").unwrap());
+    let (saved, renewed) = std::sync::mpsc::channel();
+    session.on_renewed(move |data| saved.send(data).unwrap());
     let libraries = session.libraries().unwrap();
     assert_eq!(libraries.len(), 2);
     assert_eq!(libraries[1].name, "Archives");
+    // The renewed sign-in replaces the revoked one.
+    let session = restore(&renewed.try_recv().unwrap()).unwrap();
     let (tracks, more) = session
         .browse(&libraries[1].id, "", &mut Cursor::default())
         .unwrap();
@@ -449,6 +460,27 @@ fn bookshelf_refresh_and_single_file_download() {
     for request in &requests[3..] {
         assert!(request.contains("authorization: Bearer new"));
         assert!(!request.contains("fixture"));
+    }
+}
+
+#[test]
+fn an_unreachable_server_keeps_the_saved_sign_in() {
+    let (base, worker) = mock(vec![
+        (JSON, OK),
+        ("bad-request", ""),
+        (
+            JSON,
+            r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[{"id":"7","name":"Music"}]}}}"#,
+        ),
+    ]);
+    let data = navidrome(&base, "key").unwrap().credential().unwrap();
+    let connect = || browser::Source::reconnect("Navidrome", restore(&data).unwrap());
+    assert!(connect().is_err());
+    assert!(connect().is_ok());
+    let requests = worker.join().unwrap();
+    assert!(requests[2].starts_with("POST /media/rest/getMusicFolders.view "));
+    for data in [&b""[..], b"[]", br#"["http://a","Unknown","",["",""]]"#] {
+        assert!(restore(data).is_err());
     }
 }
 

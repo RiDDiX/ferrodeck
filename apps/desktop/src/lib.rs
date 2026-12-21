@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+mod accounts;
 mod collections;
 mod folder;
 mod i18n;
@@ -24,6 +25,7 @@ use i18n::tr;
 mod media;
 mod playback;
 mod remote;
+mod state;
 use playback::Command;
 
 slint::include_modules!();
@@ -58,8 +60,14 @@ fn profile(name: &str, preamp: f32, bands: [f32; 10], rate: f64) -> Profile {
     }
 }
 
-fn bind_eq(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
-    let values = Rc::new(RefCell::new(PRESETS[0]));
+fn bind_eq(ui: &PlayerWindow, tx: Arc<Sender<Command>>, store: Arc<state::Store>) {
+    let saved = store.settings();
+    let name = PRESETS
+        .iter()
+        .map(|p| p.0)
+        .find(|name| *name == saved.preset)
+        .unwrap_or("Manual");
+    let values = Rc::new(RefCell::new((name, saved.preamp, saved.bands)));
     let weak = ui.as_weak();
     let update = {
         let values = values.clone();
@@ -67,6 +75,12 @@ fn bind_eq(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
             let Some(ui) = weak.upgrade() else { return };
             let (name, preamp, bands) = *values.borrow();
             ui.set_profile(profile(name, preamp, bands, ui.get_rate().into()));
+            store.edit(|s| {
+                s.preset = name.into();
+                s.preamp = preamp;
+                s.bands = bands;
+                s.bypass = ui.get_bypass();
+            });
             let _ = tx.send(if ui.get_bypass() {
                 Command::Eq([0.; 10], 0.)
             } else {
@@ -117,7 +131,7 @@ fn pick_files(ui: &PlayerWindow, tx: &Sender<Command>) {
     }
 }
 
-fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
+fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>, store: Arc<state::Store>) {
     let services: Vec<_> = SERVICES
         .iter()
         .map(|s| Source {
@@ -137,6 +151,7 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
     ])));
     ui.set_services(ModelRc::new(slint::VecModel::from(services)));
     plex::bind(ui, tx.clone());
+    accounts::bind(ui, store.clone(), tx.clone());
     use slint::Model;
     let generation = Arc::new(AtomicUsize::new(0));
     let weak = ui.as_weak();
@@ -214,6 +229,7 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
         ui.set_pending(name.into());
         ui.set_login_message("Connecting…".into());
         let (weak, tx, generation) = (weak.clone(), tx.clone(), generation.clone());
+        let store = store.clone();
         let id = generation.fetch_add(1, Ordering::Relaxed) + 1;
         thread::spawn(move || {
             let wait_for_code =
@@ -284,6 +300,7 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
                         if let Some(challenge) = plex {
                             plex::remember(&ui, challenge.credential());
                         }
+                        accounts::remember(&ui, &store, &sources);
                         ui.get_connected().set_row_data(i as usize, true);
                         ui.set_login_message("".into());
                         ui.set_page(1);
@@ -340,6 +357,11 @@ fn portable_data(exe: &std::path::Path) -> Option<PathBuf> {
         .then(|| exe.with_file_name("FerroDeck-Data"))
 }
 
+/// A portable copy leaves nothing in the system credential store.
+fn portable() -> bool {
+    cfg!(windows) && std::env::current_exe().is_ok_and(|p| portable_data(&p).is_some())
+}
+
 #[test]
 fn portable_and_installed_data_are_separate() {
     let folder = PathBuf::from("Player");
@@ -351,9 +373,6 @@ fn portable_and_installed_data_are_separate() {
 }
 
 pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
-    let ui = PlayerWindow::new()?;
-    ui.on_filter(filter);
-    ui.on_captions(|rows| ModelRc::new(rows.map(|row| row.caption)));
     let home = std::env::home_dir()
         .ok_or_else(|| slint::PlatformError::from("Home directory unavailable."))?;
     let (data, cache_dir) = if cfg!(windows) {
@@ -386,13 +405,30 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
             xdg("XDG_CACHE_HOME", ".cache"),
         )
     };
+    create_ui_in(data, cache_dir)
+}
+
+pub fn create_ui_in(
+    data: PathBuf,
+    cache_dir: PathBuf,
+) -> Result<PlayerWindow, slint::PlatformError> {
+    let ui = PlayerWindow::new()?;
+    ui.on_filter(filter);
+    ui.on_captions(|rows| ModelRc::new(rows.map(|row| row.caption)));
     i18n::bind(&ui, data.join("language"));
     let cache = ferrodeck_cache::Cache::open(cache_dir).unwrap_or_else(|_| {
         ui.set_message("Cache unavailable or already in use.".into());
         Default::default()
     });
     let catalog = Arc::new(playback::Catalog::default());
-    let tx = playback::start(&ui, cache.clone(), catalog.clone());
+    let store = Arc::new(state::Store::open(data.clone()));
+    let saved = store.settings();
+    ui.set_volume(saved.volume);
+    ui.set_shuffled(saved.shuffled);
+    ui.set_repeat(saved.repeat);
+    ui.set_bypass(saved.bypass);
+    let tx = playback::start(&ui, cache.clone(), catalog.clone(), store.clone());
+    let _ = tx.send(Command::Mode(saved.shuffled, saved.repeat));
     collections::bind(&ui, data.join("playlists.json"), cache, catalog, tx.clone());
     ui.window().on_winit_window_event({
         let tx = tx.clone();
@@ -419,10 +455,10 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
             EventResult::Propagate
         }
     });
-    bind_sources(&ui, tx.clone());
+    bind_sources(&ui, tx.clone(), store.clone());
     library::bind(&ui, tx.clone());
     remote::bind(&ui);
-    bind_eq(&ui, tx.clone());
+    bind_eq(&ui, tx.clone(), store.clone());
     ui.global::<TextDirection>()
         .on_rtl(|s| unicode_bidi::get_base_direction(s.as_str()) == unicode_bidi::Direction::Rtl);
     let weak = ui.as_weak();
@@ -488,12 +524,30 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
     }
     bind!(on_skip, Skip, delta);
     bind!(on_seek, Seek, fraction);
-    bind!(on_set_volume, Volume, level);
     bind!(on_select, Select, index);
-    bind!(on_mode, Mode, shuffled, repeat);
     bind!(on_deck_changed, Deck, deck);
     bind!(on_spectrum_changed, Spectrum, enabled);
     bind!(on_chapter, Chapter, index);
+    ui.on_set_volume({
+        let (tx, store) = (tx.clone(), store.clone());
+        move |level| {
+            store.edit(|s| s.volume = level);
+            let _ = tx.send(Command::Volume(level));
+        }
+    });
+    ui.on_mode({
+        let tx = tx.clone();
+        move |shuffled, repeat| {
+            store.edit(|s| (s.shuffled, s.repeat) = (shuffled, repeat));
+            let _ = tx.send(Command::Mode(shuffled, repeat));
+        }
+    });
+    ui.on_restore_queue({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Command::Restore);
+        }
+    });
     ui.on_browse({
         let tx = tx.clone();
         move |i, scope| {

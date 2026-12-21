@@ -66,18 +66,17 @@ impl Source {
     }
 
     pub fn connect(name: &'static str, session: Session) -> Result<Self, String> {
-        let libraries = session
-            .libraries()
-            .and_then(|found| {
-                if found.is_empty() {
-                    Err("No playable tracks found.".to_owned())
-                } else {
-                    Ok(found)
-                }
-            })
-            .inspect_err(|_| {
-                let _ = session.logout();
-            })?;
+        Self::reconnect(name, session.clone()).inspect_err(|_| {
+            let _ = session.logout();
+        })
+    }
+
+    /// A failure leaves a saved sign-in valid for another attempt.
+    pub fn reconnect(name: &'static str, session: Session) -> Result<Self, String> {
+        let libraries = session.libraries()?;
+        if libraries.is_empty() {
+            return Err("No playable tracks found.".into());
+        }
         Ok(Self {
             name,
             scope: session.cache_scope(),

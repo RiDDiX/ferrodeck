@@ -24,13 +24,15 @@ fn segment(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+/// File extensions of formats the audio engine decodes.
+pub const AUDIO: &[&str] = &[
+    "flac", "mp3", "ogg", "oga", "opus", "wav", "aif", "aiff", "caf", "m4a", "m4b", "mp4", "aac",
+    "mka", "mp2",
+];
+
 fn audio(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(_, ext)| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "flac" | "mp3" | "ogg" | "wav" | "m4a" | "m4b" | "mp4" | "aac"
-        )
-    })
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| AUDIO.iter().any(|known| ext.eq_ignore_ascii_case(known)))
 }
 
 pub(super) fn audio_path(id: &str) -> Result<String, String> {
@@ -255,7 +257,7 @@ fn webdav_stays_under_the_selected_root_and_reopens_a_saved_track() {
         ("application/xml", &mix),
         ("audio/flac", "fLaC"),
     ]);
-    let s = webdav(&base, "user", "pass").unwrap();
+    let s = crate::tests::reopened(webdav(&base, "user", "pass").unwrap());
     let library = &s.libraries().unwrap()[0];
     let mut cursor = Cursor::default();
     let (tracks, more) = s.browse(&library.id, "tön", &mut cursor).unwrap();

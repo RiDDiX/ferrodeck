@@ -4,7 +4,7 @@ use std::{
     sync::Weak,
 };
 
-pub const AUDIO: &[&str] = &["flac", "mp3", "ogg", "wav", "m4a", "m4b", "mp4", "aac"];
+pub use ferrodeck_providers::AUDIO;
 
 const UNREADABLE: &str = "Some folders could not be read.";
 const TOO_LARGE: &str = "Folder too large. Choose a smaller folder.";

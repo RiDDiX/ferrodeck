@@ -4,7 +4,7 @@ Provider terms as of December 16, 2026
 
 ## Available in the desktop player
 
-Under **Sources**, connect several library accounts and use one remote control at a time. When the same service has several connections, the host and a short account fingerprint distinguish them. One Plex account can supply multiple servers. Desktop sign-ins last for the session, except for [remembered Plex devices](#remembering-plex).
+Under **Sources**, connect several library accounts and use one remote control at a time. When the same service has several connections, the host and a short account fingerprint distinguish them. One Plex account can supply multiple servers. Desktop can keep sign-ins for [Plex](#remembering-plex) and [other servers](#remembering-other-servers).
 
 Local server tests covered Navidrome 0.65.0 with cached playback and seeking while the server was stopped, Jellyfin 12.4.0 with Quick Connect, cover art and FLAC, and Audiobookshelf 2.39.0 with M4B, chapter navigation and resume after signing in again. An isolated Plex Media Server 1.43.6 test covered two music libraries, artists, albums, search and FLAC streaming. It used a local connection without Plex account sign-in. An isolated Music Assistant 2.11.1 server with two demo players covered transport, volume, track search across two pages, playback and adding tracks to a group queue. The OpenSubsonic adapter streamed FLAC from Navidrome 0.65.0 using both sign-in methods. A local MPD 0.24.4 instance with a null output and software mixer covered play, pause, next, metadata and volume. A read-only rclone WebDAV server covered nested folders, saved tracks and byte-range seeks. Other protocols were tested with simulated responses. Tests with personal accounts and physical devices are still pending. The mobile apps use the same Rust adapters through UniFFI.
 
@@ -24,6 +24,12 @@ Local server tests covered Navidrome 0.65.0 with cached playback and seeking whi
 | Music Assistant | [Connect directly](#music-assistant) with a profile token. Search tracks, add them to a player’s queue and control playback and volume. |
 | Apple Music, Deezer, TIDAL | Open the provider’s website externally. Sign-in and playback take place there. The player has no session of its own. |
 | Spotify | Disabled in the overview with an explanation. The optional Connect adapter is off in the default build. |
+
+### Remembering other servers
+
+**Remember this sign-in on this device** is on by default for Jellyfin, Navidrome, OpenSubsonic, Airsonic, Emby, Audiobookshelf and WebDAV on desktop. After a successful sign-in, FerroDeck stores one entry per account in macOS Keychain, Windows Credential Manager or Linux Secret Service. Jellyfin, Emby and Audiobookshelf entries hold session tokens. Navidrome and OpenSubsonic API keys are stored as entered. Airsonic, WebDAV and OpenSubsonic accounts with a username need the password itself, because these protocols issue no token. Settings on disk contain only the service name and a fingerprint of the account.
+
+At launch the player reconnects in the background. If the store is locked or the server is unreachable, open the service and choose **Retry saved sign-in**. The entry stays intact. **Forget saved sign-in** or disconnecting the server deletes it. Portable Windows builds and a second running copy keep sign-ins in memory only. Mobile apps do not save these accounts yet.
 
 ### Remembering Plex
 

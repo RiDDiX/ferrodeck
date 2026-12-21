@@ -12,10 +12,11 @@ mod playlist;
 mod plex;
 mod remote;
 mod roon;
+mod saved;
 mod services;
 mod stream;
 mod webdav;
-pub use webdav::webdav;
+pub use webdav::{AUDIO, webdav};
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +26,7 @@ pub use playlist::{ServerPlaylist, playlist_service};
 pub use plex::{PlexChallenge, begin_plex, restore_plex};
 pub use remote::{Remote, RemoteTrack, Transport, Zone};
 pub use roon::Roon;
+pub use saved::{Credential, restore};
 pub use services::SERVICES;
 pub use stream::{AudioStream, Transfer};
 
