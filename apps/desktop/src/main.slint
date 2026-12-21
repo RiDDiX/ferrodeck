@@ -23,8 +23,6 @@ export component PlayerWindow inherits Window {
     in property <bool> searching;
     in property <bool> has-more;
     in property <string> search-term;
-    callback search(int, string, bool);
-    callback refresh-libraries(string);
     in property <[string]> titles;
     in property <[Source]> services;
     in property <string> queue-name;
@@ -204,8 +202,6 @@ export component PlayerWindow inherits Window {
                 has-more: root.has-more;
                 searching: root.searching;
                 search-term: root.search-term;
-                refresh-libraries(query) => { root.refresh-libraries(query); }
-                search(index, query, more) => { root.search(index, query, more); }
                 current: root.current;
                 show-list: root.page == 1;
                 active: root.running && root.message == "";

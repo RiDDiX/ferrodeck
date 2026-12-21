@@ -25,6 +25,8 @@ pub struct LibraryItem {
     pub title: String,
     pub subtitle: String,
     pub cover_id: Option<String>,
+    /// Index in Browser::libraries, including non-music libraries.
+    pub library_index: u32,
 }
 
 pub struct Source {
@@ -103,7 +105,7 @@ pub struct Search {
     view: LibraryView,
     parent: String,
     pub items: Vec<LibraryItem>,
-    pending: VecDeque<(Session, MediaLibrary, Cursor)>,
+    pending: VecDeque<(Session, MediaLibrary, u32, Cursor)>,
 }
 
 impl Browser {
@@ -185,42 +187,24 @@ impl Browser {
         Ok(())
     }
 
-    pub fn request(
+    pub fn catalog(
         &mut self,
         selection: Option<MediaLibrary>,
+        view: LibraryView,
+        parent: &str,
         query: &str,
         more: bool,
     ) -> Result<Search, String> {
-        self.start(selection, LibraryView::Tracks, "", query.trim(), more)
-    }
-
-    pub fn catalog(
-        &mut self,
-        selection: MediaLibrary,
-        view: LibraryView,
-        parent: &str,
-        more: bool,
-    ) -> Result<Search, String> {
-        if !selection.is_music && (view != LibraryView::Tracks || !parent.is_empty()) {
-            return Err(crate::INVALID.into());
-        }
+        let query = query.trim();
         if !parent.is_empty() {
             crate::path_id(parent)?;
-            if view == LibraryView::Artists {
+            if !query.is_empty()
+                || view == LibraryView::Artists
+                || !selection.as_ref().is_some_and(|l| l.is_music)
+            {
                 return Err(crate::INVALID.into());
             }
         }
-        self.start(Some(selection), view, parent, "", more)
-    }
-
-    fn start(
-        &mut self,
-        selection: Option<MediaLibrary>,
-        view: LibraryView,
-        parent: &str,
-        query: &str,
-        more: bool,
-    ) -> Result<Search, String> {
         let pending = if more {
             self.search
                 .as_ref()
@@ -235,11 +219,16 @@ impl Browser {
                 .clone()
         } else {
             let mut pending = VecDeque::new();
-            for source in &self.sources {
-                for library in source.libraries() {
-                    if selection.as_ref().is_none_or(|s| s == &library) {
-                        pending.push_back((source.session.clone(), library, Cursor::default()));
-                    }
+            let libraries = self.sources.iter().flat_map(|source| {
+                source
+                    .libraries()
+                    .map(move |library| (&source.session, library))
+            });
+            for (index, (session, library)) in libraries.enumerate() {
+                if (library.is_music || view == LibraryView::Tracks)
+                    && selection.as_ref().is_none_or(|s| s == &library)
+                {
+                    pending.push_back((session.clone(), library, index as u32, Cursor::default()));
                 }
             }
             if selection.is_some() && pending.is_empty() {
@@ -293,7 +282,7 @@ impl Search {
         let mut failure = None;
         // Visit each selected library once per search page. Fill the page across small server pages.
         for _ in 0..self.pending.len() {
-            let Some((session, library, mut cursor)) = self.pending.pop_front() else {
+            let Some((session, library, index, mut cursor)) = self.pending.pop_front() else {
                 break;
             };
             loop {
@@ -305,14 +294,20 @@ impl Search {
                         .browse(&library.id, &self.query, &mut cursor)
                         .map(|(tracks, more)| (Vec::new(), tracks, more))
                 } else {
-                    session.catalog(&library.id, self.view, &self.parent, &mut cursor)
+                    session.catalog(
+                        &library.id,
+                        self.view,
+                        &self.parent,
+                        &self.query,
+                        &mut cursor,
+                    )
                 };
-                let (items, tracks, more) = match page {
+                let (mut items, tracks, more) = match page {
                     Ok(page) => page,
                     // An unreachable server keeps its cursor, so Load more retries it.
                     Err(error) => {
                         failure.get_or_insert(error);
-                        self.pending.push_back((session, library, cursor));
+                        self.pending.push_back((session, library, index, cursor));
                         break;
                     }
                 };
@@ -320,18 +315,18 @@ impl Search {
                     if items.is_empty() && more {
                         continue;
                     }
-                    self.items = items;
-                    if more {
-                        self.pending.push_back((session, library, cursor));
+                    for item in &mut items {
+                        item.library_index = index;
                     }
-                    break;
-                }
-                hits.extend(tracks.into_iter().map(|t| (library.provider.clone(), t)));
-                if more && hits.len() < crate::LIMIT {
-                    continue;
+                    self.items.extend(items);
+                } else {
+                    hits.extend(tracks.into_iter().map(|t| (library.provider.clone(), t)));
+                    if more && hits.len() < crate::LIMIT {
+                        continue;
+                    }
                 }
                 if more {
-                    self.pending.push_back((session, library, cursor));
+                    self.pending.push_back((session, library, index, cursor));
                 }
                 break;
             }
@@ -340,7 +335,7 @@ impl Search {
             }
         }
         match failure {
-            Some(error) if hits.is_empty() => Err(error),
+            Some(error) if hits.is_empty() && self.items.is_empty() => Err(error),
             _ => Ok(hits),
         }
     }
@@ -351,6 +346,17 @@ mod tests {
     use super::*;
     use crate::{airsonic, navidrome, tests::mock};
     use serde_json::json;
+
+    impl Browser {
+        fn request(
+            &mut self,
+            selection: Option<MediaLibrary>,
+            query: &str,
+            more: bool,
+        ) -> Result<Search, String> {
+            self.catalog(selection, LibraryView::Tracks, "", query, more)
+        }
+    }
 
     const JSON: &str = "application/json";
     const OK: &str = r#"{"subsonic-response":{"status":"ok"}}"#;
@@ -390,7 +396,7 @@ mod tests {
             let (base, worker) = mock(vec![
                 (
                     JSON,
-                    r#"{"Items":[{"Id":"a","Name":"Music","CollectionType":"music"},{"Id":"e","Name":"Books","CollectionType":"books"}]}"#,
+                    r#"{"Items":[{"Id":"e","Name":"Books","CollectionType":"books"},{"Id":"a","Name":"Music","CollectionType":"music"}]}"#,
                 ),
                 (
                     JSON,
@@ -408,6 +414,10 @@ mod tests {
                     JSON,
                     r#"{"Items":[{"Type":"Audio","Name":"Blue","Id":"123","IndexNumber":1}]}"#,
                 ),
+                (
+                    JSON,
+                    r#"{"Items":[{"Id":"c","Name":"Sky","AlbumArtist":"Vega"}]}"#,
+                ),
             ]);
             let mut headers = crate::HeaderMap::new();
             if emby {
@@ -423,30 +433,62 @@ mod tests {
             let mut browser = Browser::default();
             browser.add(Source::connect(if emby { "Emby" } else { "Jellyfin" }, session).unwrap());
             let mut libraries = browser.libraries();
-            let lib = libraries.remove(0);
             let books = libraries.remove(0);
+            let lib = libraries.remove(0);
             assert!(lib.is_music && !books.is_music);
-            assert!(browser.catalog(books, Albums, "", false).is_err());
-            let mut artists = browser.catalog(lib.clone(), Artists, "", false).unwrap();
+            assert!(browser.catalog(Some(books), Albums, "", "", false).is_err());
+            let mut artists = browser
+                .catalog(None, Artists, "", "  Vega  ", false)
+                .unwrap();
             assert!(artists.fetch().unwrap().is_empty());
+            assert_eq!(artists.items.len(), 1);
+            assert_eq!(artists.items[0].library_index, 1);
             assert_eq!(artists.items[0].cover_id.as_deref(), Some("b"));
-            let mut albums = browser.catalog(lib.clone(), Albums, "b", false).unwrap();
+            assert!(browser.catalog(None, Albums, "b", "", false).is_err());
+            assert!(
+                browser
+                    .catalog(Some(lib.clone()), Albums, "b", "Vega", false)
+                    .is_err()
+            );
+            let mut albums = browser
+                .catalog(Some(lib.clone()), Albums, "b", "", false)
+                .unwrap();
             let hits = albums.fetch().unwrap();
             assert_eq!(albums.items[0].subtitle, "Vega");
             assert!(browser.accept(albums, &hits).unwrap());
-            assert!(browser.catalog(lib.clone(), Albums, "", true).is_err());
-            assert!(browser.catalog(lib.clone(), Tracks, "b", true).is_err());
-            let mut next = browser.catalog(lib.clone(), Albums, "b", true).unwrap();
+            assert!(
+                browser
+                    .catalog(Some(lib.clone()), Albums, "", "", true)
+                    .is_err()
+            );
+            assert!(
+                browser
+                    .catalog(Some(lib.clone()), Tracks, "b", "", true)
+                    .is_err()
+            );
+            let mut next = browser
+                .catalog(Some(lib.clone()), Albums, "b", "", true)
+                .unwrap();
             let hits = next.fetch().unwrap();
             assert_eq!(next.items[0].title, "Sea");
             assert!(!browser.accept(next, &hits).unwrap());
             assert!(browser.sources()[0].tracks.is_empty());
-            let mut tracks = browser.catalog(lib, Tracks, "c", false).unwrap();
+            let mut tracks = browser
+                .catalog(Some(lib.clone()), Tracks, "c", "", false)
+                .unwrap();
             let hits = tracks.fetch().unwrap();
             assert!(!browser.accept(tracks, &hits).unwrap());
             assert_eq!(browser.sources()[0].tracks["123"].title, "Blue");
+            let mut albums = browser
+                .catalog(Some(lib), Albums, "", "Sky", false)
+                .unwrap();
+            assert!(albums.fetch().unwrap().is_empty());
+            assert_eq!(albums.items[0].title, "Sky");
             let requests = worker.join().unwrap();
             assert!(requests[1].starts_with("GET /media/Artists/AlbumArtists?"));
+            assert!(requests[1].contains("searchTerm=Vega"));
+            assert!(requests[1].contains("parentId=a"));
+            assert!(!requests[2].contains("searchTerm"));
             assert!(requests[2].contains("parentId=a"));
             assert!(requests[2].contains(if emby {
                 "artistIds=b"
@@ -456,6 +498,8 @@ mod tests {
             assert!(requests[3].contains("startIndex=1"));
             assert!(requests[4].contains(if emby { "parentId=c" } else { "albumIds=c" }));
             assert!(requests[4].contains("sortBy=ParentIndexNumber%2CIndexNumber"));
+            assert!(requests[5].contains("includeItemTypes=MusicAlbum"));
+            assert!(requests[5].contains("searchTerm=Sky"));
         }
     }
 
@@ -487,22 +531,26 @@ mod tests {
         let lib = browser.libraries().remove(0);
         assert!(
             browser
-                .catalog(lib.clone(), Tracks, "../201", false)
+                .catalog(Some(lib.clone()), Tracks, "../201", "", false)
                 .is_err()
         );
-        let mut artists = browser.catalog(lib.clone(), Artists, "", false).unwrap();
+        let mut artists = browser
+            .catalog(Some(lib.clone()), Artists, "", "", false)
+            .unwrap();
         assert!(artists.fetch().unwrap().is_empty());
         assert_eq!(artists.items.len(), 50_000 - 2);
         assert_eq!(artists.items[0].title, "Vega");
         let mut albums = browser
-            .catalog(lib.clone(), Albums, &artists.items[0].id, false)
+            .catalog(Some(lib.clone()), Albums, &artists.items[0].id, "", false)
             .unwrap();
         assert!(albums.fetch().unwrap().is_empty());
         assert_eq!(albums.items.len(), 1);
         assert_eq!(albums.items[0].cover_id.as_deref(), Some("al-201"));
         let album = albums.items[0].id.clone();
         assert!(!browser.accept(albums, &Vec::new()).unwrap());
-        let mut tracks = browser.catalog(lib, Tracks, &album, false).unwrap();
+        let mut tracks = browser
+            .catalog(Some(lib), Tracks, &album, "", false)
+            .unwrap();
         let hits = tracks.fetch().unwrap();
         assert_eq!([&hits[0].1.title, &hits[1].1.title], ["Z", "A"]);
         assert!(!browser.accept(tracks, &hits).unwrap());
@@ -539,14 +587,14 @@ mod tests {
         let lib = browser.libraries().remove(0);
         for more in [false, true] {
             let mut page = browser
-                .catalog(lib.clone(), LibraryView::Artists, "", more)
+                .catalog(Some(lib.clone()), LibraryView::Artists, "", "", more)
                 .unwrap();
             let hits = page.fetch().unwrap();
             assert_eq!(page.items.len(), if more { 1 } else { crate::LIMIT });
             assert_eq!(browser.accept(page, &hits).unwrap(), !more);
         }
         let mut albums = browser
-            .catalog(lib, LibraryView::Albums, "201", false)
+            .catalog(Some(lib), LibraryView::Albums, "201", "", false)
             .unwrap();
         albums.fetch().unwrap();
         assert_eq!(albums.items[0].title, "Sky");
@@ -554,6 +602,64 @@ mod tests {
         assert!(requests[3].contains("musicFolderId=7&artistCount=200&artistOffset=200"));
         assert!(requests[4].contains("getArtist.view"));
         assert!(requests[4].ends_with("&id=201"));
+    }
+
+    #[test]
+    fn artist_search_keeps_sources_separate_and_retries_only_the_failed_library() {
+        use LibraryView::*;
+        let artist = r#"{"subsonic-response":{"status":"ok","searchResult3":{"artist":[{"id":"22","name":"R&B"}]}}}"#;
+        let album = r#"{"subsonic-response":{"status":"ok","searchResult3":{"album":[{"id":"88","name":"Sun","artist":"R&B"}]}}}"#;
+        let mut browser = Browser::default();
+        let mut workers = vec![];
+        for i in 0..3 {
+            let mut responses = vec![(JSON, OK), (JSON, FOLDERS)];
+            if i == 1 {
+                responses.push((JSON, "invalid"));
+            }
+            responses.push((JSON, artist));
+            if i == 2 {
+                responses.push((JSON, album));
+            }
+            let (base, worker) = mock(responses);
+            let session = airsonic(&base, "test", "fixture").unwrap();
+            browser.add(Source::connect("Airsonic", session).unwrap());
+            workers.push(worker);
+        }
+        let mut page = browser
+            .catalog(None, Artists, "", "  R&B  ", false)
+            .unwrap();
+        let hits = page.fetch().unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|i| (i.id.as_str(), i.library_index))
+                .collect::<Vec<_>>(),
+            [("22", 0), ("22", 2)]
+        );
+        assert!(browser.accept(page, &hits).unwrap());
+        assert!(browser.catalog(None, Albums, "", "R&B", true).is_err());
+        assert!(browser.catalog(None, Artists, "", "other", true).is_err());
+        let mut next = browser.catalog(None, Artists, "", "R&B", true).unwrap();
+        let hits = next.fetch().unwrap();
+        assert_eq!(next.items.len(), 1);
+        assert_eq!(next.items[0].library_index, 1);
+        assert!(!browser.accept(next, &hits).unwrap());
+        let third = browser.libraries().remove(2);
+        let mut search = browser
+            .catalog(Some(third), Albums, "", "Sun", false)
+            .unwrap();
+        assert!(search.fetch().unwrap().is_empty());
+        assert_eq!(search.items[0].subtitle, "R&B");
+        assert!(browser.sources().iter().all(|s| s.tracks.is_empty()));
+        for (i, worker) in workers.into_iter().enumerate() {
+            let calls = worker.join().unwrap();
+            assert!(calls[2].contains("search3.view"));
+            assert!(calls[2].contains("query=R%26B&musicFolderId=7&artistCount=200&artistOffset=0&albumCount=0&songCount=0"));
+            if i == 2 {
+                assert!(calls[3].contains("query=Sun&musicFolderId=7&albumCount=200&albumOffset=0&artistCount=0&songCount=0"));
+            }
+        }
     }
 
     #[test]

@@ -23,11 +23,12 @@ use crate::{
 pub enum Command {
     Files(Vec<PathBuf>),
     Connected(Vec<Source>),
-    Refresh(String),
-    Refreshed(Discovery, String),
-    Search(i32, String, bool),
+    Refresh(String, LibraryTab),
+    Refreshed(Discovery, String, LibraryTab),
+    Search(i32, String, LibraryTab),
+    More,
     Tab(LibraryTab),
-    Navigate(Option<(String, String)>),
+    Navigate(Option<(i32, String, String)>),
     Results(Box<Search>, Result<Hits, String>, bool),
     Browse(&'static str),
     Disconnect(&'static str),
@@ -121,7 +122,6 @@ struct Playback {
     cache: Cache,
     files: Vec<Entry>,
     browser: Browser,
-    library_index: i32,
     location: library::Location,
     catalog: Arc<Mutex<Vec<Entry>>>,
     active: Arc<Vec<Entry>>,
@@ -142,8 +142,7 @@ impl Playback {
 
     fn browse(&mut self, source: &str, entries: Vec<Entry>) {
         self.browser.reset();
-        self.library_index = -1;
-        self.location = library::Location::default();
+        self.location = library::Location::new(-1, LibraryTab::None, String::new());
         self.update(|ui| {
             library::reset(&ui);
             ui.set_library_index(-1);
@@ -162,8 +161,8 @@ impl Playback {
 
     fn publish_rows(&self) {
         let list = self.visible_list.clone();
-        let all = self.library_index == 0;
-        let server = self.library_index >= 0;
+        let all = self.location.index() == 0;
+        let server = self.location.index() >= 0;
         let catalog = self.catalog.clone();
         let current = self.current_row();
         self.update(move |ui| {
@@ -340,53 +339,66 @@ impl Playback {
         }
     }
 
-    // Returns false when the request was refused and nothing changed on screen.
-    fn search(&mut self, index: i32, query: String, more: bool) -> bool {
+    fn search(&mut self, mut location: library::Location, more: bool) {
+        let index = location.index();
         let libraries = self.browser.libraries();
         let selection = if index == 0 {
             None
         } else {
             let Some(library) = libraries.get((index - 1) as usize) else {
-                return false;
+                return;
             };
             Some(library.clone())
         };
         let name = selection
             .as_ref()
             .map_or_else(String::new, |l| l.name.clone());
-        if self.location.tab == LibraryTab::None && selection.as_ref().is_some_and(|l| l.is_music) {
-            self.location.tab = if query.trim().is_empty() {
-                LibraryTab::Albums
-            } else {
+        let music = selection
+            .as_ref()
+            .map_or_else(|| libraries.iter().any(|l| l.is_music), |l| l.is_music);
+        if !music {
+            location.tab = LibraryTab::None;
+        } else if location.tab == LibraryTab::None {
+            location.tab = if index == 0 {
                 LibraryTab::Tracks
+            } else {
+                LibraryTab::Albums
             };
         }
-        let tab = self.location.tab;
-        let (parent, title) = self.location.parent();
-        let title = title.to_owned();
-        let session = selection
-            .as_ref()
-            .filter(|_| !more && matches!(tab, LibraryTab::Artists | LibraryTab::Albums))
-            .and_then(|library| self.browser.session(library).ok());
+        let tab = location.tab;
+        let (parent, title) = location.parent();
         let view = match tab {
-            LibraryTab::Artists => Some(LibraryView::Artists),
-            LibraryTab::Albums => Some(LibraryView::Albums),
-            LibraryTab::Tracks if !parent.is_empty() => Some(LibraryView::Tracks),
-            _ => None,
+            LibraryTab::Artists => LibraryView::Artists,
+            LibraryTab::Albums => LibraryView::Albums,
+            _ => LibraryView::Tracks,
         };
-        let request = match (view, selection) {
-            (Some(view), Some(library)) => self.browser.catalog(library, view, parent, more),
-            (_, selection) => self.browser.request(selection, &query, more),
-        };
-        let mut search = match request {
+        let mut search = match self
+            .browser
+            .catalog(selection, view, parent, location.query(), more)
+        {
             Ok(search) => search,
             Err(error) => {
                 self.update(move |ui| ui.set_message(error.into()));
-                return false;
+                return;
             }
         };
+        let sessions = if !more && view != LibraryView::Tracks {
+            self.browser
+                .sources()
+                .iter()
+                .flat_map(|source| {
+                    source
+                        .libraries()
+                        .map(|l| (l.provider, source.session.clone()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let title = title.to_owned();
+        let query = location.query().to_owned();
+        self.location = location;
         let cache = self.cache.clone();
-        self.library_index = index;
         self.update(move |ui| {
             ui.set_searching(true);
             if more {
@@ -396,8 +408,15 @@ impl Playback {
             let panel = ui.global::<LibraryPanel>();
             panel.set_tab(tab);
             panel.set_parent_title(title.into());
-            if let Some(session) = session {
-                library::thumbnails(&ui, session, cache);
+            if !query.is_empty() || !music {
+                panel.set_search_type(match tab {
+                    LibraryTab::Artists => 1,
+                    LibraryTab::Albums => 2,
+                    _ => 0,
+                });
+            }
+            if !sessions.is_empty() {
+                library::thumbnails(&ui, sessions, cache);
             }
             let names: Vec<SharedString> = std::iter::once(SharedString::default())
                 .chain(
@@ -422,7 +441,6 @@ impl Playback {
                 let _ = tx.send(Command::Results(Box::new(search), result, more));
             }
         });
-        true
     }
 
     fn dispatch(&mut self, command: Command) {
@@ -451,22 +469,22 @@ impl Playback {
                     .iter()
                     .position(|l| l.service == name)
                     .map_or(0, |i| i as i32 + 1);
-                self.dispatch(Command::Search(index, String::new(), false));
+                self.dispatch(Command::Search(index, String::new(), LibraryTab::None));
             }
-            Command::Refresh(query) => {
+            Command::Refresh(query, tab) => {
                 let fetch = self.browser.refresh();
                 let tx = self.tx.clone();
                 self.update(|ui| ui.set_searching(true));
                 thread::spawn(move || {
                     let result = fetch();
                     if let Some(tx) = tx.upgrade() {
-                        let _ = tx.send(Command::Refreshed(result, query));
+                        let _ = tx.send(Command::Refreshed(result, query, tab));
                     }
                 });
             }
-            Command::Refreshed(result, query) => {
+            Command::Refreshed(result, query, tab) => {
                 let previous = self.browser.libraries();
-                let selected = previous.get((self.library_index - 1) as usize);
+                let selected = previous.get((self.location.index() - 1) as usize);
                 match self.browser.apply(result) {
                     Ok(()) => {
                         let index = self
@@ -477,7 +495,7 @@ impl Playback {
                                 selected.is_some_and(|s| s.provider == l.provider && s.id == l.id)
                             })
                             .map_or(0, |i| i as i32 + 1);
-                        self.dispatch(Command::Search(index, query, false));
+                        self.dispatch(Command::Search(index, query, tab));
                     }
                     Err(error) if error != "Cancelled" => self.update(move |ui| {
                         ui.set_searching(false);
@@ -486,27 +504,28 @@ impl Playback {
                     _ => {}
                 }
             }
-            Command::Search(index, query, more) => {
-                if !more {
-                    self.location = library::Location::default();
-                }
-                self.search(index, query, more);
+            Command::Search(index, query, tab) => {
+                let query = query.trim().to_owned();
+                let tab = if query.is_empty() {
+                    LibraryTab::None
+                } else {
+                    tab
+                };
+                self.search(library::Location::new(index, tab, query), false);
             }
+            Command::More => self.search(self.location.clone(), true),
             Command::Tab(tab) => {
                 if self.location.tab != LibraryTab::None {
-                    let previous =
-                        std::mem::replace(&mut self.location, library::Location::new(tab));
-                    if !self.search(self.library_index, String::new(), false) {
-                        self.location = previous;
-                    }
+                    self.search(
+                        library::Location::new(self.location.index(), tab, String::new()),
+                        false,
+                    );
                 }
             }
             Command::Navigate(item) => {
-                let previous = self.location.clone();
-                if self.location.navigate(item)
-                    && !self.search(self.library_index, String::new(), false)
-                {
-                    self.location = previous;
+                let mut next = self.location.clone();
+                if next.navigate(item) {
+                    self.search(next, false);
                 }
             }
             Command::Results(mut search, result, append) => {
@@ -558,9 +577,9 @@ impl Playback {
                         self.queue.replace(0);
                         self.active = Arc::default();
                     }
-                    if self.library_index >= 0 && !self.browser.sources().is_empty() {
-                        self.dispatch(Command::Search(0, String::new(), false));
-                    } else if self.library_index >= 0 || self.visible_list.iter().any(removed) {
+                    if self.location.index() >= 0 && !self.browser.sources().is_empty() {
+                        self.dispatch(Command::Search(0, String::new(), LibraryTab::None));
+                    } else if self.location.index() >= 0 || self.visible_list.iter().any(removed) {
                         self.browse("", self.files.clone());
                     }
                     let weak = self.ui.clone();
@@ -867,8 +886,7 @@ pub fn start(
             active: Arc::default(),
             visible_list: Arc::default(),
             browser: Browser::default(),
-            library_index: -1,
-            location: library::Location::default(),
+            location: library::Location::new(-1, LibraryTab::None, String::new()),
             reading: None,
             positions,
             deck: false,

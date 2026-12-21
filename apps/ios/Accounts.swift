@@ -186,7 +186,7 @@ struct Accounts: View {
 
     private func browse(_ selection: MediaLibrary?) -> some View {
         LibraryBrowser(library: library, selection: selection, libraries: libraries, player: player,
-                       close: dismiss, parent: nil)
+                       close: dismiss, parent: nil, view: selection?.isMusic == true ? .albums : .tracks)
     }
 
     @ViewBuilder private var serverFields: some View {
@@ -276,11 +276,18 @@ private extension MusicLibrary {
     func page(selection: MediaLibrary?, view: LibraryView, parent: LibraryItem?,
               request: LibraryResults<MusicTrack, LibraryItem>.Request) async throws -> CatalogPage {
         try Task.checkCancellation()
-        if let selection, selection.isMusic, request.query.isEmpty {
-            return try catalog(selection: selection, view: view, parent: parent?.id ?? "", more: request.more)
+        return try catalog(selection: selection, view: view, parent: parent?.id ?? "",
+                           query: request.query, more: request.more)
+    }
+}
+
+private extension LibraryView {
+    var title: String {
+        switch self {
+        case .artists: Display.text("Artists")
+        case .albums: Display.text("Albums")
+        case .tracks: Display.text("Tracks")
         }
-        let page = try browse(selection: selection, query: request.query, more: request.more)
-        return CatalogPage(items: [], tracks: page.tracks, hasMore: page.hasMore)
     }
 }
 
@@ -289,6 +296,7 @@ private struct LibraryRow: View {
     let selection: MediaLibrary
     let item: LibraryItem
     let artist: Bool
+    let showSource: Bool
     @State private var image: CGImage?
 
     var body: some View {
@@ -304,6 +312,7 @@ private struct LibraryRow: View {
             VStack(alignment: .leading) {
                 Text(item.title)
                 if !item.subtitle.isEmpty { Text(item.subtitle).font(.subheadline).foregroundStyle(.secondary) }
+                if showSource { Text(selection.service + " · " + selection.name).font(.caption).foregroundStyle(.secondary) }
             }
         }
         .task(id: item.coverId) {
@@ -325,50 +334,58 @@ private struct LibraryBrowser: View {
     let player: Player
     let close: DismissAction
     let parent: LibraryItem?
-    @State var view: LibraryView = .albums
+    @State var view: LibraryView
+    @State private var target: LibraryView = .tracks
     @State private var draft = ""
     @State private var results = LibraryResults<MusicTrack, LibraryItem>()
 
     var body: some View {
         if parent == nil {
             content
-                .searchable(text: $draft, placement: .navigationBarDrawer(displayMode: .always), prompt: "Title, artist or album")
+                .searchable(text: $draft, placement: .navigationBarDrawer(displayMode: .always),
+                            prompt: Text(target == .tracks ? Display.text("Title, artist or album") : target.title))
                 .onSubmit(of: .search) {
-                    view = .tracks
                     results.search(draft)
+                    view = results.query.isEmpty ? .tracks : target
                 }
         } else { content }
     }
 
+    private var choices: some View {
+        ForEach([LibraryView.artists, .albums, .tracks], id: \.self) { option in
+            Text(option.title).tag(option)
+        }
+    }
+
     private var content: some View {
         List {
-            if let selection, selection.isMusic, parent == nil {
+            if parent == nil, selection?.isMusic ?? libraries.contains(where: \.isMusic) {
+                Picker("Search for", selection: $target) { choices }.pickerStyle(.menu)
+            }
+            if let selection, selection.isMusic, parent == nil, results.query.isEmpty {
                 Picker("Library", selection: Binding(get: { view }, set: { tab in
                     view = tab
                     draft = ""
                     results.search("")
-                })) {
-                    Text("Artists").tag(LibraryView.artists)
-                    Text("Albums").tag(LibraryView.albums)
-                    Text("Tracks").tag(LibraryView.tracks)
-                }.pickerStyle(.segmented)
+                })) { choices }.pickerStyle(.segmented)
             }
             if !results.query.isEmpty {
-                Section(Display.text("Results for “%@”", results.query)) {
+                Section(view.title + " · " + Display.text("Results for “%@”", results.query)) {
                     Button("Show all tracks") {
+                        view = .tracks
                         draft = ""
                         results.search("")
                     }
                 }
             }
-            if let selection {
-                ForEach(results.items, id: \.id) { item in
-                    NavigationLink {
-                        LibraryBrowser(library: library, selection: selection, libraries: libraries, player: player,
-                                       close: close, parent: item, view: view == .artists ? .albums : .tracks)
-                    } label: {
-                        LibraryRow(library: library, selection: selection, item: item, artist: view == .artists)
-                    }
+            ForEach(results.items, id: \.self) { item in
+                let source = selection ?? libraries[Int(item.libraryIndex)]
+                NavigationLink {
+                    LibraryBrowser(library: library, selection: source, libraries: libraries, player: player,
+                                   close: close, parent: item, view: view == .artists ? .albums : .tracks)
+                } label: {
+                    LibraryRow(library: library, selection: source, item: item, artist: view == .artists,
+                               showSource: selection == nil)
                 }
             }
             ForEach(results.tracks.indices, id: \.self) { index in
@@ -410,6 +427,8 @@ private struct LibraryBrowser: View {
             do {
                 let page = try await library.page(selection: selection, view: view, parent: parent, request: request)
                 guard !Task.isCancelled else { return }
+                guard selection != nil || page.items.allSatisfy({ libraries.indices.contains(Int($0.libraryIndex)) })
+                else { throw PlaybackError.Unavailable }
                 results.receive(request, items: page.items, tracks: page.tracks, hasMore: page.hasMore)
             } catch {
                 guard !Task.isCancelled else { return }

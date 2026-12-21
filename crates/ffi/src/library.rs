@@ -37,12 +37,6 @@ pub struct MediaLibrary {
     pub is_music: bool,
 }
 
-#[derive(uniffi::Record)]
-pub struct TrackPage {
-    pub tracks: Vec<MusicTrack>,
-    pub has_more: bool,
-}
-
 #[uniffi::remote(Enum)]
 pub enum LibraryView {
     Artists,
@@ -56,6 +50,7 @@ pub struct LibraryItem {
     pub title: String,
     pub subtitle: String,
     pub cover_id: Option<String>,
+    pub library_index: u32,
 }
 
 #[derive(uniffi::Record)]
@@ -322,28 +317,17 @@ impl MusicLibrary {
         Ok(browser.libraries())
     }
 
-    pub fn browse(
-        &self,
-        selection: Option<MediaLibrary>,
-        query: String,
-        more: bool,
-    ) -> Result<TrackPage> {
-        let search = self.browser()?.request(selection, &query, more)?;
-        let page = self.fetch(search)?;
-        Ok(TrackPage {
-            tracks: page.tracks,
-            has_more: page.has_more,
-        })
-    }
-
     pub fn catalog(
         &self,
-        selection: MediaLibrary,
+        selection: Option<MediaLibrary>,
         view: LibraryView,
         parent: String,
+        query: String,
         more: bool,
     ) -> Result<CatalogPage> {
-        let search = self.browser()?.catalog(selection, view, &parent, more)?;
+        let search = self
+            .browser()?
+            .catalog(selection, view, &parent, &query, more)?;
         self.fetch(search)
     }
 

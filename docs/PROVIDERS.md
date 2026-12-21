@@ -24,13 +24,13 @@ Under **Sources**, you can connect one account per library service and a separat
 
 Choose a music library to browse **Albums**, **Artists** or **Tracks**. Open an artist to see their albums, then open an album to see its tracks in playback order. **Refresh** reloads collections on connected servers. If a server is offline, its last known collections stay visible while the others update.
 
-**All libraries** sends the submitted search to every connected library service. Select one library to restrict the search to that collection. Searches return playable tracks. Local files, remote playback zones and external services stay outside this search.
+Choose **Tracks** for playable results, **Artists** for artists whose albums you can browse, or **Albums** for records you can open. **All libraries** searches connected libraries and shows the source of each artist or album. The artist and album options search music libraries only. Select one library to restrict the search to that collection. Local files, remote playback zones and external services stay outside this search.
 
 | Service | Library selection and search |
 | --- | --- |
-| Jellyfin and Emby | Choose an audio-capable view. A query matches tracks, artists and albums. FerroDeck expands matching artists and albums into playable tracks and removes duplicate matches within the library. |
-| Plex | Each music section appears separately, with the server name when several servers are online. Search matches track, artist and album titles on the server. |
-| Navidrome and Airsonic | Choose a music folder. An artist’s albums come from `getArtist`, which covers all folders of the account, so albums from other folders can appear there. Search uses Subsonic `search3`. Available fields depend on the server index. Airsonic uses its directory tree for the full track list. |
+| Jellyfin and Emby | **Artists** searches album artists, so guest performers may be absent. **Albums** searches music albums. **Tracks** also expands matching artists and albums into playable tracks and removes duplicate matches within the library. |
+| Plex | Each music section appears separately, with the server name when several servers are online. **Artists** and **Albums** search names in the selected category. **Tracks** matches track, artist and album titles. |
+| Navidrome and Airsonic | Search requests only the chosen result type from Subsonic `search3` in the selected music folder. Matching depends on the server index. Opening an artist uses `getArtist`, which can include albums from other folders of the same account. Airsonic uses its directory tree for the full track list. |
 | Audiobookshelf | Choose a book library. FerroDeck checks each page of book metadata for matching titles, authors or series. A rare match can take longer to find in a large collection. |
 
 The browser requests pages of up to 200 items from paginated endpoints. **Load more** continues the list. A failed page can be retried without losing earlier results. If one server does not respond, the other libraries still return their results, and **Load more** retries that server. The desktop count shows how many items are loaded and adds a plus sign when more pages are available.

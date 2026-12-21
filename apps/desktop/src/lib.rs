@@ -451,18 +451,6 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
     bind!(on_mode, Mode, shuffled, repeat);
     bind!(on_deck_changed, Deck, deck);
     bind!(on_chapter, Chapter, index);
-    ui.on_refresh_libraries({
-        let tx = tx.clone();
-        move |query| {
-            let _ = tx.send(Command::Refresh(query.into()));
-        }
-    });
-    ui.on_search({
-        let tx = tx.clone();
-        move |index, query, more| {
-            let _ = tx.send(Command::Search(index, query.into(), more));
-        }
-    });
     ui.on_browse({
         let tx = tx.clone();
         move |i| {

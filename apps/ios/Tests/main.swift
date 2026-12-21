@@ -61,6 +61,16 @@ let albums = results.request!
 results.search("")
 results.receive(albums, items: ["Late"], tracks: [], hasMore: false)
 precondition(results.items.isEmpty && results.request != nil)
+results.search(" Vega ")
+let artists = results.request!
+results.receive(artists, items: ["Vega"], tracks: [], hasMore: true)
+results.loadMore()
+let moreArtists = results.request!
+precondition(moreArtists.query == "Vega" && moreArtists.more)
+results.search("Vega")
+let sameName = results.request!
+results.receive(moreArtists, items: ["Late"], tracks: [], hasMore: false)
+precondition(results.request == sameName && results.items.isEmpty && !results.hasMore)
 
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 

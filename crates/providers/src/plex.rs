@@ -299,18 +299,7 @@ impl Account {
         Ok((tracks, more))
     }
 
-    pub(super) fn catalog(
-        &self,
-        server: &Server,
-        section: &str,
-        view: LibraryView,
-        parent: &str,
-        cursor: &mut Cursor,
-    ) -> Result<Page, String> {
-        self.page(server, section, view, parent, "", cursor)
-    }
-
-    fn page(
+    pub(super) fn page(
         &self,
         server: &Server,
         section: &str,
@@ -342,7 +331,9 @@ impl Account {
             .header("Accept", "application/json")
             .header("X-Plex-Container-Start", cursor.offset.to_string())
             .header("X-Plex-Container-Size", LIMIT.to_string());
-        if !query.is_empty() {
+        if !query.is_empty() && view != LibraryView::Tracks {
+            request = request.query(&[("title", query)]);
+        } else if !query.is_empty() {
             request = request.query(&[
                 ("push", "1"),
                 ("title", query),
@@ -383,6 +374,7 @@ impl Account {
                 let year = positive(&item["year"]).map(|n| n.to_string());
                 groups.push(LibraryItem {
                     id,
+                    library_index: 0,
                     title: required(&item["title"])?.into(),
                     subtitle: [item["parentTitle"].as_str(), year.as_deref()]
                         .into_iter()
@@ -578,16 +570,23 @@ mod tests {
         let server = Server::new(&base).unwrap();
         let mut cursor = Cursor::default();
         let (artists, _, more) = account
-            .catalog(&server, "1", Artists, "", &mut cursor)
+            .page(&server, "1", Artists, "", "Rós &", &mut cursor)
             .unwrap();
         assert!(more);
         assert_eq!(artists[0].id, "1");
         let (_, _, more) = account
-            .catalog(&server, "1", Artists, "", &mut cursor)
+            .page(&server, "1", Artists, "", "Rós &", &mut cursor)
             .unwrap();
         assert!(!more);
         let page = |section, view, parent| {
-            account.catalog(&server, section, view, parent, &mut Cursor::default())
+            account.page(
+                &server,
+                section,
+                view,
+                parent,
+                if parent.is_empty() { "Sky" } else { "" },
+                &mut Cursor::default(),
+            )
         };
         assert!(page("1", Albums, "../2").is_err());
         for parent in ["", &artists[0].id] {
@@ -604,8 +603,13 @@ mod tests {
         assert!(page("9", Albums, "1").is_err());
         let requests = worker.join().unwrap();
         assert!(requests[0].starts_with("GET /media/library/sections/1/all?type=8&"));
+        for request in &requests[..2] {
+            assert!(request.contains("&title=R%C3%B3s+%26 "));
+            assert!(!request.contains("artist.title"));
+        }
         assert!(requests[1].contains("x-plex-container-start: 1"));
         assert!(requests[2].starts_with("GET /media/library/sections/1/all?type=9&"));
+        assert!(requests[2].contains("&title=Sky "));
         assert!(requests[3].starts_with("GET /media/library/metadata/1/children "));
         assert!(requests[4].starts_with("GET /media/library/metadata/2/children "));
     }

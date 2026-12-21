@@ -107,16 +107,78 @@ class LibraryBrowserTest {
     }
 
     @Test
+    fun artistSearchPagesAcrossLibrariesAndReturnsToTheOriginalQuery() {
+        val firstArtist = LibraryItem("17", "Nord", "", null, 0u)
+        val otherArtist = firstArtist.copy(libraryIndex = 1u)
+        val album = LibraryItem("34", "Jazz", "Nord", "art", 1u)
+        val browser = LibraryBrowser(scope, { listOf(music, jazz) }) { request, more ->
+            when (request.view) {
+                LibraryView.ARTISTS -> {
+                    assertNull(request.selection)
+                    assertEquals("Nord", request.query)
+                    CatalogPage(listOf(if (more) otherArtist else firstArtist), emptyList(), !more)
+                }
+                LibraryView.ALBUMS -> {
+                    assertEquals(jazz, request.selection)
+                    assertEquals(otherArtist, request.parent)
+                    assertTrue(request.query.isEmpty())
+                    assertTrue(request.previous!!.items.isEmpty())
+                    CatalogPage(listOf(album), emptyList(), false)
+                }
+                LibraryView.TRACKS -> {
+                    assertEquals(jazz, request.selection)
+                    assertEquals(album, request.parent)
+                    CatalogPage(emptyList(), listOf(second), false)
+                }
+            }
+        }
+        browser.refresh(false)
+        browser.search(null, " Nord ", LibraryView.ARTISTS)
+        browser.more()
+        val hits = browser.results!!.items
+        assertEquals(listOf(music, jazz), hits.map(browser::source))
+        browser.enter(hits.last())
+        browser.enter(album)
+        assertEquals(listOf(second), browser.results!!.tracks)
+        browser.back()
+        assertEquals(otherArtist, browser.results!!.parent)
+        browser.back()
+        assertEquals(LibraryResults(null, "Nord", LibraryView.ARTISTS, items = listOf(firstArtist), hasMore = true),
+            browser.results)
+    }
+
+    @Test
+    fun albumSearchRestoresSelectionAndBooksAndBlankQueriesKeepTheirDefaults() {
+        val album = LibraryItem("34", "Jazz", "Nord", "art", 1u)
+        val books = music.copy(name = "Books", isMusic = false)
+        val browser = LibraryBrowser(scope, { listOf(books, jazz) }) { request, _ ->
+            if (request.view == LibraryView.ALBUMS) CatalogPage(listOf(album), emptyList(), false)
+            else CatalogPage(emptyList(), listOf(second), false)
+        }
+        browser.search(jazz, "Jazz", LibraryView.ALBUMS)
+        browser.enter(album)
+        assertEquals(album, browser.results!!.parent)
+        browser.back()
+        assertEquals(LibraryResults(jazz, "Jazz", LibraryView.ALBUMS, items = listOf(album)), browser.results)
+        browser.search(books, "Book", LibraryView.ARTISTS)
+        assertEquals(LibraryView.TRACKS, browser.results!!.view)
+        browser.search(null, " ", LibraryView.ARTISTS)
+        assertEquals(LibraryView.TRACKS, browser.results!!.view)
+        browser.search(jazz, " ", LibraryView.ARTISTS)
+        assertEquals(LibraryView.ALBUMS, browser.results!!.view)
+    }
+
+    @Test
     fun artistAlbumAndTrackNavigationKeepsTheSelectedPlexLibrary() {
-        val artist = LibraryItem("17", "Nord", "", null)
-        val album = LibraryItem("34", "Jazz", "Nord", "art")
+        val artist = LibraryItem("17", "Nord", "", null, 1u)
+        val album = LibraryItem("34", "Jazz", "Nord", "art", 1u)
         val other = album.copy(id = "35")
         val browser = LibraryBrowser(scope, { listOf(music, jazz) }) { request, more ->
             assertEquals(jazz, request.selection)
             when (request.view) {
                 LibraryView.ARTISTS -> CatalogPage(listOf(artist), emptyList(), false)
                 LibraryView.ALBUMS -> {
-                    if (request.artist != null) assertEquals("17", request.parent!!.id)
+                    if (request.parent != null) assertEquals("17", request.parent.id)
                     CatalogPage(listOf(if (more) other else album), emptyList(), !more)
                 }
                 LibraryView.TRACKS -> {

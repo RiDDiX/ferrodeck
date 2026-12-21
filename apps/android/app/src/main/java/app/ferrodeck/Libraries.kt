@@ -22,6 +22,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
@@ -31,19 +33,23 @@ import uniffi.ferrodeck_ffi.LibraryView
 import uniffi.ferrodeck_ffi.MediaLibrary
 import uniffi.ferrodeck_ffi.MusicTrack
 
+private val LibraryView.label get() = when (this) {
+    LibraryView.ARTISTS -> R.string.artists
+    LibraryView.ALBUMS -> R.string.albums
+    LibraryView.TRACKS -> R.string.tracks
+}
+
 internal data class LibraryResults(
     val selection: MediaLibrary?,
     val query: String = "",
     val view: LibraryView = if (query.isEmpty() && selection?.isMusic == true)
         LibraryView.ALBUMS else LibraryView.TRACKS,
-    val artist: LibraryItem? = null,
-    val album: LibraryItem? = null,
+    val parent: LibraryItem? = null,
+    val previous: LibraryResults? = null,
     val items: List<LibraryItem> = emptyList(),
     val tracks: List<MusicTrack> = emptyList(),
     val hasMore: Boolean = false
-) {
-    val parent get() = album ?: artist
-}
+)
 
 internal class LibraryBrowser(
     private val scope: CoroutineScope,
@@ -79,25 +85,28 @@ internal class LibraryBrowser(
         fetch(first, false)
     }
 
-    fun search(selection: MediaLibrary?, query: String) = open(LibraryResults(selection, query.trim()))
+    fun search(selection: MediaLibrary?, query: String, view: LibraryView = LibraryView.TRACKS) {
+        val text = query.trim()
+        if (text.isEmpty() || selection?.isMusic == false) open(LibraryResults(selection, text))
+        else open(LibraryResults(selection, text, view))
+    }
+
+    fun source(item: LibraryItem) = results?.selection ?: libraries.getOrNull(item.libraryIndex.toInt())
 
     fun enter(item: LibraryItem) {
         val current = results ?: return
-        when (current.view) {
-            LibraryView.ARTISTS -> open(LibraryResults(current.selection, artist = item))
-            LibraryView.ALBUMS -> open(LibraryResults(current.selection, view = LibraryView.TRACKS,
-                artist = current.artist, album = item))
+        val library = source(item) ?: return
+        val next = when (current.view) {
+            LibraryView.ARTISTS -> LibraryView.ALBUMS
+            LibraryView.ALBUMS -> LibraryView.TRACKS
             LibraryView.TRACKS -> return
         }
+        open(LibraryResults(library, view = next, parent = item,
+            previous = current.copy(items = emptyList(), tracks = emptyList(), hasMore = false)))
     }
 
     fun back() {
-        val current = results ?: return
-        when {
-            current.album != null -> open(LibraryResults(current.selection, artist = current.artist))
-            current.artist != null -> open(LibraryResults(current.selection, view = LibraryView.ARTISTS))
-            else -> overview()
-        }
+        results?.previous?.let(::open) ?: overview()
     }
 
     fun more() {
@@ -108,8 +117,8 @@ internal class LibraryBrowser(
     private fun fetch(previous: LibraryResults, more: Boolean) = run {
         val page = browse(previous, more)
         currentCoroutineContext().ensureActive()
-        results = previous.copy(items = previous.items + page.items,
-            tracks = previous.tracks + page.tracks, hasMore = page.hasMore)
+        results = previous.copy(items = if (more) previous.items + page.items else page.items,
+            tracks = if (more) previous.tracks + page.tracks else page.tracks, hasMore = page.hasMore)
     }
 
     private fun run(action: suspend () -> Unit) {
@@ -125,6 +134,7 @@ internal class LibraryBrowser(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -> Unit) {
     val scope = rememberCoroutineScope()
@@ -133,22 +143,18 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
             player.libraryRequest { if (force) refreshLibraries() else libraries() }
         }) { request, more ->
             player.libraryRequest {
-                val selection = request.selection
-                if (selection?.isMusic == true && request.query.isEmpty()) {
-                    catalog(selection, request.view, request.parent?.id.orEmpty(), more)
-                } else {
-                    val page = browse(selection, request.query, more)
-                    CatalogPage(emptyList(), page.tracks, page.hasMore)
-                }
+                catalog(request.selection, request.view, request.parent?.id.orEmpty(), request.query, more)
             }
         }
     }
     LaunchedEffect(browser) { browser.refresh(false) }
     var draft by rememberSaveable { mutableStateOf("") }
+    var target by rememberSaveable { mutableStateOf(LibraryView.TRACKS) }
     val focus = LocalFocusManager.current
     val results = browser.results
     val selection = results?.selection
     val available = browser.libraries
+    val music = selection?.isMusic ?: available.any { it.isMusic }
     val services = remember(available) { available.associate { it.provider to it.service } }
     val grouped = remember(available) { available.groupBy { it.service } }
     val all = stringResource(R.string.all_libraries)
@@ -156,12 +162,13 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
     LaunchedEffect(selection, results?.query, results?.view, results?.parent) { scroll.scrollToItem(0) }
     fun submit(library: MediaLibrary?) {
         focus.clearFocus()
-        browser.search(library, draft)
+        browser.search(library, draft, if (music) target else LibraryView.TRACKS)
     }
     fun back() {
         focus.clearFocus()
-        draft = ""
         browser.back()
+        draft = browser.results?.query.orEmpty()
+        browser.results?.takeIf { it.query.isNotEmpty() }?.let { target = it.view }
     }
     BackHandler(enabled = results != null, onBack = ::back)
     Column {
@@ -190,21 +197,33 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
                             shape = SegmentedButtonDefaults.itemShape(i, LibraryView.entries.size),
                             icon = {}
                         ) {
-                            Text(stringResource(when (tab) {
-                                LibraryView.ARTISTS -> R.string.artists
-                                LibraryView.ALBUMS -> R.string.albums
-                                LibraryView.TRACKS -> R.string.tracks
-                            }))
+                            Text(stringResource(tab.label))
                         }
                     }
                 }
             }
             if (available.isNotEmpty() && results?.parent == null) item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(draft, { draft = it }, Modifier.weight(1f), singleLine = true,
-                        label = { Text(stringResource(if (selection == null) R.string.search_all else R.string.search_library)) },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { submit(selection) }))
+                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text(stringResource(if (selection == null) R.string.search_all else R.string.search_library)) },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { submit(selection) }))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (music) Box(Modifier.weight(1f)) {
+                        var expanded by remember { mutableStateOf(false) }
+                        val label = stringResource(target.label)
+                        val description = "${stringResource(R.string.search)} · $label"
+                        OutlinedButton({ expanded = true }, Modifier.semantics { contentDescription = description }) {
+                            Text(label)
+                            ExposedDropdownMenuDefaults.TrailingIcon(expanded)
+                        }
+                        DropdownMenu(expanded, { expanded = false }) {
+                            for (view in LibraryView.entries) {
+                                DropdownMenuItem(text = { Text(stringResource(view.label)) },
+                                    leadingIcon = { RadioButton(view == target, onClick = null) },
+                                    onClick = { target = view; expanded = false })
+                            }
+                        }
+                    }
                     TextButton({ submit(selection) }) { Text(stringResource(R.string.search)) }
                 }
             }
@@ -232,11 +251,14 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
                 if (results.tracks.isEmpty() && results.items.isEmpty() && !browser.loading && browser.error == null && !results.hasMore) item {
                     Text(stringResource(R.string.no_results), Modifier.padding(vertical = 12.dp))
                 }
-                if (selection != null) items(results.items) { item ->
+                items(results.items) { item ->
+                    val library = browser.source(item) ?: return@items
+                    val details = if (selection != null) item.subtitle else
+                        listOf(item.subtitle, library.service, library.name).filter(String::isNotBlank).joinToString(" · ")
                     ListItem(
                         headlineContent = { Text(item.title) },
-                        supportingContent = if (item.subtitle.isBlank()) null else ({ Text(item.subtitle) }),
-                        leadingContent = { Thumbnail(player, selection, item, results.view == LibraryView.ARTISTS) },
+                        supportingContent = if (details.isBlank()) null else ({ Text(details) }),
+                        leadingContent = { Thumbnail(player, library, item, results.view == LibraryView.ARTISTS) },
                         trailingContent = { Text("›", style = MaterialTheme.typography.titleLarge) },
                         modifier = Modifier.clickable(role = Role.Button) {
                             focus.clearFocus()

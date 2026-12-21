@@ -60,7 +60,7 @@ FerroDeck follows your system language. English, German and Russian are availabl
 
 Connect a server under **Sources** and choose a music library. Open **Albums** to pick a record, **Artists** to browse an artist’s albums, or **Tracks** for the full song list. Select a track to play it. **Back** returns to the previous level. Browsing leaves the playing queue alone.
 
-Search the current library or choose **All libraries** to search across connected servers. Press **Enter** or **Search** to find tracks anywhere in the catalog. **Load more** continues the current list.
+Search the current library or choose **All libraries** to search across connected servers. Choose **Tracks** (the default), **Artists** or **Albums** in the search menu, enter a name and press **Enter** or **Search**. Open an artist to see their albums or an album to see its tracks. **Back** returns to the search results. **Load more** continues the submitted search.
 
 - **Desktop** opens **Libraries** after sign-in. In a narrow window, open **List → Libraries**. To return from a local queue, choose **Show libraries** under the connected source.
 - **Android** lists libraries by service in the **Libraries** tab.

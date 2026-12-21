@@ -74,10 +74,13 @@ impl Session {
         library: &str,
         view: LibraryView,
         parent: &str,
+        query: &str,
         cursor: &mut Cursor,
     ) -> Result<Page, String> {
         match &*self.login {
-            Login::Plex(account) => account.catalog(&self.server, library, view, parent, cursor),
+            Login::Plex(account) => {
+                account.page(&self.server, library, view, parent, query, cursor)
+            }
             Login::MediaBrowser { headers, user } => {
                 let path = if view == LibraryView::Artists {
                     "Artists/AlbumArtists"
@@ -90,6 +93,9 @@ impl Session {
                     .get(self.server.url(path))
                     .headers(headers.clone())
                     .query(&[("userId", user)]);
+                if !query.is_empty() {
+                    request = request.query(&[("searchTerm", query)]);
+                }
                 let mut folder = library;
                 let mut sort = "SortName";
                 match view {
@@ -143,6 +149,7 @@ impl Session {
                                 .or_else(|| names(&row["Artists"]))
                                 .unwrap_or_default(),
                             cover_id: row["ImageTags"]["Primary"].is_string().then(|| id.into()),
+                            library_index: 0,
                         });
                     }
                 }
@@ -153,7 +160,7 @@ impl Session {
                 ))
             }
             Login::Navidrome(_) | Login::Airsonic { .. } => {
-                self.subsonic_catalog(library, view, parent, cursor)
+                self.subsonic_catalog(library, view, parent, query, cursor)
             }
             Login::Audiobookshelf(_) => Err(INVALID.into()),
         }
@@ -164,29 +171,16 @@ impl Session {
         library: &str,
         view: LibraryView,
         parent: &str,
+        query: &str,
         cursor: &mut Cursor,
     ) -> Result<Page, String> {
         let mut items = Vec::new();
         let mut tracks = Vec::new();
         let mut more = false;
         match view {
-            LibraryView::Artists if matches!(&*self.login, Login::Navidrome(_)) => {
-                let data = self.subsonic_json(
-                    "search3",
-                    &[
-                        ("query", ""),
-                        ("musicFolderId", library),
-                        ("artistCount", &LIMIT.to_string()),
-                        ("artistOffset", &cursor.offset.to_string()),
-                        ("albumCount", "0"),
-                        ("songCount", "0"),
-                    ],
-                )?;
-                let rows = optional_items(&data["searchResult3"]["artist"])?;
-                items = rows.iter().map(subsonic_item).collect::<Result<_, _>>()?;
-                more = cursor.advance(rows, &Value::Null)?;
-            }
-            LibraryView::Artists => {
+            LibraryView::Artists
+                if query.is_empty() && matches!(&*self.login, Login::Airsonic { .. }) =>
+            {
                 // getArtists has no paging. Allow large libraries in one response.
                 let data =
                     self.subsonic_limited("getArtists", &[("musicFolderId", library)], 8 << 20)?;
@@ -205,7 +199,7 @@ impl Session {
                     .map(subsonic_item)
                     .collect::<Result<_, _>>()?;
             }
-            LibraryView::Albums => {
+            LibraryView::Albums if query.is_empty() => {
                 let data = self.subsonic_json(
                     "getAlbumList2",
                     &[
@@ -216,6 +210,27 @@ impl Session {
                     ],
                 )?;
                 let rows = optional_items(&data["albumList2"]["album"])?;
+                items = rows.iter().map(subsonic_item).collect::<Result<_, _>>()?;
+                more = cursor.advance(rows, &Value::Null)?;
+            }
+            LibraryView::Artists | LibraryView::Albums => {
+                let (kind, count, offset, other) = if view == LibraryView::Artists {
+                    ("artist", "artistCount", "artistOffset", "albumCount")
+                } else {
+                    ("album", "albumCount", "albumOffset", "artistCount")
+                };
+                let data = self.subsonic_json(
+                    "search3",
+                    &[
+                        ("query", query),
+                        ("musicFolderId", library),
+                        (count, &LIMIT.to_string()),
+                        (offset, &cursor.offset.to_string()),
+                        (other, "0"),
+                        ("songCount", "0"),
+                    ],
+                )?;
+                let rows = optional_items(&data["searchResult3"][kind])?;
                 items = rows.iter().map(subsonic_item).collect::<Result<_, _>>()?;
                 more = cursor.advance(rows, &Value::Null)?;
             }
@@ -497,5 +512,6 @@ fn subsonic_item(item: &Value) -> Result<LibraryItem, String> {
         title: required(&item["name"])?.into(),
         subtitle: item["artist"].as_str().unwrap_or_default().into(),
         cover_id: item["coverArt"].as_str().map(str::to_owned),
+        library_index: 0,
     })
 }
