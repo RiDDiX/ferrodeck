@@ -102,13 +102,16 @@ impl Session {
             return Err("Cancelled.".into());
         }
         let part;
-        let id = if let Login::Plex(account) = &*self.login {
+        let (id, response) = if let Login::Plex(account) = &*self.login {
             part = account.part(&self.server, id)?;
-            part.as_str()
+            let response = self.media(&part, None, 0);
+            if response.is_err() {
+                account.forget_part(id);
+            }
+            (part.as_str(), response?)
         } else {
-            id
+            (id, self.media(id, None, 0)?)
         };
-        let response = self.media(id, None, 0)?;
         let ranges = response.status() == 206;
         let length = if ranges {
             let total = content_range(&response)

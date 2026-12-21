@@ -73,6 +73,14 @@ fn children(url: &Url, body: &[u8]) -> Result<BTreeSet<(String, bool)>, String> 
     if !root.has_tag_name(dav("multistatus")) {
         return Err(INVALID.into());
     }
+    // Servers may escape characters that our own URLs leave as they are.
+    let decode = |path: &str| {
+        percent_decode_str(path)
+            .decode_utf8()
+            .ok()
+            .map(|s| s.into_owned())
+    };
+    let parent = decode(url.path()).ok_or(INVALID)?;
     let mut entries = BTreeSet::new();
     for row in root.children().filter(|n| n.has_tag_name(dav("response"))) {
         let Some(kind) = row
@@ -112,15 +120,16 @@ fn children(url: &Url, body: &[u8]) -> Result<BTreeSet<(String, bool)>, String> 
         {
             continue;
         }
-        let Some(relative) = child.path().strip_prefix(url.path()) else {
+        let Some(path) = decode(child.path()) else {
             continue;
         };
-        let name = percent_decode_str(relative.strip_suffix('/').unwrap_or(relative))
-            .decode_utf8()
-            .map_err(|_| INVALID)?;
+        let Some(name) = path.strip_prefix(&parent) else {
+            continue;
+        };
+        let name = name.strip_suffix('/').unwrap_or(name);
         let folder = kind.children().any(|n| n.has_tag_name(dav("collection")));
-        if segment(&name) && (folder || audio(&name)) {
-            entries.insert((name.into_owned(), folder));
+        if segment(name) && (folder || audio(name)) {
+            entries.insert((name.to_owned(), folder));
         }
     }
     Ok(entries)
@@ -272,4 +281,29 @@ fn webdav_stays_under_the_selected_root_and_reopens_a_saved_track() {
     assert!(reqs[2].starts_with("PROPFIND /media/Mix%20One/ "));
     assert!(reqs[2].to_lowercase().contains("depth: 1"));
     assert!(reqs[3].starts_with("GET /media/Mix%20One/T%C3%B6n.flac "));
+}
+
+#[test]
+fn listings_match_names_the_server_escapes_differently() {
+    let server = Server::new("https://dav.example/Music").unwrap();
+    for (folder, href) in [
+        ("Rock & Roll/", "/Music/Rock%20%26%20Roll/"),
+        ("Live [2001]/", "/Music/Live%20%5B2001%5D/"),
+        ("Björk/", "/Music/Bj%c3%b6rk/"),
+    ] {
+        let row = |name: &str| {
+            format!(
+                "<response><href>{href}{name}</href><propstat><prop><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response>"
+            )
+        };
+        let body = format!(
+            r#"<multistatus xmlns="DAV:">{}{}{}</multistatus>"#,
+            row("a%26b.flac"),
+            row("%ff.flac"),
+            row("x%2Fy.flac")
+        );
+        let url = resource(&server, folder).unwrap();
+        let entries = children(&url, body.as_bytes()).unwrap();
+        assert_eq!(entries, BTreeSet::from([("a&b.flac".to_owned(), false)]));
+    }
 }

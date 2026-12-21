@@ -16,6 +16,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const CLOUD: &str = "https://clients.plex.tv/api/v2/";
+const REFRESH_PAUSE: Duration = Duration::from_secs(60);
 
 struct Device {
     cloud: Server,
@@ -234,7 +235,7 @@ fn sessions(
                 server,
                 login: Arc::new(Login::Plex(Account {
                     machine: required(&resource["clientIdentifier"])?.into(),
-                    headers: Mutex::new(headers),
+                    auth: Mutex::new(Auth::new(headers)),
                     device: Arc::clone(device),
                     name,
                     parts: Mutex::default(),
@@ -304,9 +305,24 @@ fn verify_server(resource: &Value, client: &Client) -> Result<Server, String> {
     Err("Could not verify a direct HTTPS connection to Plex.".into())
 }
 
+struct Auth {
+    headers: HeaderMap,
+    /// Last renewal and its error, so a rejected token does not contact plex.tv on every request.
+    renewed: Option<(Instant, Option<String>)>,
+}
+
+impl Auth {
+    fn new(headers: HeaderMap) -> Self {
+        Self {
+            headers,
+            renewed: None,
+        }
+    }
+}
+
 pub(super) struct Account {
     pub(super) machine: String,
-    headers: Mutex<HeaderMap>,
+    auth: Mutex<Auth>,
     device: Arc<Device>,
     name: Option<String>,
     parts: Mutex<BTreeMap<String, String>>,
@@ -335,8 +351,12 @@ pub(super) fn media_key(key: &str, cover: bool) -> bool {
     }
 }
 
+pub(super) fn rating_key(id: &str) -> bool {
+    id.len() <= 20 && numeric(id)
+}
+
 pub(super) fn track_id(id: &str) -> bool {
-    (id.len() <= 20 && numeric(id)) || media_key(id, false)
+    rating_key(id) || media_key(id, false)
 }
 
 fn audio_part(item: &Value) -> Option<&Value> {
@@ -352,35 +372,42 @@ impl Account {
         server: &Server,
         request: RequestBuilder,
     ) -> Result<Response, String> {
-        let headers = self.headers.lock().map_err(|_| INVALID)?.clone();
+        let headers = self.auth.lock().map_err(|_| INVALID)?.headers.clone();
         let first = request.try_clone().ok_or(INVALID)?;
         let response = perform(first.headers(headers.clone()))?;
         if !matches!(response.status().as_u16(), 401 | 498) {
             return Ok(response);
         }
-        // A refresh may replace tokens, never the identity or destination of an in-flight GET.
-        let mut current = self.headers.lock().map_err(|_| INVALID)?;
-        if *current == headers {
-            let sessions = self.device.refresh()?;
-            let account = sessions
-                .iter()
-                .find_map(|s| match &*s.login {
-                    Login::Plex(a) if a.machine == self.machine && server.base == s.server.base => {
-                        Some(a)
-                    }
-                    _ => None,
-                })
-                .ok_or(INVALID)?;
-            *current = account.headers.lock().map_err(|_| INVALID)?.clone();
+        // The server refused the token before acting, so writes can be repeated as well.
+        let mut auth = self.auth.lock().map_err(|_| INVALID)?;
+        if auth.headers == headers {
+            if let Some((at, error)) = &auth.renewed
+                && at.elapsed() < REFRESH_PAUSE
+            {
+                return error.clone().map_or(Ok(response), Err);
+            }
+            let renewed = self.renew(server);
+            auth.renewed = Some((Instant::now(), renewed.as_ref().err().cloned()));
+            auth.headers = renewed?;
         }
-        let retry = request.headers(current.clone());
-        drop(current);
+        let retry = request.headers(auth.headers.clone());
+        drop(auth);
         perform(retry)
     }
 
-    pub(super) fn write(&self, request: RequestBuilder) -> Result<Response, String> {
-        let headers = self.headers.lock().map_err(|_| INVALID)?.clone();
-        perform(request.headers(headers))
+    /// Replace tokens, never the identity or destination of an in-flight request.
+    fn renew(&self, server: &Server) -> Result<HeaderMap, String> {
+        let sessions = self.device.refresh()?;
+        let account = sessions
+            .iter()
+            .find_map(|s| match &*s.login {
+                Login::Plex(a) if a.machine == self.machine && server.base == s.server.base => {
+                    Some(a)
+                }
+                _ => None,
+            })
+            .ok_or(INVALID)?;
+        Ok(account.auth.lock().map_err(|_| INVALID)?.headers.clone())
     }
 
     pub(super) fn data(&self, server: &Server, request: RequestBuilder) -> Result<Value, String> {
@@ -406,7 +433,26 @@ impl Account {
         if item["type"] != "track" || item_id(&item["ratingKey"])? != id {
             return Err(INVALID.into());
         }
-        Ok(required(&audio_part(item).ok_or(INVALID)?["key"])?.into())
+        let key = required(&audio_part(item).ok_or(INVALID)?["key"])?;
+        self.remember_part(id, key)?;
+        Ok(key.into())
+    }
+
+    /// Keep recent tracks one request away without retaining the whole catalog.
+    fn remember_part(&self, id: &str, key: &str) -> Result<(), String> {
+        let mut parts = self.parts.lock().map_err(|_| INVALID)?;
+        if parts.len() >= 2 * LIMIT {
+            parts.clear();
+        }
+        parts.insert(id.into(), key.into());
+        Ok(())
+    }
+
+    /// The file may have been replaced. Look it up again on the next attempt.
+    pub(super) fn forget_part(&self, id: &str) {
+        if let Ok(mut parts) = self.parts.lock() {
+            parts.remove(id);
+        }
     }
 
     pub(super) fn libraries(&self, server: &Server) -> Result<Vec<Library>, String> {
@@ -539,15 +585,9 @@ impl Account {
             };
             let key = required(&part["key"])?;
             let id = if let Ok(id) = item_id(&item["ratingKey"])
-                && id.len() <= 20
-                && numeric(&id)
+                && rating_key(&id)
             {
-                // Keep recently browsed tracks one request away without retaining the whole catalog.
-                let mut parts = self.parts.lock().map_err(|_| INVALID)?;
-                if parts.len() >= 2 * LIMIT {
-                    parts.clear();
-                }
-                parts.insert(id.clone(), key.into());
+                self.remember_part(&id, key)?;
                 id
             } else {
                 key.into()
@@ -607,10 +647,10 @@ mod tests {
     const JSON: &str = "application/json";
 
     fn account(headers: HeaderMap) -> Account {
-        let (device, _) = Device::generate(Server::new("http://127.0.0.1").unwrap()).unwrap();
+        let (device, _) = Device::generate(Server::new("http://127.0.0.1:9").unwrap()).unwrap();
         Account {
             machine: "example".into(),
-            headers: Mutex::new(headers),
+            auth: Mutex::new(Auth::new(headers)),
             device: Arc::new(device),
             name: None,
             parts: Mutex::default(),
@@ -694,6 +734,51 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_renewal_is_not_repeated_for_every_request() {
+        let (cloud, cloud_worker) = mock(vec![(JSON, r#"{"nonce":"once"}"#), ("expired", "")]);
+        let (base, worker) = mock(vec![("expired", ""); 3]);
+        let server = Server::new(&base).unwrap();
+        let mut account = account(headers("example"));
+        account.device = Arc::new(Device::generate(Server::new(&cloud).unwrap()).unwrap().0);
+        let get = || account.request(&server, server.client.get(server.url("identity")));
+        for _ in 0..2 {
+            assert!(get().unwrap_err().contains("authorization expired"));
+        }
+        assert_eq!(cloud_worker.join().unwrap().len(), 2);
+        // A renewal that returned the same token leaves the refusal to the caller.
+        account.auth.lock().unwrap().renewed = Some((Instant::now(), None));
+        assert_eq!(get().unwrap().status(), 401);
+        assert_eq!(worker.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_refused_write_is_repeated_once_with_the_new_token() {
+        let account = Arc::new(account(headers("example")));
+        let renewing = Arc::clone(&account);
+        let (base, worker) =
+            crate::tests::mock_with(vec![("expired", ""), (JSON, "{}")], move |index| {
+                if index == 0 {
+                    renewing
+                        .auth
+                        .lock()
+                        .unwrap()
+                        .headers
+                        .insert("X-Plex-Token", sensitive("renewed").unwrap());
+                }
+            });
+        let server = Server::new(&base).unwrap();
+        let request = server
+            .client
+            .post(server.url("playlists"))
+            .query(&[("title", "Mix")]);
+        assert_eq!(account.request(&server, request).unwrap().status(), 200);
+        let requests = worker.join().unwrap();
+        assert!(!requests[0].contains("x-plex-token"));
+        assert!(requests[1].starts_with("POST /media/playlists?title=Mix "));
+        assert!(requests[1].contains("x-plex-token: renewed"));
+    }
+
+    #[test]
     fn saved_tracks_follow_the_verified_machine_and_resolve_the_current_part() {
         let (base, worker) = mock(vec![
             (
@@ -701,6 +786,8 @@ mod tests {
                 r#"{"MediaContainer":{"Metadata":[{"ratingKey":"7","type":"track","Media":[{"Part":[{"key":"/library/parts/93/55/file.flac"}]}]}]}}"#,
             ),
             ("audio/flac", "fLaC"),
+            ("audio/flac", "fLaC"),
+            ("bad-request", ""),
             (
                 JSON,
                 r#"{"MediaContainer":{"Metadata":[{"ratingKey":"7","type":"movie","Media":[{"Part":[{"key":"/library/parts/93/55/file.flac"}]}]}]}}"#,
@@ -725,9 +812,13 @@ mod tests {
         assert_eq!(track.cover_id.as_deref(), Some("/library/metadata/7/thumb"));
         let stream = session.stream(&track.id, Transfer::default()).unwrap();
         assert_eq!(std::io::read_to_string(stream).unwrap(), "fLaC");
+        assert!(session.stream(&track.id, Transfer::default()).is_ok());
+        assert!(session.stream(&track.id, Transfer::default()).is_err());
         assert!(session.stream(&track.id, Transfer::default()).is_err());
         let requests = worker.join().unwrap();
         assert!(requests[0].starts_with("GET /media/library/metadata/7 "));
+        assert!(requests[2].starts_with("GET /library/parts/93/55/file.flac?download=1 "));
+        assert!(requests[4].starts_with("GET /media/library/metadata/7 "));
         assert!(requests[1].starts_with("GET /library/parts/93/55/file.flac?download=1 "));
     }
 

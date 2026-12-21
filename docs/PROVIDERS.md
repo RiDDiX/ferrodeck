@@ -33,7 +33,7 @@ Desktop retrieves the credential in the background and requests fresh authorizat
 
 On macOS, keep the bundle ID `app.ferrodeck.desktop` and set `FERRODECK_MACOS_SIGN_IDENTITY` to the same installed signing identity when running `scripts/macos.sh` for successive builds. Default packages are ad hoc signed. A changed [code signing identity](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) can trigger another Keychain access prompt. Test by replacing the installed app with a newer signed build, then reopening an existing Plex playlist.
 
-New Plex playlist entries use the verified server machine identifier and metadata rating key. The player resolves the current audio part at playback. Older file-part references require the original server address and part. If a library was rebuilt or the source identifier changed, add the track again from its current library.
+New Plex playlist entries use the verified server machine identifier and metadata rating key. The player resolves the current audio part at playback. Older file-part references require the original server address and part. Songs saved that way do not show as saved in the library, so saving one again adds a second entry. If a library was rebuilt or the source identifier changed, add the track again from its current library.
 
 ### Server playlists
 

@@ -1,6 +1,7 @@
 //! Provider-owned playlists are separate from the local mixed-source store.
 use super::*;
 use crate::catalog::item_id;
+use crate::plex::rating_key;
 
 #[derive(Clone, Debug)]
 pub struct ServerPlaylist {
@@ -17,16 +18,12 @@ fn ordinary_audio(item: &Value) -> bool {
         && (item["type"].is_null() || item["type"] == "playlist")
 }
 
-fn numeric(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 20 && id.bytes().all(|c| c.is_ascii_digit())
-}
-
 pub fn playlist_service<'a>(scope: &'a str, id: &str) -> &'a str {
     let Some((service, _)) = scope.split_once('-') else {
         return "";
     };
     match service {
-        "Plex" if numeric(id) => service,
+        "Plex" if rating_key(id) => service,
         "Navidrome" | "Airsonic" | "OpenSubsonic" | "Jellyfin" | "Emby" => service,
         _ => "",
     }
@@ -206,11 +203,11 @@ impl Session {
                 }
             }
             Login::Plex(account) => {
-                if !numeric(track) || path_id(&account.machine).is_err() {
+                if !rating_key(track) || path_id(&account.machine).is_err() {
                     return Err(UNAVAILABLE.into());
                 }
                 let request = if let Some(id) = id {
-                    if !numeric(id) {
+                    if !rating_key(id) {
                         return Err(INVALID.into());
                     }
                     // Appending to a smart playlist would replace its rules.
@@ -236,7 +233,7 @@ impl Session {
                     "server://{}/com.plexapp.plugins.library/library/metadata/{track}",
                     account.machine
                 );
-                checked(account.write(request.query(&[("uri", uri)]))?)?;
+                checked(account.request(server, request.query(&[("uri", uri)]))?)?;
             }
         }
         Ok(())
