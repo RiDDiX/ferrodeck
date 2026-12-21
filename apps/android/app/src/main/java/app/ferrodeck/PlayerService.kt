@@ -19,10 +19,12 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Binder
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
@@ -45,6 +47,10 @@ class PlayerService : Service() {
     private lateinit var worker: Handler
     private var channelName: String? = null
     private lateinit var session: MediaSession
+    internal val mediaToken get() = session.sessionToken
+    @Volatile internal var car: CarBrowser? = null
+    private val controls = PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+        PlaybackState.ACTION_STOP or PlaybackState.ACTION_PLAY_FROM_MEDIA_ID or PlaybackState.ACTION_PLAY_FROM_SEARCH
     private val manager by lazy { getSystemService(AudioManager::class.java)!! }
     private val player = lazy {
         Playback().apply {
@@ -61,7 +67,14 @@ class PlayerService : Service() {
     internal suspend fun <T> libraryRequest(action: MusicLibrary.() -> T) =
         withContext(Dispatchers.IO) { library.action() }
     private val network = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var queue = emptyList<MusicTrack>()
+    private var tracks by mutableStateOf(emptyList<MusicTrack>(), androidx.compose.runtime.referentialEqualityPolicy())
+    internal var queue: List<MusicTrack>
+        get() = tracks
+        private set(value) {
+            tracks = value
+            car?.queueChanged(value)
+        }
+    internal var playlistRevision by mutableIntStateOf(0)
     private var chosen = emptySet<Uri>()
     internal var authorization by mutableStateOf<Notice?>(null)
         private set
@@ -71,6 +84,9 @@ class PlayerService : Service() {
         private set
     private var position = -1
     @Volatile private var closed = false
+    @Volatile internal var analyzing = false
+    internal var spectrum by mutableStateOf(emptyList<Float>())
+        private set
     @Volatile internal var refreshMs = 0L
         set(value) {
             if (field == value) return
@@ -116,8 +132,14 @@ class PlayerService : Service() {
         worker = Handler(thread.looper)
         refreshLanguage()
         session = MediaSession(this, getString(R.string.app_name)).apply {
+            setPlaybackState(PlaybackState.Builder().setActions(controls)
+                .setState(PlaybackState.STATE_STOPPED, 0, 0f).build())
             setCallback(object : MediaSession.Callback() {
-                override fun onPlay() = play()
+                override fun onPlay() {
+                    if (current != null) play() else car?.play(session)
+                }
+                override fun onPlayFromMediaId(mediaId: String, extras: Bundle?) { car?.play(session, id = mediaId) }
+                override fun onPlayFromSearch(query: String, extras: Bundle?) { car?.play(session, query = query) }
                 override fun onPause() = pause()
                 override fun onStop() = pause()
                 override fun onSeekTo(pos: Long) = seek(pos / 1000.0)
@@ -245,9 +267,10 @@ class PlayerService : Service() {
         }
     }
 
-    internal suspend fun disconnect() = withContext(worker.asCoroutineDispatcher()) {
-        authorization = null
-        if (current?.provider?.isNotEmpty() == true) {
+    internal suspend fun disconnect(provider: String? = null) = withContext(worker.asCoroutineDispatcher()) {
+        if (provider == null) authorization = null
+        val playing = current?.provider.orEmpty()
+        if (playing.isNotEmpty() && (provider == null || library.sourceMatches(provider, playing))) {
             worker.removeCallbacks(tick)
             audio.stop()
             tags = null
@@ -259,7 +282,7 @@ class PlayerService : Service() {
             hasNext = false
             finishPlayback()
         }
-        library.disconnect()
+        if (provider == null) library.disconnect() else library.disconnectSource(provider)
     }
 
     internal fun rememberFile(track: MusicTrack) {
@@ -274,6 +297,10 @@ class PlayerService : Service() {
         if (index in queue.indices) load(index)
     }
 
+    internal fun select(snapshot: List<MusicTrack>, index: Int) = command {
+        if (queue === snapshot && index in queue.indices) load(index)
+    }
+
     private fun load(index: Int) {
         loading = true
         saveProgress()
@@ -285,6 +312,7 @@ class PlayerService : Service() {
         hasPrevious = index > 0
         hasNext = index < queue.lastIndex
         status = null
+        spectrum = emptyList()
         tags = null
         requestPlayback()
         current = null
@@ -365,6 +393,9 @@ class PlayerService : Service() {
         val starting = status == null
         val current = audio.status()
         status = current
+        if (current.playing && analyzing) {
+            audio.spectrum().takeIf { it.isNotEmpty() }?.let { spectrum = it }
+        } else spectrum = emptyList()
         if (current.interrupted) error = Notice.Local(R.string.stream_interrupted)
         else if (current.deviceFailed) error = Notice.Local(R.string.output_interrupted)
         else if ((poll || starting) && current.finished && hasNext) {
@@ -373,11 +404,11 @@ class PlayerService : Service() {
             return command { if (status === current) load(position + 1) }
         }
         if (!poll || !current.playing) {
-            val controls = PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+            val actions = controls or
                 (if (hasNext) PlaybackState.ACTION_SKIP_TO_NEXT else 0L) or
                 (if (hasPrevious) PlaybackState.ACTION_SKIP_TO_PREVIOUS else 0L) or
                 (if (current.durationSeconds != null) PlaybackState.ACTION_SEEK_TO else 0L)
-            session.setPlaybackState(PlaybackState.Builder().setActions(controls).setState(
+            session.setPlaybackState(PlaybackState.Builder().setActions(actions).setState(
                 if (current.playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                 (current.positionSeconds * 1000).toLong(), if (current.playing) 1f else 0f
             ).build())

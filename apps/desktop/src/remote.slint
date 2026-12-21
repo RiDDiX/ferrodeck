@@ -55,6 +55,7 @@ export component RemoteView inherits VerticalLayout {
             text <=> root.server;
             height: 34px;
             placeholder-text: root.service == "Spotify" ? I18n.tr("Spotify client ID") : root.roon ? "192.168.1.10:9330"
+                : root.service == "MPD" ? "192.168.1.10:6600"
                 : root.assistant ? "http://192.168.1.10:8095" : root.service == "Volumio" ? "http://192.168.1.10" : "https://server.example";
             accessible-label: root.service == "Spotify" ? I18n.tr("Spotify client ID") : I18n.tr("Address");
             edited => { key.text = ""; }

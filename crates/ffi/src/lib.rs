@@ -15,6 +15,24 @@ use library::MusicLibrary;
 
 uniffi::setup_scaffolding!();
 
+#[derive(uniffi::Record)]
+pub struct CoverPalette {
+    pub tint: u32,
+    pub light: u32,
+    pub dark: u32,
+}
+
+#[uniffi::export]
+pub fn playlist_service(provider: String, id: String) -> String {
+    ferrodeck_providers::playlist_service(&provider, &id).into()
+}
+
+#[uniffi::export]
+pub fn cover_palette(pixels: Vec<u32>) -> Option<CoverPalette> {
+    let [tint, light, dark] = ferrodeck_core::cover_palette(pixels)?;
+    Some(CoverPalette { tint, light, dark })
+}
+
 #[uniffi::export]
 pub fn translate_message(language: String, message: String) -> String {
     ferrodeck_core::i18n::message(&language, &message)
@@ -299,6 +317,10 @@ impl Playback {
             .ok_or_else(|| PlaybackError::invalid("bands"))?;
         self.lock()?.player.set_eq(bands, preamp);
         Ok(())
+    }
+
+    pub fn spectrum(&self) -> Result<Vec<f32>, PlaybackError> {
+        Ok(self.lock()?.player.spectrum().unwrap_or_default())
     }
 
     /// Levels are linear peaks since the last read.

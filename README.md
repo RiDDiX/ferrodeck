@@ -1,6 +1,6 @@
 # FerroDeck
 
-FerroDeck plays local files and tracks from your own server. The full player shows cover art, tags, audio format and the queue. Switch to the compact Deck and the same track keeps playing with the same EQ settings. Both views use Rust and Slint without an embedded browser.
+FerroDeck plays local files and tracks from your media servers. Save music from several libraries in one playlist. The full player shows cover art, tags, audio format and the queue. Switch to the compact Deck and the same track keeps playing with the same EQ settings. Both views use Rust and Slint without an embedded browser.
 
 ![FerroDeck playing a FLAC file with cover art and a queue](docs/screenshots/full.png)
 
@@ -51,14 +51,23 @@ FerroDeck follows your system language. English, German and Russian are availabl
 ### Desktop controls
 
 - **Ctrl+O** opens the file picker. Your selection replaces the queue. Supported formats include FLAC, MP3, PCM-WAV, Ogg Vorbis and M4A with AAC or ALAC. Search the queue by title or artist.
+- **Ctrl+Shift+O** opens a folder, including a mounted NAS share. FerroDeck scans subfolders in the background, skips symbolic links and starts a sorted queue when the scan completes. **Esc** cancels the scan. Choose a smaller folder if the scan exceeds 10,000 files, 4 MiB of paths or 64 directory levels.
 - **Space** pauses or resumes playback. Click the progress bar to seek. Click the clock to switch between elapsed and remaining time. Shuffle and repeat apply to the list.
 - **Ctrl+D** switches between Full and Deck. Each mode remembers its window size during the session. Long lines scroll during playback with a 1.5 s pause at each end. Pausing playback also stops scrolling. Hover to pause a line. You can turn scrolling off in **Settings**.
 - **Ctrl+E** opens the 10-band EQ. Choose a preset or drag the sliders. Double-click a slider to reset it to 0 dB. The preamp ranges from −24 to +12 dB. Press **Esc** to return to the player.
-- Under **Sources**, [connect a service](docs/PROVIDERS.md). The bottom bar and EQ control this device. Remote controls for Volumio, Roon and [Music Assistant](docs/PROVIDERS.md#music-assistant) appear under their respective sources.
+- Under **Sources**, [connect a service](docs/PROVIDERS.md). The bottom bar and EQ control this device. Remote controls for Volumio, Roon, MPD and [Music Assistant](docs/PROVIDERS.md#music-assistant) appear under their respective sources.
+
+### Artwork and spectrum
+
+The player picks an accent from the current cover and falls back to teal when no suitable color is available. Choose **Use fixed colors** in desktop Settings, the Android toolbar or the iOS queue menu to keep teal. **Show spectrum** enables a 24-band audio spectrum on the player. On desktop, use the bar icon beside the track details. Analysis is off by default and requires active playback in a visible player. Remote controls do not receive audio samples.
 
 ### Server libraries
 
-Connect a server under **Sources** and choose a music library. For a compatible server without its own entry, try **OpenSubsonic**. Open **Albums** to pick a record, **Artists** to browse an artist’s albums, or **Tracks** for the full song list. Select a track to play it. **Back** returns to the previous level. Browsing leaves the playing queue alone.
+Connect a server under **Sources** and choose a music library. To connect another account of the same type, choose **Add another server** on desktop or sign in again on mobile. Select a server before disconnecting it on desktop, use **Disconnect server** in Android Libraries or swipe the library row on iOS. One Plex sign-in lists all reachable servers you own. **WebDAV** accepts the direct HTTPS address of a music folder.
+
+For Plex, leave **Remember Plex on this device** enabled to keep the registered device key in the system credential store. Desktop restores it at launch. On mobile choose **Use saved Plex sign-in**. A first link is required after upgrading from v0.1.8. [Storage, macOS signing and recovery](docs/PROVIDERS.md#remembering-plex) explain when you may see another prompt.
+
+For a compatible server without its own entry, try **OpenSubsonic**. Open **Albums** to pick a record, **Artists** to browse an artist’s albums, or **Tracks** for the full song list. Select a track to play it. **Back** returns to the previous level. Browsing leaves the playing queue alone.
 
 Search the current library or choose **All libraries** to search across connected servers. Choose **Tracks** (the default), **Artists** or **Albums** in the search menu, enter a name and press **Enter** or **Search**. Open an artist to see their albums or an album to see its tracks. **Back** returns to the search results. Results appear as each server responds. **Load more** continues the submitted search.
 
@@ -70,9 +79,13 @@ Search the current library or choose **All libraries** to search across connecte
 
 ### Personal playlists
 
+Select the star beside a track in the library, queue or player. On desktop you can also right-click a track. Choose an existing playlist or **New playlist** to create one with the song already in it. The playing track stays put. A filled star means the song belongs to a local list. **Add again** allows a duplicate, and **Undo** reverses the last addition while the picker is open.
+
+For a playlist on the original server, choose **Server playlists** and confirm **Save to server**. This sends a change to that server. Local Undo applies only to local playlists. [Supported servers and permissions](docs/PROVIDERS.md#server-playlists) vary.
+
 Press **Ctrl+P** to open playlists. In Deck, use the musical note button. Choose “New playlist” (“New” in a compact window) to create a local list. Use “Add tracks” to include your current selection, then connect other servers or open local files. Drag a handle or use the arrows to reorder tracks. Removing tracks or deleting a playlist changes only the list.
 
-“Export” writes M3U8 with `#EXTINF` or JSON with account and track references. Both include metadata and may contain local file paths. M3U8 uses `ferrodeck://track` for server entries, which require a compatible player. Imported playlists contain no music. Connect the required sources for playback. If an ID is missing, the player looks for a unique match by title, artist and album. Unknown tracks stay in the list. All playlists together are limited to 2 MiB and 10,000 entries.
+“Export” writes M3U8 with `#EXTINF` or JSON with account and track references. Both include metadata and may contain local file paths. M3U8 uses `ferrodeck://track` for server entries, which require a compatible player. Imported playlists contain no music. Connect the required sources for playback. Saved server references stay tied to their original source. For missing local files, a unique match by title, artist and album can help recover the entry. Unknown tracks stay in the list. All playlists together are limited to 2 MiB and 10,000 entries.
 
 ### Offline cache
 
@@ -94,7 +107,9 @@ cargo install uniffi --version 0.33.0 --locked --features cli --bin uniffi-bindg
 
 ### Android
 
-Requires Android API 26 or later on ARM64. On Linux or macOS, install JDK 17, Gradle 8.11.1, Android SDK 35 and the NDK. Set `ANDROID_HOME` and `ANDROID_NDK_HOME` to the corresponding directories.
+Android Auto can browse the queue and local playlists and search by voice on supported devices running Android 9 or later. Connect any required media servers on the phone first. The media browser checks the caller’s package, UID and signing certificate.
+
+The phone app requires Android API 26 or later on ARM64. On Linux or macOS, install JDK 17, Gradle 8.11.1, Android SDK 35 and the NDK. Set `ANDROID_HOME` and `ANDROID_NDK_HOME` to the corresponding directories.
 
 ```sh
 rustup target add aarch64-linux-android
@@ -122,6 +137,13 @@ open apps/ios/FerroDeck.xcodeproj
 ```
 
 Select the `FerroDeck` scheme in Xcode. A physical device requires a signing team. CI builds for the simulator and device separately. MusicKit requires an enabled App ID and user consent. Device acceptance testing requires a signed build.
+
+CarPlay builds require [Apple approval for the audio entitlement](https://developer.apple.com/documentation/carplay/preparing-your-ios-app-for-carplay-development) and a matching provisioning profile. Standard builds leave CarPlay disabled. After generating the iOS bindings, build the queue, playlists and Now Playing interface on a Mac with the approved profile.
+
+```sh
+python3 scripts/ios-carplay.py -configuration Release -destination 'generic/platform=iOS' \
+  DEVELOPMENT_TEAM="$TEAM_ID" PROVISIONING_PROFILE_SPECIFIER="$PROFILE"
+```
 
 ## Check rendering
 

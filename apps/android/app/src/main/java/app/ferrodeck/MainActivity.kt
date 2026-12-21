@@ -2,6 +2,7 @@ package app.ferrodeck
 
 import android.animation.ValueAnimator
 import android.app.Application
+import android.app.SearchManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -9,6 +10,7 @@ import android.content.ServiceConnection
 import android.graphics.Typeface
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -55,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.ceil
@@ -82,16 +85,23 @@ class MainActivity : ComponentActivity() {
     private val player by viewModels<PlayerConnection>()
 
     private var callback by mutableStateOf<String?>(null)
+    private var query by mutableStateOf<String?>(null)
+
+    private fun receive(intent: Intent) {
+        query = if (intent.action == MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+            intent.getStringExtra(SearchManager.QUERY)?.take(256) else null
+        if (intent.action == Intent.ACTION_VIEW) callback = intent.dataString
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == Intent.ACTION_VIEW) callback = intent.dataString
+        receive(intent)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (intent.action == Intent.ACTION_VIEW) callback = intent.dataString
+        if (savedInstanceState == null) receive(intent)
         setContent {
             player.service?.let { service ->
                 LaunchedEffect(service) { service.refreshLanguage() }
@@ -100,9 +110,39 @@ class MainActivity : ComponentActivity() {
                     callback = null
                 }
                 Player(service)
+                query?.let { PlaySearch(service, it) { query = null } }
             }
         }
     }
+}
+
+// Anyone can send an activity intent. Only the verified car session can play without a tap.
+@Composable
+private fun PlaySearch(service: PlayerService, query: String, dismiss: () -> Unit) {
+    var choice by remember(query) { mutableStateOf<CarCatalog.Choice?>(null) }
+    var loading by remember(query) { mutableStateOf(true) }
+    LaunchedEffect(query, service, service.playlistRevision, service.queue) {
+        loading = true
+        choice = try {
+            service.libraryRequest { CarCatalog(service.queue, lists()).search(query) }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
+        loading = false
+    }
+    val match = choice
+    AlertDialog(dismiss, title = { Text(stringResource(R.string.search)) },
+        text = {
+            if (loading) LinearProgressIndicator()
+            else Text(match?.let { it.tracks[it.index].label() } ?: stringResource(R.string.no_results))
+        },
+        dismissButton = { TextButton(dismiss) { Text(stringResource(R.string.cancel)) } },
+        confirmButton = {
+            if (match != null && !loading) Button({
+                dismiss()
+                if (match.queued) service.select(match.tracks, match.index)
+                else service.chooseTracks(match.tracks, match.index)
+            }) { Text(stringResource(R.string.play)) }
+        })
 }
 
 internal fun Modifier.description(text: String) = semantics { contentDescription = text }
@@ -110,33 +150,47 @@ internal fun Modifier.description(text: String) = semantics { contentDescription
 private val display = Color(0xff06090a)
 private val mint = Color(0xff62d2c1)
 
+internal fun refreshDelay(focused: Boolean, deck: Boolean, spectrum: Boolean) =
+    if (!focused) 1000L else if (deck || spectrum) 100L else 200L
+
 @Composable
 private fun Player(service: PlayerService) {
     var library by rememberSaveable { mutableStateOf<LibraryPage?>(null) }
     var deck by rememberSaveable { mutableStateOf(false) }
     var equalizer by rememberSaveable { mutableStateOf(false) }
+    var showSpectrum by rememberSaveable { mutableStateOf(false) }
+    var artworkColors by rememberSaveable { mutableStateOf(true) }
     val opaque = highContrast()
     val dark = deck || isSystemInDarkTheme()
+    val palette = palette(if (opaque || !artworkColors) null else service.tags?.cover)
+    val accent = palette?.let { Color((if (dark) it.dark else it.light).toInt()) }
     val colors = if (dark) darkColorScheme(
-        primary = mint, onPrimary = Color(0xff06211d), background = Color(0xff10151b),
+        primary = accent ?: mint, onPrimary = Color(0xff06211d), background = Color(0xff10151b),
         surface = Color(0xff15191c), onBackground = if (deck) Color(0xffe3f5f1) else Color(0xfff1f4f5), onSurface = Color(0xffe3f5f1),
-    ) else lightColorScheme(primary = Color(0xff00695e), background = Color(0xfff3f5f6))
+    ) else lightColorScheme(primary = accent ?: Color(0xff00695e), background = Color(0xfff3f5f6))
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
         if (it.isNotEmpty()) service.choose(it)
     }
     val open = { picker.launch(arrayOf("audio/*")) }
     val focused = LocalWindowInfo.current.isWindowFocused
-    val interval = if (!focused) 1000L else if (deck) 100L else 200L
+    val motion = ValueAnimator.areAnimatorsEnabled()
+    val analyzing = showSpectrum && motion && focused && !equalizer && library == null
+    val interval = refreshDelay(focused, deck, analyzing)
     // Without focus the player may still be visible in split screen.
-    LifecycleStartEffect(service, interval) {
+    LifecycleStartEffect(service, interval, analyzing) {
+        service.analyzing = analyzing
         service.refreshMs = interval
-        onStopOrDispose { service.refreshMs = 0 }
+        onStopOrDispose {
+            service.analyzing = false
+            service.refreshMs = 0
+        }
     }
     BackHandler(enabled = deck || equalizer) { if (equalizer) equalizer = false else deck = false }
     MaterialTheme(colorScheme = colors) {
         Surface(color = colors.background, contentColor = colors.onBackground) {
             Column(
-                Modifier.fillMaxSize().tint(service.tags?.cover, dark, opaque).safeDrawingPadding().padding(horizontal = 16.dp),
+                Modifier.fillMaxSize().tint(palette?.let { Color(it.tint.toInt()) } ?: mint, dark, opaque)
+                    .safeDrawingPadding().padding(horizontal = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).glass(dark, opaque)
@@ -155,8 +209,17 @@ private fun Player(service: PlayerService) {
                         }
                     }
                     TextButton(onClick = open) { Text(stringResource(R.string.open)) }
+                    val current = service.current
+                    val star = playlistStar(service, listOfNotNull(current))
+                    if (current != null) star(0)
                     TextButton(onClick = { deck = !deck }) { Text(stringResource(if (deck) R.string.full_mode else R.string.deck_mode)) }
                     TextButton(onClick = { equalizer = !equalizer }) { Text(stringResource(if (equalizer) R.string.back else R.string.eq)) }
+                    if (motion) TextButton(onClick = { showSpectrum = !showSpectrum }) {
+                        Text(stringResource(if (showSpectrum) R.string.hide_spectrum else R.string.show_spectrum))
+                    }
+                    if (!opaque) TextButton(onClick = { artworkColors = !artworkColors }) {
+                        Text(stringResource(if (artworkColors) R.string.fixed_colors else R.string.artwork_colors))
+                    }
                     LanguageMenu()
                 }
                 library?.let { LibraryScreen(service, it) { library = null } }
@@ -191,16 +254,17 @@ private fun Player(service: PlayerService) {
                                         Cover(tags, Modifier.size(side))
                                         Spacer(Modifier.width(20.dp))
                                     }
-                                    Info(tags, service, deck, Modifier.weight(1f))
+                                    Info(tags, service, deck, analyzing, Modifier.weight(1f))
                                 }
                             } else {
-                                val side = minOf(maxWidth, maxHeight - if (deck) 202.dp else 132.dp, 420.dp)
+                                val side = minOf(maxWidth, maxHeight - (if (deck) 202.dp else 132.dp)
+                                    - (if (analyzing) 52.dp else 0.dp), 420.dp)
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     if (side >= 104.dp) {
                                         Cover(tags, Modifier.size(side))
                                         Spacer(Modifier.height(12.dp))
                                     }
-                                    Info(tags, service, deck, Modifier.fillMaxWidth())
+                                    Info(tags, service, deck, analyzing, Modifier.fillMaxWidth())
                                 }
                             }
                         }
@@ -248,7 +312,7 @@ private fun Cover(tags: Tags, modifier: Modifier) {
 }
 
 @Composable
-private fun Info(tags: Tags, service: PlayerService, deck: Boolean, modifier: Modifier) {
+private fun Info(tags: Tags, service: PlayerService, deck: Boolean, analyzing: Boolean, modifier: Modifier) {
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Marquee(tags.title, 22, FontWeight.Bold)
         val secondary = if (deck) Color(0xff9db3ae) else MaterialTheme.colorScheme.onSurfaceVariant
@@ -258,6 +322,17 @@ private fun Info(tags: Tags, service: PlayerService, deck: Boolean, modifier: Mo
         }
         if (tags.details.isNotBlank()) Text(tags.details, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
         if (deck) Readout(service)
+        if (analyzing) {
+            val accent = MaterialTheme.colorScheme.primary
+            Canvas(Modifier.fillMaxWidth().height(48.dp)) {
+                val levels = service.spectrum
+                val cell = size.width / levels.size.coerceAtLeast(1)
+                levels.forEachIndexed { index, value ->
+                    val h = maxOf(1f, size.height * value)
+                    drawRect(accent, Offset(index * cell, size.height - h), Size(cell * .72f, h))
+                }
+            }
+        }
     }
 }
 
@@ -304,6 +379,7 @@ private fun mono(): FontFamily {
 @Composable
 private fun Readout(service: PlayerService) {
     val status = service.status ?: return
+    val accent = MaterialTheme.colorScheme.primary
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(clock(status.positionSeconds), fontSize = 36.sp, fontFamily = mono())
         Spacer(Modifier.width(20.dp))
@@ -312,7 +388,7 @@ private fun Readout(service: PlayerService) {
                 val level = (1 + 20 * log10(value) / 48).coerceIn(0f, 1f)
                 val cell = size.width / 18
                 for (i in 0 until 18) drawRect(
-                    if (i >= level * 18) Color(0xff1b2625) else if (i >= 16) Color(0xffefb354) else mint,
+                    if (i >= level * 18) Color(0xff1b2625) else if (i >= 16) Color(0xffefb354) else accent,
                     Offset(cell * i, row * size.height / 2), Size(cell * .72f, size.height * .36f)
                 )
             }

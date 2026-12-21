@@ -119,4 +119,26 @@
     <string name="queued">В очереди</string>
     <string name="previous_page">Предыдущая страница</string>
     <string name="next_page">Следующая страница</string>
+    <string name="add_to_playlist">Добавить в плейлист</string>
+    <string name="already_added">Уже добавлено</string>
+    <string name="add_again">Добавить ещё раз</string>
+    <string name="added_to">Добавлено в %1$s</string>
+    <string name="undo">Отменить действие</string>
+    <string name="new_playlist">Новый плейлист</string>
+    <string name="create_add">Создать и добавить</string>
+    <string name="queue">Очередь</string>
+    <string name="show_spectrum">Показать спектр</string>
+    <string name="hide_spectrum">Скрыть спектр</string>
+    <string name="mpd_hint">Введите частный IPv4-адрес и порт сервера MPD без пароля в доверенной локальной сети.</string>
+    <string name="webdav_hint">Введите HTTPS-адрес музыкальной папки WebDAV. Файлы доступны только для чтения.</string>
+    <string name="server_playlists">Плейлисты на сервере</string>
+    <string name="save_to_server">Сохранить на сервере</string>
+    <string name="check_server">Перед повторной попыткой проверьте результат на сервере.</string>
+    <string name="plex_save_error">Не удалось сохранить данные входа в Plex. Подключение только на этот сеанс.</string>
+    <string name="remember_plex">Запомнить вход в Plex на этом устройстве</string>
+    <string name="restore_plex">Использовать сохранённый вход в Plex</string>
+    <string name="disconnect_server">Отключить сервер</string>
+    <string name="no_saved_plex">Вход в Plex не сохранён.</string>
+    <string name="fixed_colors">Постоянные цвета</string>
+    <string name="artwork_colors">Цвета обложки</string>
 </resources>

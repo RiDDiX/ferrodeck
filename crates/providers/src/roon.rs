@@ -1,22 +1,13 @@
 //! Direct LAN connection to an explicitly selected Roon installation.
-use super::{Transport, Zone};
+use super::{Transport, Zone, lan_endpoint as endpoint};
 use roon_api::{ControlAction, Core, PlayState, RoonClientBuilder, RoonEvent};
-use std::{cell::RefCell, net::SocketAddrV4, time::Duration};
+use std::{cell::RefCell, time::Duration};
 use tokio::{runtime::Runtime, sync::broadcast::Receiver, time::timeout};
 
 pub struct Roon {
     core: RefCell<Core>,
     events: RefCell<Receiver<RoonEvent>>,
     runtime: Runtime,
-}
-
-fn endpoint(server: &str) -> Result<SocketAddrV4, String> {
-    server
-        .trim()
-        .parse::<SocketAddrV4>()
-        .ok()
-        .filter(|s| s.port() != 0 && (s.ip().is_private() || s.ip().is_loopback()))
-        .ok_or_else(|| "Enter a private IPv4 address and port.".into())
 }
 
 impl Roon {

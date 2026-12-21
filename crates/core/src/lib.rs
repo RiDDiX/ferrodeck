@@ -1,5 +1,7 @@
 //! Playback order for direct sources. The underlying list stays unchanged.
 pub mod i18n;
+mod palette;
+pub use palette::cover_palette;
 
 #[derive(Default)]
 pub struct Queue {

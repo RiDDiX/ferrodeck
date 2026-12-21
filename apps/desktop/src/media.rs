@@ -56,26 +56,24 @@ pub fn local(path: &Path) -> Entry {
     entry
 }
 
-pub fn tint(image: &RgbaImage) -> Color {
-    let mut sum = [0u32; 3];
-    let mut count = 0;
-    for y in (0..image.height()).step_by(image.height().div_ceil(32).max(1) as usize) {
-        for x in (0..image.width()).step_by(image.width().div_ceil(32).max(1) as usize) {
+fn palette(image: &RgbaImage) -> [Color; 3] {
+    let samples = |side: u32| (0..side).step_by(side.div_ceil(32).max(1) as usize);
+    let pixels = samples(image.height()).flat_map(|y| {
+        samples(image.width()).map(move |x| {
             let [r, g, b, a] = image.get_pixel(x, y).0;
-            if a < 128 || r.max(g).max(b) - r.min(g).min(b) < 20 {
-                continue;
-            }
-            for (s, v) in sum.iter_mut().zip([r, g, b]) {
-                *s += u32::from(v);
-            }
-            count += 1;
-        }
+            u32::from_be_bytes([a, r, g, b])
+        })
+    });
+    ferrodeck_core::cover_palette(pixels)
+        .unwrap_or_default()
+        .map(Color::from_argb_encoded)
+}
+
+impl NowPlaying {
+    pub fn set_artwork(&mut self, image: RgbaImage) {
+        [self.tint, self.light_accent, self.dark_accent] = palette(&image);
+        self.cover = artwork(image);
     }
-    if count == 0 {
-        return Color::default();
-    }
-    let [r, g, b] = sum.map(|v| (v / count) as u8);
-    Color::from_rgb_u8(r, g, b)
 }
 
 fn stem(path: &Path) -> String {
@@ -209,16 +207,19 @@ impl Metadata {
         if let Some(bitrate) = self.bitrate_kbps {
             format.push(format!("{bitrate} kbps"));
         }
-        NowPlaying {
+        let mut view = NowPlaying {
             title: self.title.into(),
             artist: self.artist.into(),
             album: self.album.into(),
             format: format.join(" / ").into(),
             tags: self.tags.into(),
             source: source.into(),
-            tint: self.art.as_ref().map(tint).unwrap_or_default(),
-            cover: self.art.map(artwork).unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some(image) = self.art {
+            view.set_artwork(image);
         }
+        view
     }
 }
 
@@ -237,9 +238,9 @@ mod tests {
     fn tint_ignores_neutral_and_transparent_pixels() {
         let mut pixels = RgbaImage::from_pixel(32, 32, image::Rgba([90, 90, 90, 255]));
         pixels.put_pixel(1, 1, image::Rgba([200, 0, 0, 0]));
-        assert_eq!(tint(&pixels), Color::default());
+        assert_eq!(palette(&pixels), [Color::default(); 3]);
         pixels.put_pixel(2, 2, image::Rgba([80, 120, 240, 255]));
-        assert_eq!(tint(&pixels), Color::from_rgb_u8(80, 120, 240));
+        assert_eq!(palette(&pixels)[0], Color::from_rgb_u8(80, 120, 240));
     }
 
     #[test]

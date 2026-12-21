@@ -1,18 +1,44 @@
-use crate::{CollectionAction, CollectionState, PlayerWindow, i18n::tr};
+use crate::{
+    CollectionAction, CollectionState, PlayerWindow,
+    i18n::tr,
+    media,
+    playback::{Catalog, Command},
+};
 use ferrodeck_cache::{Cache, PRESETS_MB};
 use ferrodeck_playlists::{Format, Library, MAX_BYTES, Track};
+use ferrodeck_providers::Session;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{
-    cell::RefCell,
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc::Sender},
+    thread,
 };
 
 const MB: u64 = 1_000_000;
 
 fn model(items: impl Iterator<Item = SharedString>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(items.collect::<Vec<_>>()))
+}
+
+fn caption(track: &Track) -> SharedString {
+    let title = if !track.title.is_empty() {
+        &track.title
+    } else if !track.path.is_empty() {
+        Path::new(&track.path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&track.path)
+    } else {
+        &track.id
+    };
+    [title, &track.artist, &track.album]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ·  ")
+        .into()
 }
 
 fn display(ui: &PlayerWindow, library: &Library, index: i32) {
@@ -31,24 +57,7 @@ fn display(ui: &PlayerWindow, library: &Library, index: i32) {
             "Local".into()
         }
     })));
-    state.set_tracks(model(tracks.iter().map(|track| {
-        let title = if !track.title.is_empty() {
-            &track.title
-        } else if !track.path.is_empty() {
-            Path::new(&track.path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&track.path)
-        } else {
-            &track.id
-        };
-        [title, &track.artist, &track.album]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("  ·  ")
-            .into()
-    })));
+    state.set_tracks(model(tracks.iter().map(caption)));
 }
 
 fn import(library: &mut Library, path: &Path) -> io::Result<usize> {
@@ -101,12 +110,213 @@ fn export(ui: &PlayerWindow, library: &Library, index: usize, json: bool) -> io:
     Ok(true)
 }
 
+pub fn load_server(
+    ui: slint::Weak<PlayerWindow>,
+    tx: Arc<Sender<Command>>,
+    session: Option<Session>,
+    track: Track,
+    request: i32,
+) {
+    thread::spawn(move || {
+        let result = session
+            .ok_or_else(|| "This action is unavailable.".to_string())
+            .and_then(|s| s.server_playlists());
+        let _ = ui.upgrade_in_event_loop(move |ui| {
+            let state = ui.global::<CollectionState>();
+            if !state.get_picking() || state.get_request() != request {
+                return;
+            }
+            state.set_loading(false);
+            let lists = match result {
+                Ok(lists) => lists,
+                Err(error) => {
+                    state.set_save_error(error.into());
+                    return;
+                }
+            };
+            state.set_server_names(model(lists.iter().map(|list| list.name.as_str().into())));
+            let weak = ui.as_weak();
+            state.on_save_server(move |i, name| {
+                let Some(ui) = weak.upgrade() else { return };
+                let state = ui.global::<CollectionState>();
+                if !state.get_picking()
+                    || state.get_request() != request
+                    || state.get_saving()
+                    || !state.get_server_added().is_empty()
+                    || !state.get_save_error().is_empty()
+                {
+                    return;
+                }
+                let target = if i < 0 {
+                    None
+                } else {
+                    let Some(list) = lists.get(i as usize) else {
+                        return;
+                    };
+                    Some(list.clone())
+                };
+                state.set_saving(true);
+                let _ = tx.send(Command::ServerSave(
+                    track.provider.clone(),
+                    track.id.clone(),
+                    target,
+                    name.into(),
+                ));
+            });
+        });
+    });
+}
+
+fn bind_picker(
+    ui: &PlayerWindow,
+    library: Arc<Mutex<Library>>,
+    catalog: Arc<Catalog>,
+    tx: Arc<Sender<Command>>,
+) {
+    let state = ui.global::<CollectionState>();
+    let picked = Arc::new(Mutex::new(Track::default()));
+    state.on_refresh_saved({
+        let weak = ui.as_weak();
+        let library = library.clone();
+        let catalog = catalog.clone();
+        move |playing_only| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(library) = library.try_lock() else {
+                return;
+            };
+            let state = ui.global::<CollectionState>();
+            let playing = catalog.playing.lock().unwrap();
+            state.set_playing_saved(
+                playing
+                    .as_ref()
+                    .is_some_and(|track| library.lists().iter().any(|list| list.includes(track))),
+            );
+            if !playing_only {
+                let saved = library.membership(&catalog.rows.lock().unwrap());
+                state.set_saved(ModelRc::new(VecModel::from(saved)));
+            }
+        }
+    });
+    state.on_pick({
+        let weak = ui.as_weak();
+        let library = library.clone();
+        let picked = picked.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let state = ui.global::<CollectionState>();
+            if state.get_picking() {
+                return;
+            }
+            let Some(track) = catalog.track(index) else {
+                ui.set_message("Track unavailable.".into());
+                return;
+            };
+            let included: Vec<_> = library
+                .lock()
+                .unwrap()
+                .lists()
+                .iter()
+                .map(|list| list.includes(&track))
+                .collect();
+            state.set_included(ModelRc::new(VecModel::from(included)));
+            state.set_song(caption(&track));
+            state.set_added(-1);
+            state.set_service(
+                ferrodeck_providers::playlist_service(&track.provider, &track.id).into(),
+            );
+            state.set_server_added(Default::default());
+            state.set_loading(false);
+            state.set_request(state.get_request().wrapping_add(1));
+            state.set_save_error(Default::default());
+            *picked.lock().unwrap() = track;
+            state.set_picking(true);
+        }
+    });
+    state.on_dismiss_picker({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let state = ui.global::<CollectionState>();
+            if !state.get_saving() {
+                state.set_picking(false);
+                state.set_server_names(Default::default());
+                state.on_save_server(|_, _| {});
+            }
+        }
+    });
+    state.on_load_server({
+        let weak = ui.as_weak();
+        let picked = picked.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let state = ui.global::<CollectionState>();
+            if !state.get_picking() || state.get_saving() || state.get_loading() {
+                return;
+            }
+            state.set_loading(true);
+            let _ = tx.send(Command::ServerLists(
+                picked.lock().unwrap().clone(),
+                state.get_request(),
+            ));
+        }
+    });
+    let weak = ui.as_weak();
+    state.on_save(move |index, name| {
+        let Some(ui) = weak.upgrade() else { return };
+        let state = ui.global::<CollectionState>();
+        if !state.get_picking() || state.get_saving() {
+            return;
+        }
+        state.set_saving(true);
+        state.set_save_error(Default::default());
+        let added = state.get_added();
+        let created = state.get_created();
+        let weak = weak.clone();
+        let picked = picked.clone();
+        let library = library.clone();
+        thread::spawn(move || {
+            let result = {
+                let mut track = picked.lock().unwrap();
+                if added < 0 {
+                    *track = media::tagged(std::mem::take(&mut *track));
+                }
+                let mut lists = library.lock().unwrap();
+                if added >= 0 {
+                    lists.undo_add(added as usize, &track, created).map(|_| -1)
+                } else if index < 0 {
+                    lists
+                        .create_with_track(&name, track.clone())
+                        .map(|i| i as i32)
+                } else {
+                    lists.add(index as usize, track.clone()).map(|_| index)
+                }
+            };
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                let state = ui.global::<CollectionState>();
+                state.set_saving(false);
+                match result {
+                    Ok(i) => {
+                        display(&ui, &library.lock().unwrap(), state.get_selected());
+                        state.set_created(index < 0);
+                        state.set_added(i);
+                        if i < 0 {
+                            state.set_picking(false);
+                        }
+                    }
+                    Err(error) => state.set_save_error(error.to_string().into()),
+                }
+                state.invoke_refresh_saved(false);
+            });
+        });
+    });
+}
+
 pub fn bind(
     ui: &PlayerWindow,
     path: PathBuf,
     cache: Cache,
-    catalog: impl Fn(usize) -> Option<Track> + 'static,
-    play: impl Fn(&str, &[Track], usize) + 'static,
+    catalog: Arc<Catalog>,
+    tx: Arc<Sender<Command>>,
 ) {
     bind_cache(ui, cache);
     let state = ui.global::<CollectionState>();
@@ -114,18 +324,25 @@ pub fn bind(
         Ok(library) => library,
         Err(error) => {
             state.set_error(error.to_string().into());
+            let weak = ui.as_weak();
+            state.on_pick(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_message("Playlists unavailable.".into());
+                }
+            });
             return;
         }
     };
     display(ui, &library, -1);
-    let library = RefCell::new(library);
+    let library = Arc::new(Mutex::new(library));
+    bind_picker(ui, library.clone(), catalog.clone(), tx.clone());
     let weak = ui.as_weak();
     state.on_edit(move |action, i, to, name| {
         use CollectionAction::*;
         let Some(ui) = weak.upgrade() else {
             return false;
         };
-        let Ok(mut library) = library.try_borrow_mut() else {
+        let Ok(mut library) = library.try_lock() else {
             return false;
         };
         let selected = ui.global::<CollectionState>().get_selected();
@@ -142,9 +359,10 @@ pub fn bind(
                     next = -1;
                 }
                 Add => {
-                    let track =
-                        catalog(pos).ok_or_else(|| io::Error::other("Track unavailable."))?;
-                    library.add(index, track)?;
+                    let track = catalog
+                        .track(i)
+                        .ok_or_else(|| io::Error::other("Track unavailable."))?;
+                    library.add(index, media::tagged(track))?;
                 }
                 Remove => library.remove(index, pos)?,
                 Reorder if selected < 0 => library.move_list(pos, to as usize)?,
@@ -153,7 +371,11 @@ pub fn bind(
                     if let Some(list) = library.lists().get(index)
                         && pos < list.tracks.len()
                     {
-                        play(&list.name, &list.tracks, pos);
+                        let _ = tx.send(Command::Playlist(
+                            list.name.clone(),
+                            list.tracks.clone(),
+                            pos,
+                        ));
                     }
                     return Ok(true);
                 }
@@ -172,7 +394,12 @@ pub fn bind(
             display(&ui, &library, next);
             Ok(true)
         };
-        apply().unwrap_or_else(|error| {
+        let result = apply();
+        drop(library);
+        if matches!(action, Add | Remove | DeleteList | ImportFile) {
+            ui.global::<CollectionState>().invoke_refresh_saved(false);
+        }
+        result.unwrap_or_else(|error| {
             ui.set_message(
                 format!("{} · {}", tr(&ui, "Playlist"), tr(&ui, &error.to_string())).into(),
             );

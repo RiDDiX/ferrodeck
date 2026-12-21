@@ -5,9 +5,11 @@ import org.junit.Test
 
 class PlayerTest {
     @Test
-    fun coverTintSkipsTransparentAndNeutralSamples() {
-        assertEquals(0xff62d2c1.toInt(), coverColor(intArrayOf(0x00123456, 0xff878788.toInt())))
-        assertEquals(0xff506478.toInt(), coverColor(intArrayOf(0x00123456, 0xff506478.toInt())))
+    fun spectrumOnlyAcceleratesTheFocusedPlayer() {
+        assertEquals(1000L, refreshDelay(false, true, true))
+        assertEquals(100L, refreshDelay(true, false, true))
+        assertEquals(100L, refreshDelay(true, true, false))
+        assertEquals(200L, refreshDelay(true, false, false))
     }
 
     @Test

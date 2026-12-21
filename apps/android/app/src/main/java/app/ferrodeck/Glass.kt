@@ -16,33 +16,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.scale
+import uniffi.ferrodeck_ffi.coverPalette
 
-internal fun coverColor(pixels: IntArray): Int {
-    var red = 0
-    var green = 0
-    var blue = 0
-    var count = 0
-    for (pixel in pixels) {
-        val r = pixel ushr 16 and 255
-        val g = pixel ushr 8 and 255
-        val b = pixel and 255
-        if (pixel ushr 24 < 128 || maxOf(r, g, b) - minOf(r, g, b) < 20) continue
-        red += r
-        green += g
-        blue += b
-        count++
+@Composable
+internal fun palette(cover: Bitmap?) = remember(cover) {
+    cover?.let {
+        val pixels = IntArray(32 * 32)
+        it.scale(32, 32, false).getPixels(pixels, 0, 32, 0, 0, 32, 32)
+        coverPalette(pixels.map { pixel -> pixel.toUInt() })
     }
-    if (count == 0) return 0xff62d2c1.toInt()
-    return 0xff000000.toInt() or (red / count shl 16) or (green / count shl 8) or (blue / count)
 }
 
 @Composable
-internal fun Modifier.tint(cover: Bitmap?, dark: Boolean, opaque: Boolean): Modifier {
+internal fun Modifier.tint(shade: Color, dark: Boolean, opaque: Boolean): Modifier {
     if (opaque) return this
-    val gradient = remember(cover, dark) {
-        val pixels = IntArray(32 * 32)
-        cover?.scale(32, 32, false)?.getPixels(pixels, 0, 32, 0, 0, 32, 32)
-        val tint = Color(coverColor(pixels)).copy(alpha = if (dark) .14f else .07f)
+    val gradient = remember(shade, dark) {
+        val tint = shade.copy(alpha = if (dark) .24f else .12f)
         Brush.linearGradient(listOf(tint, Color.Transparent))
     }
     return background(gradient)

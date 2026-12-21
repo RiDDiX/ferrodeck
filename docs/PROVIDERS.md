@@ -4,22 +4,40 @@ Provider terms as of December 16, 2026
 
 ## Available in the desktop player
 
-Under **Sources**, you can connect one account per library service and a separate remote control. Credentials stay in memory. Sign in again after restarting. Local server tests covered Navidrome 0.65.0 with cached playback and seeking while the server was stopped, Jellyfin 12.4.0 with Quick Connect, cover art and FLAC, and Audiobookshelf 2.39.0 with M4B, chapter navigation and resume after signing in again. An isolated Plex Media Server 1.43.6 test covered two music libraries, artists, albums, search and FLAC streaming. It used a local connection without Plex account sign-in. An isolated Music Assistant 2.11.1 server with two demo players covered transport, volume, track search across two pages, playback and adding tracks to a group queue. The OpenSubsonic adapter streamed FLAC from Navidrome 0.65.0 using both sign-in methods. Other protocols were tested with simulated responses. Tests with personal accounts and physical devices are still pending. The mobile apps use the same Rust adapters through UniFFI.
+Under **Sources**, connect several library accounts and use one remote control at a time. When the same service has several connections, the host and a short account fingerprint distinguish them. One Plex account can supply multiple servers. Desktop sign-ins last for the session, except for [remembered Plex devices](#remembering-plex).
+
+Local server tests covered Navidrome 0.65.0 with cached playback and seeking while the server was stopped, Jellyfin 12.4.0 with Quick Connect, cover art and FLAC, and Audiobookshelf 2.39.0 with M4B, chapter navigation and resume after signing in again. An isolated Plex Media Server 1.43.6 test covered two music libraries, artists, albums, search and FLAC streaming. It used a local connection without Plex account sign-in. An isolated Music Assistant 2.11.1 server with two demo players covered transport, volume, track search across two pages, playback and adding tracks to a group queue. The OpenSubsonic adapter streamed FLAC from Navidrome 0.65.0 using both sign-in methods. A local MPD 0.24.4 instance with a null output and software mixer covered play, pause, next, metadata and volume. A read-only rclone WebDAV server covered nested folders, saved tracks and byte-range seeks. Other protocols were tested with simulated responses. Tests with personal accounts and physical devices are still pending. The mobile apps use the same Rust adapters through UniFFI.
 
 | Service | Sign-in and current capabilities |
 |---|---|
 | Jellyfin | Enter the HTTPS address and confirm the Quick Connect code in an app where you are signed in. Load tracks, cover art and original files through the session. |
-| Plex | Request a device PIN and confirm it at plex.tv/link in the system browser. FerroDeck lists music libraries from reachable servers you own. Each needs a verified direct HTTPS connection through an IPv4 `plex.direct` address. Shared servers and relay connections are excluded. Device keys and tokens are temporary. Reconnect on expiry. |
+| Plex | Request a device PIN and confirm it at plex.tv/link in the system browser. FerroDeck lists music libraries from reachable servers you own. Each needs a verified direct HTTPS connection through an IPv4 `plex.direct` address. Shared servers and relay connections are excluded. The registered device can renew its authorization. |
 | Navidrome | Enter your own OpenSubsonic API key. |
 | OpenSubsonic | The server must advertise [formPost v1](https://opensubsonic.github.io/docs/extensions/formpost/). Enter a username and password, or leave the username blank and enter an [API key](https://opensubsonic.github.io/docs/extensions/apikeyauth/) if the server advertises that extension. |
 | Airsonic | Use your server account. The adapter generates a new salt for each Subsonic request. |
 | Emby | Sign in to your server with your username and password. Subsequent requests use the session token. |
 | Audiobookshelf | Use a server account with download permission. Supports single-file items from each accessible book library. Fetch chapters and listening position through `GET /api/items/{id}?expanded=1&include=progress` and sync progress in seconds through `PATCH /api/me/progress/{id}`. |
+| WebDAV | Enter a direct HTTPS folder address, username and password. Read-only [WebDAV](https://www.rfc-editor.org/rfc/rfc4918.html) listing and streaming with HTTP Basic authentication. |
+| MPD | Enter a private IPv4 address and port such as `192.168.1.10:6600`. Use a trusted LAN and a server that accepts [MPD commands](https://mpd.readthedocs.io/en/stable/protocol.html) without a password. The connection is unencrypted. Supports transport, metadata and volume where available. |
 | Volumio | REST at the device address. Use unencrypted HTTP only on a trusted local network with a private IPv4 address. |
 | Roon Server | Enter a private IPv4 address and port. Approve the extension in Roon and choose a zone. The adapter checks zone state after each action. An unchanged display or delayed response may leave the action unconfirmed. |
 | Music Assistant | [Connect directly](#music-assistant) with a profile token. Search tracks, add them to a player’s queue and control playback and volume. |
 | Apple Music, Deezer, TIDAL | Open the provider’s website externally. Sign-in and playback take place there. The player has no session of its own. |
 | Spotify | Disabled in the overview with an explanation. The optional Connect adapter is off in the default build. |
+
+### Remembering Plex
+
+**Remember Plex on this device** saves the registered device identifier and its private key after successful linking. Desktop uses macOS Keychain, Windows Credential Manager or Linux Secret Service. Portable Windows builds keep the sign-in in memory. Mobile uses the iOS Keychain or Android Keystore-protected storage. No credential is stored with downloaded music or exported playlists.
+
+Desktop retrieves the credential in the background and requests fresh authorization from [Plex](https://developer.plex.tv/pms/). If the store is locked or the network is down, unlock or reconnect and choose **Retry saved sign-in**. A failed restore leaves the key intact. After revocation, choose **Forget saved sign-in** and request another code. Disconnecting Plex on desktop also removes the saved sign-in. On mobile choose **Use saved Plex sign-in** to reconnect. Disconnecting one server leaves stored keys intact. The disconnect-all action deletes them.
+
+On macOS, keep the bundle ID `app.ferrodeck.desktop` and set `FERRODECK_MACOS_SIGN_IDENTITY` to the same installed signing identity when running `scripts/macos.sh` for successive builds. Default packages are ad hoc signed. A changed [code signing identity](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) can trigger another Keychain access prompt. Test by replacing the installed app with a newer signed build, then reopening an existing Plex playlist.
+
+New Plex playlist entries use the verified server machine identifier and metadata rating key. The player resolves the current audio part at playback. Older file-part references require the original server address and part. If a library was rebuilt or the source identifier changed, add the track again from its current library.
+
+### Server playlists
+
+The star opens local mixed-source playlists first. Choose **Server playlists** to fetch destinations from the track’s own server. Plex supports ordinary audio playlists with numeric metadata IDs. Smart playlists are excluded. Jellyfin creates private audio playlists. Emby and the Subsonic family (Navidrome, Airsonic and OpenSubsonic) use their respective create and append operations. Available ownership and read-only flags filter results, and the server decides whether the account can write. Server saves may append duplicates. After an interrupted request, check the server before trying again.
 
 ### Browsing and search
 
@@ -32,6 +50,7 @@ Choose **Tracks** for playable results, **Artists** for artists whose albums you
 | Jellyfin and Emby | **Artists** searches album artists, so guest performers may be absent. **Albums** searches music albums. **Tracks** also expands matching artists and albums into playable tracks and removes duplicate matches within the library. |
 | Plex | Each music section appears separately, with the server name when several servers are online. **Artists** and **Albums** search names in the selected category. **Tracks** matches track, artist and album titles. |
 | Navidrome, OpenSubsonic and Airsonic | Search requests only the chosen result type from Subsonic `search3` in the selected music folder. Matching depends on the server index. Opening an artist uses `getArtist`, which can include albums from other folders of the same account. Airsonic uses its directory tree for the full track list. The OpenSubsonic adapter uses an empty search to list all tracks and artists, which requires server support. |
+| WebDAV | **Tracks** searches file and folder names within the selected tree. Listings use `PROPFIND` with depth 1, up to 2 MiB per directory. The player follows direct children only and skips unsupported names, including paths over 768 UTF-8 bytes and names containing a percent sign. Saved references use relative paths, so renaming a file requires adding it again. |
 | Audiobookshelf | Choose a book library. FerroDeck checks each page of book metadata for matching titles, authors or series. A rare match can take longer to find in a large collection. |
 
 The browser requests up to 200 items per page from paginated endpoints. It can search three servers at once and shows results as they arrive. A library with few matches yields after four pages. **Load more** continues from there. A failed page can be retried without losing earlier results. If one server does not respond, the other libraries still return their results, and **Load more** retries that server. The desktop count shows how many items are loaded and adds a plus sign when more pages are available.
@@ -80,6 +99,8 @@ Each cell uses the sign-in method in its row unless it specifies a variant. **D*
 | Navidrome | D | D | D | D | D | OpenSubsonic with a personal API key, or Subsonic with token and salt |
 | OpenSubsonic | D | D | D | D | D | Discover extensions before sending credentials. Use form POST with token and salt or a supported API key |
 | Airsonic | D | D | D | D | D | Subsonic with token and salt. Verify OpenSubsonic extensions before use |
+| WebDAV | D | D | D | D | D | HTTPS Basic authentication, directory listing and range reads |
+| MPD | R | R | R | R | R | Password-free private IPv4 endpoint on a trusted LAN |
 | Volumio | R | R | R | R | R | Device address, local REST and Socket.IO interfaces. Access depends on installation and proxy |
 | Roon Server | R | R | R | R | R | Enable the extension on the server, authorization token per Core, pairing and zone selection |
 | Music Assistant | R (D*) | R (D*) | R (D*) | R (D*) | R (D*) | Server login or long-lived token, HTTP or WebSocket API. A dedicated Sendspin receiver needs separate evaluation |

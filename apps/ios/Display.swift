@@ -20,6 +20,12 @@ enum Display {
         return Int(ceil(min(1, max(0, 1 + 20 * log10(peak) / 48)) * 20))
     }
 
+    static func carRows(page: Int, count: Int, limit: Int) -> Range<Int> {
+        let size = max(1, min(48, limit - 2))
+        let start = min(page * size, count)
+        return start..<min(count, start + size)
+    }
+
     // Whole physical pixels keep text edges sharp.
     static func step(scale: CGFloat) -> CGFloat { ceil(scale) / scale }
     static func interval(scale: CGFloat) -> Duration {

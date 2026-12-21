@@ -66,7 +66,7 @@ export component DeckDisplay inherits Rectangle {
                     x: parent.width - (root.large ? 20 : 14) * 6px + i * 6px;
                     width: 4px;
                     background: (row == 0 ? root.left : root.right) * (root.large ? 20 : 14) > i
-                        ? (i >= (root.large ? 18 : 12) ? #f0b94f : #62d2c1) : Theme.segment;
+                        ? (i >= (root.large ? 18 : 12) ? #f0b94f : Theme.dark-accent) : Theme.segment;
                 }
             }
         }

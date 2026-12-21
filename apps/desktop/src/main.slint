@@ -1,8 +1,9 @@
 export { I18n } from "i18n.slint";
 import { I18n } from "i18n.slint";
-import { Collections } from "collections.slint";
+import { Collections, CollectionState, PlaylistPicker } from "collections.slint";
 export { CollectionState, CollectionAction } from "collections.slint";
 export { RemotePanel, RemoteAction, RemoteRow, ZoneView } from "remote.slint";
+export { PlexLogin } from "sources.slint";
 export { LibraryPanel, LibraryTab, LibraryRow } from "library.slint";
 export { TextDirection } from "marquee.slint";
 import "../fonts/B612Mono-Regular.ttf";
@@ -36,6 +37,15 @@ export component PlayerWindow inherits Window {
     in property <string> remaining;
     in property <float> left;
     in property <float> right;
+    in property <[float]> spectrum;
+    private property <bool> show-spectrum;
+    private property <bool> analyzing: show-spectrum && !deck && page == 0 && visible-window && message == "" && !CollectionState.picking;
+    callback spectrum-changed(bool);
+    changed analyzing => { spectrum-changed(analyzing); }
+    changed track => {
+        Theme.light-accent = track.light-accent.alpha > 0 ? track.light-accent : #00695e;
+        Theme.cover-accent = track.dark-accent.alpha > 0 ? track.dark-accent : #62d2c1;
+    }
     in-out property <float> volume: 0.75;
     in-out property <bool> repeat;
     in-out property <bool> shuffled;
@@ -55,11 +65,14 @@ export component PlayerWindow inherits Window {
     in property <bool> visible-window: true;
     callback resize(length, length);
     callback open;
+    callback open-folder;
+    callback cancel-folder;
+    in property <bool> scanning-folder;
     callback files([string]);
     pure callback filter([ResultRow], string) -> [ResultRow];
     pure callback captions([ResultRow]) -> [string];
     callback refresh-eq;
-    callback browse(int);
+    callback browse(int, string);
     callback toggle;
     callback skip(int);
     callback seek(float);
@@ -71,7 +84,7 @@ export component PlayerWindow inherits Window {
     callback mode(bool, bool);
     callback login(int, string, string, string);
     callback external(int);
-    callback disconnect(int);
+    callback disconnect(int, string);
     callback deck-changed(bool);
     private property <bool> running: self.visible-window && self.motion;
     private property <bool> compact: self.width < 640px;
@@ -93,8 +106,8 @@ export component PlayerWindow inherits Window {
     preferred-height: deck ? 144px : 640px;
     background: Theme.base;
     Rectangle {
-        private property <color> tint: root.track.tint.alpha > 0 ? root.track.tint : Theme.accent;
-        background: @linear-gradient(130deg, tint.with-alpha(Theme.light ? 0.07 : 0.14), tint.with-alpha(0) 84%);
+        private property <color> tint: Theme.artwork && root.track.tint.alpha > 0 ? root.track.tint : Theme.accent;
+        background: @linear-gradient(130deg, tint.with-alpha(Theme.light ? 0.12 : 0.24), tint.with-alpha(0) 84%);
     }
     forward-focus: shortcuts;
     init => { Palette.color-scheme = ColorScheme.dark; }
@@ -130,15 +143,19 @@ export component PlayerWindow inherits Window {
     changed deck => { deck-changed(deck); }
 
     shortcuts := FocusScope {
+        enabled: !CollectionState.picking;
         key-pressed(ev) => {
             if ev.text == Key.F1 { root.page = 2; root.show-size(640px, 480px); }
             else if ev.text == Key.F2 { root.page = 2; root.show-size(360px, 480px); }
             else if ev.text == Key.F3 { root.show-size(480px, 144px); }
             else if ev.text == Key.F4 { root.show-size(360px, 128px); }
             else if ev.text == Key.F5 { root.show-size(300px, 112px); }
+            else if ev.text == Key.Escape && root.scanning-folder { root.cancel-folder(); }
             else if ev.text == Key.Escape { root.message = ""; root.navigate(0); }
             else if ev.text == "d" && ev.modifiers.control { root.switch-mode(); }
-            else if ev.text == "o" && (ev.modifiers.control || ev.modifiers.meta) { root.open(); }
+            else if (ev.text == "o" || ev.text == "O") && (ev.modifiers.control || ev.modifiers.meta) {
+                if ev.modifiers.shift { root.open-folder(); } else { root.open(); }
+            }
             else if ev.text == "p" && (ev.modifiers.control || ev.modifiers.meta) { root.navigate(5); }
             else if ev.text == "," && (ev.modifiers.control || ev.modifiers.meta) { root.navigate(6); }
             else if ev.text == "e" && ev.modifiers.control { root.navigate(root.eq ? 0 : 2); }
@@ -174,8 +191,12 @@ export component PlayerWindow inherits Window {
                 }
                 Rectangle { horizontal-stretch: 1; }
                 if root.width >= 480px : Action {
-                    y: 12px; label: I18n.tr("Open files"); icon: "M3 19 H21 V7 H11 L9 4 H3 Z M12 10 V16 M9 13 H15";
+                    y: 12px; label: I18n.tr("Open files"); icon: "M5 3 H14 L19 8 V21 H5 Z M14 3 V8 H19 M12 11 V17 M9 14 H15";
                     clicked => { root.open(); }
+                }
+                if root.width >= 560px : Action {
+                    y: 12px; label: I18n.tr("Open folder"); icon: "M3 19 H21 V7 H11 L9 4 H3 Z M12 10 V16 M9 13 H15";
+                    clicked => { root.open-folder(); }
                 }
                 if root.width < 480px : Action {
                     y: 12px; label: I18n.tr("Playlists"); icon: "M2 5 H14 M2 10 H11 M2 15 H9 M18 17 V5 L22 8 M18 17 A3 3 0 1 1 12 17 A3 3 0 1 1 18 17";
@@ -193,6 +214,9 @@ export component PlayerWindow inherits Window {
             height: parent.height - self.y - 88px - root.margin;
             if root.page < 2 : Library {
                 track: root.track;
+                show-spectrum <=> root.show-spectrum;
+                spectrum: root.spectrum;
+                visualizing: root.analyzing && root.playing;
                 chapters: root.chapters;
                 chapter-index <=> root.chapter-index;
                 chapter(i) => { root.chapter(i); }
@@ -210,6 +234,7 @@ export component PlayerWindow inherits Window {
                 select(i) => { root.select(i); root.navigate(0); }
                 sources => { root.navigate(3); }
                 open => { root.open(); }
+                open-folder => { root.open-folder(); }
             }
             if root.page == 3 : Sources {
                 services: root.services;
@@ -221,8 +246,8 @@ export component PlayerWindow inherits Window {
                 connected: root.connected;
                 login(i, url, user, secret) => { root.login(i, url, user, secret); }
                 external(i) => { root.external(i); }
-                disconnect(i) => { root.disconnect(i); }
-                browse(i) => { root.browse(i); root.navigate(1); }
+                disconnect(i, scope) => { root.disconnect(i, scope); }
+                browse(i, scope) => { root.browse(i, scope); root.navigate(1); }
             }
             if root.page == 5 || root.page == 6 : Collections {
                 settings: root.page == 6;
@@ -241,6 +266,13 @@ export component PlayerWindow inherits Window {
                     alignment: center;
                     Button { label: I18n.tr("Offline cache"); primary: true; clicked => { root.navigate(6); } }
                     Button { label: root.motion ? I18n.tr("Scrolling on") : I18n.tr("Scrolling off"); selected: root.motion; clicked => { root.motion = !root.motion; } }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    Button {
+                        label: Theme.artwork ? I18n.tr("Use fixed colors") : I18n.tr("Use artwork colors");
+                        clicked => { Theme.artwork = !Theme.artwork; }
+                    }
                 }
                 HorizontalLayout {
                     alignment: center; spacing: 10px;
@@ -393,12 +425,17 @@ export component PlayerWindow inherits Window {
                 }
             }
         }
-        if root.message != "" : Rectangle {
+        if root.message != "" || root.scanning-folder : Rectangle {
             y: root.deck ? 8px : parent.height - 144px; width: min(parent.width - 16px, 660px);
             height: root.deck ? 36px : 52px;
             background: Theme.hover; border-color: Theme.accent; border-width: 1px; border-radius: 6px;
-            Marquee { x: 8px; width: parent.width - 48px; text: I18n.tr(root.message); active: root.running; color: Theme.text; background: Theme.hover; }
-            Action { x: parent.width - 36px; label: I18n.tr("Close"); icon: "M6 6 L18 18 M18 6 L6 18"; clicked => { root.message = ""; } }
+            Marquee { x: 8px; width: parent.width - 48px; text: root.scanning-folder ? I18n.tr("Scanning folder…") : I18n.tr(root.message); active: root.running; color: Theme.text; background: Theme.hover; }
+            Action {
+                x: parent.width - 36px; label: root.scanning-folder ? I18n.tr("Cancel") : I18n.tr("Close");
+                icon: "M6 6 L18 18 M18 6 L6 18";
+                clicked => { if root.scanning-folder { root.cancel-folder(); } else { root.message = ""; } }
+            }
         }
     }
+    if CollectionState.picking : PlaylistPicker { }
 }

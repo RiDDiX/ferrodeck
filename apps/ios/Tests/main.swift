@@ -83,6 +83,11 @@ precondition(results.request == sameName && results.items.isEmpty && !results.ha
 
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 
+let pages = (0...3).flatMap { Display.carRows(page: $0, count: 25, limit: 10) }
+precondition(pages == Array(0..<25))
+precondition(Display.carRows(page: 0, count: 0, limit: 10).isEmpty)
+precondition(Display.carRows(page: 0, count: 500, limit: 500).count == 48)
+
 func strings(_ language: String, _ table: String) throws -> [String: String] {
     let url = root.appendingPathComponent("\(language).lproj/\(table).strings")
     let data = try Data(contentsOf: url)

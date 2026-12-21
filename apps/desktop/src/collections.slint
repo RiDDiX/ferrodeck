@@ -14,6 +14,27 @@ export global CollectionState {
     in property <string> error;
     callback edit(CollectionAction, int, int, string) -> bool;
 
+    in property <[bool]> saved;
+    in property <bool> playing-saved;
+    in property <[bool]> included;
+    in property <string> song;
+    in property <bool> picking;
+    in property <bool> saving;
+    in property <string> save-error;
+    in property <int> added: -1;
+    in property <bool> created;
+    callback refresh-saved(bool);
+    callback pick(int);
+    callback dismiss-picker();
+    callback save(int, string);
+    in property <string> service;
+    in property <int> request;
+    in property <bool> loading;
+    in property <[string]> server-names;
+    in property <string> server-added;
+    callback load-server();
+    callback save-server(int, string);
+
     in property <[string]> limits;
     in property <int> preset;
     in property <string> custom;
@@ -34,6 +55,104 @@ component Heading inherits Text {
 component Hint inherits Text {
     color: Theme.dim; font-size: 13px;
     wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
+}
+
+export component PlaylistPicker inherits FocusScope {
+    private property <bool> creating;
+    private property <bool> server;
+    private property <[string]> names: server ? CollectionState.server-names : CollectionState.names;
+    private property <int> confirm: -1;
+    private property <bool> added: CollectionState.added >= 0 || CollectionState.server-added != "";
+    private property <bool> failed: server && CollectionState.save-error != "";
+    private property <bool> choosing: !added && !creating && confirm < 0 && !failed && !CollectionState.loading;
+    changed added => { if added { close.focus(); } }
+    changed confirm => { if confirm >= 0 { close.focus(); } }
+    function choose(i: int) {
+        if server || CollectionState.included[i] { confirm = i; }
+        else { CollectionState.save(i, ""); }
+    }
+    function submit(name: string) {
+        if server { CollectionState.save-server(confirm, name); }
+        else { CollectionState.save(confirm, name); }
+    }
+    key-pressed(ev) => {
+        if ev.text == Key.Escape { CollectionState.dismiss-picker(); return accept; }
+        return reject;
+    }
+    Rectangle { background: #0008; }
+    TouchArea { clicked => { CollectionState.dismiss-picker(); } }
+    Rectangle {
+        background: Theme.panel; border-color: Theme.line; border-width: 1px; border-radius: 10px;
+        width: min(420px, parent.width - 24px);
+        height: min(parent.height - 24px, 190px + (root.choosing ? min(6, root.names.length) * 44px : 0px)
+            + (root.choosing && !root.server && CollectionState.service != "" ? 42px : 0px)
+            + (CollectionState.save-error != "" ? 84px : 0px));
+        TouchArea { }
+        VerticalLayout {
+            padding: 18px; spacing: 10px;
+            Heading {
+                height: 24px; text: root.added ? I18n.arg("Added to %1", root.server ? CollectionState.server-added : root.names[CollectionState.added])
+                    : root.server ? I18n.tr("Server playlists") + "  ·  " + CollectionState.service
+                    : root.creating ? I18n.tr("New playlist") : root.confirm >= 0 ? I18n.tr("Already added") : I18n.tr("Add to playlist");
+            }
+            Text { text: CollectionState.song; color: Theme.dim; height: 20px; font-size: 14px; overflow: elide; }
+            if CollectionState.loading : Hint { text: I18n.tr("Loading…"); height: 26px; }
+            if root.choosing && !root.server && CollectionState.service != "" : Button {
+                label: I18n.tr("Server playlists") + "  ·  " + CollectionState.service; selected: true;
+                clicked => { root.server = true; close.focus(); CollectionState.load-server(); }
+            }
+            if root.choosing && root.names.length > 0 : ListView {
+                vertical-stretch: 1;
+                for name[i] in root.names : Rectangle {
+                    height: 44px; background: row.has-hover ? Theme.hover : transparent;
+                    row := TouchArea { mouse-cursor: pointer; clicked => { root.choose(i); } }
+                    Text {
+                        x: 4px; width: parent.width - 42px; text: name; color: Theme.text;
+                        font-size: 14px; vertical-alignment: center; overflow: elide;
+                    }
+                    Action {
+                        x: parent.width - 34px;
+                        private property <bool> included: !root.server && CollectionState.included[i];
+                        label: (self.included ? I18n.tr("Already added") : I18n.tr("Add")) + " " + name;
+                        ink: self.included ? Theme.accent : Theme.text;
+                        icon: self.included ? "M4 13 L9 18 L20 6" : "M4 12 H20 M12 4 V20";
+                        clicked => { root.choose(i); }
+                    }
+                }
+            }
+            if root.confirm >= 0 && !root.added : Heading { text: root.names[root.confirm]; height: 24px; }
+            if root.creating && !root.added && !root.failed : HorizontalLayout {
+                spacing: 8px; height: 34px;
+                name := LineEdit {
+                    accessible-label: I18n.tr("Playlist name"); placeholder-text: I18n.tr("Name");
+                    init => { self.focus(); }
+                    accepted(value) => { if !root.server { root.submit(value); } }
+                }
+                Button {
+                    label: root.server ? I18n.tr("Save to server") : I18n.tr("Save"); primary: true;
+                    clicked => { if name.text != "" { root.submit(name.text); } }
+                }
+            }
+            if CollectionState.save-error != "" : Hint { height: 44px; text: I18n.tr(CollectionState.save-error); }
+            if root.failed && (root.creating || root.confirm >= 0) : Hint { height: 36px; text: I18n.tr("Please check the server before trying again."); }
+            Rectangle { vertical-stretch: 1; max-height: 34px; }
+            HorizontalLayout {
+                height: 32px; spacing: 6px; alignment: end;
+                if root.added && !root.server : Button { label: I18n.tr("Undo"); selected: true; clicked => { CollectionState.save(0, ""); } }
+                close := Button { label: root.added ? I18n.tr("Done") : I18n.tr("Cancel"); primary: root.added; clicked => { CollectionState.dismiss-picker(); } }
+                if root.choosing : Button {
+                    label: I18n.tr("New playlist"); primary: true;
+                    init => { self.focus(); }
+                    clicked => { root.creating = true; }
+                }
+                if root.confirm >= 0 && !root.added && !root.failed : Button {
+                    label: root.server ? I18n.tr("Save to server") : I18n.tr("Add again"); primary: true;
+                    clicked => { root.submit(""); }
+                }
+            }
+        }
+        if CollectionState.saving : TouchArea { mouse-cursor: wait; }
+    }
 }
 
 component CacheSettings inherits FocusScope {

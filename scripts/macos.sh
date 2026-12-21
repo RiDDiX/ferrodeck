@@ -39,7 +39,7 @@ plutil -lint "$plist"
 bin="$app/Contents/MacOS/ferrodeck"
 lipo -create "${CARGO_TARGET_DIR:-target}"/{aarch64,x86_64}-apple-darwin/release/ferrodeck -output "$bin"
 chmod 755 "$bin"
-codesign --force --sign - "$app"
+codesign --force --sign "${FERRODECK_MACOS_SIGN_IDENTITY:--}" "$app"
 
 hdiutil create -volname FerroDeck -fs HFS+ -format UDZO -srcfolder "$work/root" "$image"
 hdiutil verify "$image"

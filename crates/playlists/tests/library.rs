@@ -41,6 +41,33 @@ fn edits_are_ordered_and_durable() {
 }
 
 #[test]
+fn create_and_save_is_atomic_and_undo_preserves_existing_entries() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("lists.json");
+    let mut store = Library::open(&path).unwrap();
+    let a = song("Plex-a", "1");
+    let b = song("Plex-b", "1");
+    assert!(store.create_with_track("Mix", song("Plex", "")).is_err());
+    assert!(!path.exists());
+    let i = store.create_with_track(" Mix ", a.clone()).unwrap();
+    assert_eq!(store.lists()[i].name, "Mix");
+    assert!(store.lists()[i].includes(&a));
+    assert!(!store.lists()[i].includes(&b));
+    let mut renamed = a.clone();
+    renamed.title.clear();
+    assert_eq!(store.membership(&[b.clone(), renamed]), [false, true]);
+    store.add(i, a.clone()).unwrap();
+    assert!(store.undo_add(i, &b, false).is_err());
+    assert!(store.undo_add(i, &a, true).is_err());
+    store.undo_add(i, &a, false).unwrap();
+    drop(store);
+    let mut reopened = Library::open(path).unwrap();
+    assert_eq!(reopened.lists()[i].tracks, std::slice::from_ref(&a));
+    reopened.undo_add(i, &a, true).unwrap();
+    assert!(reopened.lists().is_empty());
+}
+
+#[test]
 fn mixed_playlists_round_trip_without_an_account() {
     let dir = tempdir().unwrap();
     let mut store = Library::open(dir.path().join("lists.json")).unwrap();
@@ -96,17 +123,27 @@ fn exact_ids_win_and_ambiguous_metadata_is_preserved() {
     let mut duplicate = song("Jellyfin", "1");
     let unique = song("Navidrome", "2");
     assert_eq!(old.resolve(&[duplicate.clone(), old.clone()]), Some(&old));
-    assert!(old.resolve(&[duplicate.clone(), unique.clone()]).is_none());
+    assert!(old.resolve(std::slice::from_ref(&duplicate)).is_none());
+    let missing = Track {
+        path: "missing.flac".into(),
+        title: old.title.clone(),
+        ..Default::default()
+    };
+    assert!(
+        missing
+            .resolve(&[duplicate.clone(), unique.clone()])
+            .is_none()
+    );
     let idx = store.create("Live").unwrap();
     store.add(idx, old).unwrap();
     let data = store.export(idx, Format::Json).unwrap();
     duplicate.album = "Studioversion".into();
-    let rematched = store
+    let imported = store
         .import(Format::Json, &data, "", dir.path(), &[duplicate, unique])
         .unwrap();
-    let found = &store.lists()[rematched].tracks[0];
-    assert_eq!(found.provider, "Navidrome");
-    assert_eq!(found.id, "2");
+    let found = &store.lists()[imported].tracks[0];
+    assert_eq!(found.provider, "Plex");
+    assert_eq!(found.id, "1");
 }
 
 #[test]

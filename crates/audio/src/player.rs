@@ -159,6 +159,7 @@ struct Clock {
     paused: AtomicBool,
     generation: AtomicU32,
     next: Mutex<Option<(u32, Input)>>,
+    spectrum: Mutex<crate::spectrum::Capture>,
 }
 
 impl Clock {
@@ -349,6 +350,11 @@ impl Playback {
                         settings = next;
                         std::mem::replace(&mut eq, Eq::new(next, rate))
                     });
+                    let mut capture = state
+                        .spectrum
+                        .try_lock()
+                        .ok()
+                        .filter(|c| c.pending(generation));
                     for i in 0..slots {
                         let (Some(left), Some(right)) = (source.next(), source.next()) else {
                             end = true;
@@ -362,9 +368,13 @@ impl Playback {
                                 *out = from + mix * (*out - from);
                             }
                         }
-                        tx.push((generation, frame.map(|s| s.clamp(-1., 1.))))
-                            .unwrap();
+                        let frame = frame.map(|s| s.clamp(-1., 1.));
+                        tx.push((generation, frame)).unwrap();
+                        if let Some(window) = &mut capture {
+                            window.push(frame);
+                        }
                     }
+                    drop(capture);
                     thread::park_timeout(Duration::from_millis(10));
                 }
                 drop(stream);
@@ -578,6 +588,20 @@ impl Player {
         } else {
             [0.; 2]
         }
+    }
+
+    /// Pull one window only while visible. The device callback never runs the FFT.
+    pub fn spectrum(&self) -> Option<Vec<f32>> {
+        let clock = &self.output.as_ref()?.clock;
+        if !self.playing() {
+            return None;
+        }
+        let samples = clock
+            .spectrum
+            .try_lock()
+            .ok()?
+            .request(clock.generation.load(Relaxed))?;
+        Some(crate::spectrum::bands(samples))
     }
 
     pub fn sample_rate(&self) -> u32 {

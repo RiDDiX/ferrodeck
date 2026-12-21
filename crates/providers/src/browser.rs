@@ -37,11 +37,16 @@ pub struct Source {
     pub session: Session,
     pub scope: String,
     libraries: Vec<Library>,
+    pub label: String,
     pub tracks: BTreeMap<String, Track>,
     queued: BTreeMap<String, Track>,
 }
 
 impl Source {
+    pub fn matches_scope(&self, scope: &str) -> bool {
+        self.scope == scope || self.session.legacy_scope(scope)
+    }
+
     pub fn connect_servers(
         name: &'static str,
         sessions: Vec<Session>,
@@ -76,6 +81,7 @@ impl Source {
         Ok(Self {
             name,
             scope: session.cache_scope(),
+            label: String::new(),
             session,
             libraries,
             tracks: BTreeMap::new(),
@@ -96,7 +102,11 @@ impl Source {
             provider: self.scope.clone(),
             service: self.name.into(),
             id: lib.id.clone(),
-            name: lib.name.clone(),
+            name: if self.label.is_empty() {
+                lib.name.clone()
+            } else {
+                format!("{} · {}", lib.name, self.label)
+            },
             is_music: lib.is_music,
         })
     }
@@ -213,13 +223,43 @@ impl Browser {
     pub fn add(&mut self, source: Source) {
         self.reset();
         self.sources.retain(|s| s.scope != source.scope);
+        let name = source.name;
         self.sources.push(source);
+        self.label_servers(name);
     }
 
-    pub fn remove(&mut self, name: &str) -> Vec<Source> {
-        let removed: Vec<_> = self.sources.extract_if(.., |s| s.name == name).collect();
-        if !removed.is_empty() {
+    fn label_servers(&mut self, name: &str) {
+        if name == "Plex" {
+            return;
+        }
+        let multiple = self
+            .sources
+            .iter()
+            .filter(|s| s.name == name)
+            .nth(1)
+            .is_some();
+        for source in self.sources.iter_mut().filter(|s| s.name == name) {
+            source.label = if multiple {
+                let base = &source.session.server.base;
+                let mut host = base.host_str().unwrap_or_default().to_owned();
+                if let Some(port) = base.port() {
+                    host.push_str(&format!(":{port}"));
+                }
+                format!("{} · {}", host, &source.scope[source.scope.len() - 6..])
+            } else {
+                String::new()
+            };
+        }
+    }
+
+    pub fn remove(&mut self, name_or_scope: &str) -> Vec<Source> {
+        let removed: Vec<_> = self
+            .sources
+            .extract_if(.., |s| s.name == name_or_scope || s.scope == name_or_scope)
+            .collect();
+        if let Some(first) = removed.first() {
             self.reset();
+            self.label_servers(first.name);
         }
         removed
     }
@@ -722,9 +762,13 @@ mod tests {
         browser.apply(refresh).unwrap();
         let current = browser.libraries();
         assert_eq!(current[0], original[0]);
-        assert_eq!(current[1].name, "Jazz");
+        assert!(current[1].name.starts_with("Jazz · 127.0.0.1:"));
         assert!(browser.session(&original[1]).is_err());
-        assert_eq!(browser.remove("Navidrome").len(), 2);
+        assert_ne!(original[0].name, original[1].name);
+        assert!(browser.session(&current[1]).is_ok());
+        assert_eq!(browser.remove(&current[0].provider).len(), 1);
+        assert_eq!(browser.libraries()[0].name, "Jazz");
+        assert_eq!(browser.remove("Navidrome").len(), 1);
         assert!(browser.libraries().is_empty());
         for worker in [a, b, c] {
             worker.join().unwrap();

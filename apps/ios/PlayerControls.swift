@@ -81,9 +81,28 @@ struct Marquee: View {
     }
 }
 
+struct Spectrum: View {
+    let levels: [Float]
+    let accent: Color
+
+    var body: some View {
+        Canvas { context, size in
+            let cell = size.width / CGFloat(max(1, levels.count))
+            for (index, level) in levels.enumerated() {
+                let height = max(1, CGFloat(level) * size.height)
+                let bar = CGRect(x: CGFloat(index) * cell, y: size.height - height, width: cell * 0.72, height: height)
+                context.fill(Path(bar), with: .color(accent))
+            }
+        }
+        .frame(height: 48)
+        .accessibilityHidden(true)
+    }
+}
+
 struct Meter: View {
     let left: Float
     let right: Float
+    let accent: Color
 
     var body: some View {
         Canvas { context, size in
@@ -92,7 +111,7 @@ struct Meter: View {
                 let active = Display.meter(value)
                 for i in 0..<20 {
                     let rect = CGRect(x: CGFloat(i) * width, y: CGFloat(row) * 9, width: max(1, width - 2), height: 7)
-                    let on = i >= 18 ? Color.orange : .turquoise
+                    let on = i >= 18 ? Color.orange : accent
                     let off = Color(red: 27 / 255, green: 38 / 255, blue: 37 / 255)
                     context.fill(Path(rect), with: .color(i < active ? on : off))
                 }
@@ -145,6 +164,8 @@ struct QueueSheet: View {
     let player: Player
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    @State private var saving: PlaylistSelection?
+    @State private var saved = [Bool]()
 
     var body: some View {
         NavigationStack {
@@ -153,6 +174,7 @@ struct QueueSheet: View {
                 else { tracks.searchable(text: $query, prompt: "Title or artist") }
             }
             .navigationTitle("Queue")
+            .playlistPicker(player, tracks: player.queue, selection: $saving, saved: $saved)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
         }
@@ -162,20 +184,25 @@ struct QueueSheet: View {
         List(player.queue.indices.filter { index in
             query.isEmpty || player.queue[index].label.localizedCaseInsensitiveContains(query)
         }, id: \.self) { i in
-            Button {
-                player.select(i)
-                dismiss()
-            } label: {
-                HStack {
-                    Text("\(i + 1)").font(.custom("B612Mono-Regular", size: 13))
-                    Text(player.queue[i].label)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    if i == player.index { Image(systemName: "waveform").accessibilityLabel("Current track") }
+            HStack {
+                Button {
+                    player.select(i)
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text("\(i + 1)").font(.custom("B612Mono-Regular", size: 13))
+                        Text(player.queue[i].label)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        if i == player.index { Image(systemName: "waveform").accessibilityLabel("Current track") }
+                    }
+                    .frame(minHeight: 44).contentShape(Rectangle())
                 }
-                .frame(minHeight: 44)
+                .buttonStyle(.plain)
+                .disabled(player.busy)
+                PlaylistStar(track: i == player.index ? player.current ?? player.queue[i] : player.queue[i],
+                             index: i, selection: $saving, saved: saved)
             }
-            .disabled(player.busy)
         }
     }
 }

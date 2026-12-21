@@ -44,6 +44,7 @@ pub(super) fn mock_with(
             before_reply(requests.len());
             requests.push(header);
             let (status, size) = match mime {
+                "application/xml" => ("207 Multi-Status", body.len()),
                 "expired" => ("401 Unauthorized", body.len()),
                 "bad-request" => ("400 Bad Request", body.len()),
                 "redirect" => ("307 Temporary Redirect\r\nLocation: /wrong", body.len()),
@@ -76,8 +77,9 @@ pub(super) fn mock_with(
 
 #[test]
 fn registry_and_server_boundaries() {
-    assert_eq!(SERVICES.len(), 14);
-    assert_eq!(SERVICES.last().unwrap().name, "OpenSubsonic");
+    for name in ["OpenSubsonic", "WebDAV", "MPD"] {
+        assert_eq!(SERVICES.iter().filter(|s| s.name == name).count(), 1);
+    }
     assert!(
         SERVICES
             .iter()

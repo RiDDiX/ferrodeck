@@ -1,4 +1,4 @@
-//! Plex PIN with a temporary device key. Only owned servers with direct TLS.
+//! Plex PIN and registered device sign-in. Only owned servers with direct TLS.
 use super::*;
 use crate::browser::{LibraryItem, LibraryView};
 use crate::catalog::{Page, item_id};
@@ -8,15 +8,25 @@ use ring::{
     signature::{Ed25519KeyPair, KeyPair},
 };
 use std::{
+    collections::BTreeMap,
     net::Ipv4Addr,
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
-pub struct PlexChallenge {
-    pub code: String,
+const CLOUD: &str = "https://clients.plex.tv/api/v2/";
+
+struct Device {
     cloud: Server,
     client_id: String,
     key: Ed25519KeyPair,
+}
+
+pub struct PlexChallenge {
+    pub code: String,
+    device: Arc<Device>,
+    credential: Zeroizing<Vec<u8>>,
     id: u64,
     expires: Instant,
 }
@@ -36,24 +46,111 @@ fn headers(client_id: &str) -> HeaderMap {
 }
 
 pub fn begin_plex() -> Result<PlexChallenge, String> {
-    PlexChallenge::new(Server::new("https://clients.plex.tv/api/v2/")?)
+    PlexChallenge::new(Server::new(CLOUD)?)
+}
+
+/// Restore the registered device from the host's secure credential store.
+pub fn restore_plex(credential: &[u8]) -> Result<Vec<Session>, String> {
+    Arc::new(Device::load(Server::new(CLOUD)?, credential)?).refresh()
+}
+
+impl Device {
+    fn generate(cloud: Server) -> Result<(Self, Zeroizing<Vec<u8>>), String> {
+        let mut credential = Zeroizing::new(Uuid::new_v4().as_bytes().to_vec());
+        let seed = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| "Device key missing.")?;
+        credential.extend_from_slice(seed.as_ref());
+        Ok((Self::load(cloud, &credential)?, credential))
+    }
+
+    fn load(cloud: Server, credential: &[u8]) -> Result<Self, String> {
+        let (id, seed) = credential.split_at_checked(16).ok_or(INVALID)?;
+        let client_id = Uuid::from_slice(id)
+            .map_err(|_| INVALID)?
+            .simple()
+            .to_string();
+        let key = Ed25519KeyPair::from_pkcs8(seed).map_err(|_| "Invalid device key.")?;
+        Ok(Self {
+            cloud,
+            client_id,
+            key,
+        })
+    }
+
+    fn device_jwt(&self, nonce: Option<&str>) -> Result<String, String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "Check the system clock.")?
+            .as_secs();
+        let header = json!({"kid":self.client_id,"alg":"EdDSA","typ":"JWT"});
+        let mut claims = json!({"aud":"plex.tv","iss":self.client_id,"iat":now,"exp":now+60});
+        if let Some(nonce) = nonce {
+            claims["nonce"] = json!(nonce);
+            claims["scope"] = json!("username");
+        }
+        let message = format!(
+            "{}.{}",
+            BASE64.encode(header.to_string()),
+            BASE64.encode(claims.to_string())
+        );
+        let signature = self.key.sign(message.as_bytes());
+        Ok(format!("{message}.{}", BASE64.encode(signature.as_ref())))
+    }
+
+    fn refresh(self: &Arc<Self>) -> Result<Vec<Session>, String> {
+        let nonce = json(
+            self.cloud
+                .client
+                .get(self.cloud.url("auth/nonce"))
+                .headers(headers(&self.client_id))
+                .header("Accept", "application/json"),
+        )?;
+        let jwt = self.device_jwt(Some(required(&nonce["nonce"])?))?;
+        let response = perform(
+            self.cloud
+                .client
+                .post(self.cloud.url("auth/token"))
+                .headers(headers(&self.client_id))
+                .header("Accept", "application/json")
+                .json(&json!({"jwt": jwt})),
+        )?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Err(
+                "Plex authorization expired. Forget the saved sign-in and request a new code."
+                    .into(),
+            );
+        }
+        let data: Value =
+            serde_json::from_slice(&bytes(checked(response)?)?).map_err(|_| INVALID)?;
+        self.connect(required(&data["auth_token"])?)
+    }
+
+    fn connect(self: &Arc<Self>, token: &str) -> Result<Vec<Session>, String> {
+        let resources = json(
+            self.cloud
+                .client
+                .get(self.cloud.url("resources?includeHttps=1"))
+                .headers(headers(&self.client_id))
+                .header("Accept", "application/json")
+                .header("X-Plex-Token", sensitive(token)?),
+        )?;
+        sessions(&resources, self, |r| verify_server(r, &self.cloud.client))
+    }
 }
 
 impl PlexChallenge {
     fn new(cloud: Server) -> Result<Self, String> {
-        let client_id = Uuid::new_v4().simple().to_string();
-        let seed = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-            .map_err(|_| "Device key missing.")?;
-        let key = Ed25519KeyPair::from_pkcs8(seed.as_ref()).map_err(|_| "Invalid device key.")?;
+        let (device, credential) = Device::generate(cloud)?;
         let pin = json(
-            cloud
+            device
+                .cloud
                 .client
-                .post(cloud.url("pins"))
-                .headers(headers(&client_id))
+                .post(device.cloud.url("pins"))
+                .headers(headers(&device.client_id))
                 .header("Accept", "application/json")
                 .json(&json!({"strong":false,"jwk":{
-                    "kty":"OKP", "crv":"Ed25519", "alg":"EdDSA", "kid":client_id,
-                    "x": BASE64.encode(key.public_key().as_ref())
+                    "kty":"OKP", "crv":"Ed25519", "alg":"EdDSA", "kid":device.client_id,
+                    "x": BASE64.encode(device.key.public_key().as_ref())
                 }})),
         )?;
         let code = required(&pin["code"])?;
@@ -64,27 +161,15 @@ impl PlexChallenge {
         Ok(Self {
             id: pin["id"].as_u64().ok_or(INVALID)?,
             code: code.into(),
-            key,
-            cloud,
-            client_id,
+            device: Arc::new(device),
+            credential,
             expires: Instant::now() + Duration::from_secs(seconds),
         })
     }
 
-    fn device_jwt(&self) -> Result<String, String> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "Check the system clock.")?
-            .as_secs();
-        let header = json!({"kid":self.client_id,"alg":"EdDSA","typ":"JWT"});
-        let claims = json!({"aud":"plex.tv","iss":self.client_id,"iat":now,"exp":now+60});
-        let message = format!(
-            "{}.{}",
-            BASE64.encode(header.to_string()),
-            BASE64.encode(claims.to_string())
-        );
-        let signature = self.key.sign(message.as_bytes());
-        Ok(format!("{message}.{}", BASE64.encode(signature.as_ref())))
+    /// Store only in the OS credential store, after successful authorization.
+    pub fn credential(&self) -> &[u8] {
+        &self.credential
     }
 
     pub fn poll(&self) -> Result<Option<Vec<Session>>, String> {
@@ -92,12 +177,13 @@ impl PlexChallenge {
             return Err("Plex PIN expired.".into());
         }
         let state = json(
-            self.cloud
+            self.device
+                .cloud
                 .client
-                .get(self.cloud.url(&format!("pins/{}", self.id)))
-                .headers(headers(&self.client_id))
+                .get(self.device.cloud.url(&format!("pins/{}", self.id)))
+                .headers(headers(&self.device.client_id))
                 .header("Accept", "application/json")
-                .query(&[("deviceJWT", self.device_jwt()?)]),
+                .query(&[("deviceJWT", self.device.device_jwt(None)?)]),
         )?;
         if state["id"] != self.id || state["code"] != self.code {
             return Err(INVALID.into());
@@ -106,24 +192,13 @@ impl PlexChallenge {
             return Ok(None);
         }
         let token = required(&state["authToken"])?;
-        let resources = json(
-            self.cloud
-                .client
-                .get(self.cloud.url("resources?includeHttps=1"))
-                .headers(headers(&self.client_id))
-                .header("Accept", "application/json")
-                .header("X-Plex-Token", sensitive(token)?),
-        )?;
-        sessions(&resources, &self.client_id, |r| {
-            verify_server(r, &self.cloud.client)
-        })
-        .map(Some)
+        self.device.connect(token).map(Some)
     }
 }
 
 fn sessions(
     resources: &Value,
-    client_id: &str,
+    device: &Arc<Device>,
     verify: impl Fn(&Value) -> Result<Server, String>,
 ) -> Result<Vec<Session>, String> {
     let servers: Vec<_> = resources
@@ -144,7 +219,7 @@ fn sessions(
     for (index, resource) in servers.iter().enumerate() {
         let session = verify(resource).and_then(|server| {
             // Send each media server only its own resource token.
-            let mut headers = headers(client_id);
+            let mut headers = headers(&device.client_id);
             headers.insert(
                 "X-Plex-Token",
                 sensitive(required(&resource["accessToken"])?)?,
@@ -157,7 +232,13 @@ fn sessions(
             });
             Ok(Session {
                 server,
-                login: Arc::new(Login::Plex(Account { headers, name })),
+                login: Arc::new(Login::Plex(Account {
+                    machine: required(&resource["clientIdentifier"])?.into(),
+                    headers: Mutex::new(headers),
+                    device: Arc::clone(device),
+                    name,
+                    parts: Mutex::default(),
+                })),
             })
         });
         match session {
@@ -224,8 +305,11 @@ fn verify_server(resource: &Value, client: &Client) -> Result<Server, String> {
 }
 
 pub(super) struct Account {
-    headers: HeaderMap,
+    pub(super) machine: String,
+    headers: Mutex<HeaderMap>,
+    device: Arc<Device>,
     name: Option<String>,
+    parts: Mutex<BTreeMap<String, String>>,
 }
 
 fn numeric(s: &str) -> bool {
@@ -251,15 +335,82 @@ pub(super) fn media_key(key: &str, cover: bool) -> bool {
     }
 }
 
+pub(super) fn track_id(id: &str) -> bool {
+    (id.len() <= 20 && numeric(id)) || media_key(id, false)
+}
+
+fn audio_part(item: &Value) -> Option<&Value> {
+    let [part] = item["Media"][0]["Part"].as_array()?.as_slice() else {
+        return None;
+    };
+    media_key(part["key"].as_str()?, false).then_some(part)
+}
+
 impl Account {
+    pub(super) fn request(
+        &self,
+        server: &Server,
+        request: RequestBuilder,
+    ) -> Result<Response, String> {
+        let headers = self.headers.lock().map_err(|_| INVALID)?.clone();
+        let first = request.try_clone().ok_or(INVALID)?;
+        let response = perform(first.headers(headers.clone()))?;
+        if !matches!(response.status().as_u16(), 401 | 498) {
+            return Ok(response);
+        }
+        // A refresh may replace tokens, never the identity or destination of an in-flight GET.
+        let mut current = self.headers.lock().map_err(|_| INVALID)?;
+        if *current == headers {
+            let sessions = self.device.refresh()?;
+            let account = sessions
+                .iter()
+                .find_map(|s| match &*s.login {
+                    Login::Plex(a) if a.machine == self.machine && server.base == s.server.base => {
+                        Some(a)
+                    }
+                    _ => None,
+                })
+                .ok_or(INVALID)?;
+            *current = account.headers.lock().map_err(|_| INVALID)?.clone();
+        }
+        let retry = request.headers(current.clone());
+        drop(current);
+        perform(retry)
+    }
+
+    pub(super) fn write(&self, request: RequestBuilder) -> Result<Response, String> {
+        let headers = self.headers.lock().map_err(|_| INVALID)?.clone();
+        perform(request.headers(headers))
+    }
+
+    pub(super) fn data(&self, server: &Server, request: RequestBuilder) -> Result<Value, String> {
+        let response = self.request(server, request.header("Accept", "application/json"))?;
+        serde_json::from_slice(&bytes(checked(response)?)?).map_err(|_| INVALID.into())
+    }
+
+    pub(super) fn part(&self, server: &Server, id: &str) -> Result<String, String> {
+        if !track_id(id) {
+            return Err(INVALID.into());
+        }
+        if id.starts_with('/') {
+            return Ok(id.into());
+        }
+        if let Some(key) = self.parts.lock().map_err(|_| INVALID)?.get(id) {
+            return Ok(key.clone());
+        }
+        let request = server
+            .client
+            .get(server.url(&format!("library/metadata/{id}")));
+        let data = self.data(server, request)?;
+        let item = &data["MediaContainer"]["Metadata"][0];
+        if item["type"] != "track" || item_id(&item["ratingKey"])? != id {
+            return Err(INVALID.into());
+        }
+        Ok(required(&audio_part(item).ok_or(INVALID)?["key"])?.into())
+    }
+
     pub(super) fn libraries(&self, server: &Server) -> Result<Vec<Library>, String> {
-        let data = json(
-            server
-                .client
-                .get(server.url("library/sections"))
-                .headers(self.headers.clone())
-                .header("Accept", "application/json"),
-        )?;
+        let data = self.data(server, server.client.get(server.url("library/sections")))?;
         let container = &data["MediaContainer"];
         let mut sections = Vec::new();
         let directories = match &container["Directory"] {
@@ -327,8 +478,6 @@ impl Account {
         let mut request = server
             .client
             .get(server.url(&path))
-            .headers(self.headers.clone())
-            .header("Accept", "application/json")
             .header("X-Plex-Container-Start", cursor.offset.to_string())
             .header("X-Plex-Container-Size", LIMIT.to_string());
         if !query.is_empty() && view != LibraryView::Tracks {
@@ -344,7 +493,7 @@ impl Account {
                 ("pop", "1"),
             ]);
         }
-        let data = json(request)?;
+        let data = self.data(server, request)?;
         let container = &data["MediaContainer"];
         if !container["librarySectionID"].is_null()
             && item_id(&container["librarySectionID"])? != section
@@ -385,18 +534,30 @@ impl Account {
                 });
                 continue;
             }
-            let Some([part]) = item["Media"][0]["Part"].as_array().map(Vec::as_slice) else {
+            let Some(part) = audio_part(item) else {
                 continue;
             };
-            let Some(id) = part["key"].as_str().filter(|s| media_key(s, false)) else {
-                continue;
+            let key = required(&part["key"])?;
+            let id = if let Ok(id) = item_id(&item["ratingKey"])
+                && id.len() <= 20
+                && numeric(&id)
+            {
+                // Keep recently browsed tracks one request away without retaining the whole catalog.
+                let mut parts = self.parts.lock().map_err(|_| INVALID)?;
+                if parts.len() >= 2 * LIMIT {
+                    parts.clear();
+                }
+                parts.insert(id.clone(), key.into());
+                id
+            } else {
+                key.into()
             };
             let audio = part["Stream"]
                 .as_array()
                 .and_then(|streams| streams.iter().find(|s| s["streamType"] == 2))
                 .unwrap_or(&Value::Null);
             tracks.push(Track {
-                id: id.into(),
+                id,
                 title: required(&item["title"])?.into(),
                 artist: item["originalTitle"]
                     .as_str()
@@ -429,10 +590,7 @@ impl Account {
         if !media_key(key, cover) {
             return Err(INVALID.into());
         }
-        let mut request = server
-            .client
-            .get(server.url(key))
-            .headers(self.headers.clone());
+        let mut request = server.client.get(server.url(key));
         if !cover {
             request = request.query(&[("download", "1")]);
         }
@@ -447,6 +605,17 @@ mod tests {
     use ring::signature::{ED25519, UnparsedPublicKey};
 
     const JSON: &str = "application/json";
+
+    fn account(headers: HeaderMap) -> Account {
+        let (device, _) = Device::generate(Server::new("http://127.0.0.1").unwrap()).unwrap();
+        Account {
+            machine: "example".into(),
+            headers: Mutex::new(headers),
+            device: Arc::new(device),
+            name: None,
+            parts: Mutex::default(),
+        }
+    }
 
     #[test]
     fn short_pin_signed_poll_and_untrusted_resources() {
@@ -483,6 +652,86 @@ mod tests {
     }
 
     #[test]
+    fn restored_device_refreshes_with_nonce_without_another_pin() {
+        let (base, worker) = mock(vec![
+            (JSON, r#"{"code":"AB12","id":123,"expiresIn":300}"#),
+            (JSON, r#"{"nonce":"once"}"#),
+            (JSON, r#"{"auth_token":"renewed"}"#),
+            (JSON, "[]"),
+            (JSON, r#"{"nonce":"again"}"#),
+            ("expired", ""),
+        ]);
+        let cloud = Server::new(&base).unwrap();
+        let pin = PlexChallenge::new(cloud.clone()).unwrap();
+        let public = pin.device.key.public_key().as_ref().to_vec();
+        assert!(Device::load(cloud.clone(), &pin.credential()[..15]).is_err());
+        assert!(Device::load(cloud.clone(), &pin.credential()[..20]).is_err());
+        let device = Arc::new(Device::load(cloud, pin.credential()).unwrap());
+        assert_eq!(device.client_id, pin.device.client_id);
+        drop(pin);
+        assert!(device.refresh().err().unwrap().contains("online"));
+        assert!(
+            device
+                .refresh()
+                .err()
+                .unwrap()
+                .contains("authorization expired")
+        );
+        let requests = worker.join().unwrap();
+        assert!(requests[1].starts_with("GET /media/auth/nonce "));
+        assert!(requests[2].starts_with("POST /media/auth/token "));
+        let data: Value =
+            serde_json::from_str(requests[2].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let (message, signature) = data["jwt"].as_str().unwrap().rsplit_once('.').unwrap();
+        UnparsedPublicKey::new(&ED25519, public)
+            .verify(message.as_bytes(), &BASE64.decode(signature).unwrap())
+            .unwrap();
+        let payload = BASE64.decode(message.split_once('.').unwrap().1).unwrap();
+        let claims: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(claims["nonce"], "once");
+        assert_eq!(claims["iss"], device.client_id);
+        assert!(requests[3].contains("x-plex-token: renewed"));
+    }
+
+    #[test]
+    fn saved_tracks_follow_the_verified_machine_and_resolve_the_current_part() {
+        let (base, worker) = mock(vec![
+            (
+                JSON,
+                r#"{"MediaContainer":{"Metadata":[{"ratingKey":"7","type":"track","Media":[{"Part":[{"key":"/library/parts/93/55/file.flac"}]}]}]}}"#,
+            ),
+            ("audio/flac", "fLaC"),
+            (
+                JSON,
+                r#"{"MediaContainer":{"Metadata":[{"ratingKey":"7","type":"movie","Media":[{"Part":[{"key":"/library/parts/93/55/file.flac"}]}]}]}}"#,
+            ),
+        ]);
+        let mut session = Session {
+            server: Server::new("https://first.example").unwrap(),
+            login: Arc::new(Login::Plex(account(headers("example")))),
+        };
+        let old_scope = "Plex-9e64d3fec85cd862a4d3a64d4ea4b22d8ad21ab000f008c52ec65fc013c9c853";
+        assert!(
+            session
+                .saved_track(old_scope, "/library/parts/13/45/file.flac")
+                .is_some()
+        );
+        let scope = session.cache_scope();
+        session.server = Server::new(&base).unwrap();
+        assert_eq!(session.cache_scope(), scope);
+        assert!(session.saved_track(old_scope, "7").is_none());
+        assert!(session.saved_track(&scope, "../7").is_none());
+        let track = session.saved_track(&scope, "7").unwrap();
+        assert_eq!(track.cover_id.as_deref(), Some("/library/metadata/7/thumb"));
+        let stream = session.stream(&track.id, Transfer::default()).unwrap();
+        assert_eq!(std::io::read_to_string(stream).unwrap(), "fLaC");
+        assert!(session.stream(&track.id, Transfer::default()).is_err());
+        let requests = worker.join().unwrap();
+        assert!(requests[0].starts_with("GET /media/library/metadata/7 "));
+        assert!(requests[1].starts_with("GET /library/parts/93/55/file.flac?download=1 "));
+    }
+
+    #[test]
     fn only_owned_direct_tls_and_strict_media_paths() {
         let mut connection = json!({"protocol":"https","address":"10.0.2.123","port":32400,
             "uri":"https://10-0-2-123.93b10b279ff8456686414add109854cd.plex.direct:32400"});
@@ -508,13 +757,62 @@ mod tests {
     }
 
     #[test]
+    fn server_playlist_writes_use_rating_keys_and_recheck_smart_playlists() {
+        let list = r#"{"MediaContainer":{"Metadata":[{"ratingKey":"9","title":"Morning","smart":false,"playlistType":"audio","type":"playlist"}]}}"#;
+        let smart = list.replace("false", "true");
+        let (base, worker) = mock(vec![
+            (JSON, list),
+            (JSON, list),
+            (JSON, list),
+            (JSON, list),
+            (JSON, &smart),
+            ("expired", ""),
+        ]);
+        let mut headers = headers("example");
+        headers.insert("X-Plex-Token", sensitive("pms-only").unwrap());
+        let session = Session {
+            server: Server::new(&base).unwrap(),
+            login: Arc::new(Login::Plex(account(headers))),
+        };
+        let scope = session.cache_scope();
+        let lists = session.server_playlists().unwrap();
+        assert_eq!(lists[0].name, "Morning");
+        session
+            .save_to_server(&scope, "42", Some(&lists[0]), "")
+            .unwrap();
+        session.save_to_server(&scope, "42", None, "A & B").unwrap();
+        assert!(
+            session
+                .save_to_server(&scope, "42", Some(&lists[0]), "")
+                .is_err()
+        );
+        assert!(session.save_to_server(&scope, "42", None, "Test").is_err());
+        let requests = worker.join().unwrap();
+        assert!(requests[0].starts_with("GET /media/playlists?"));
+        assert!(requests[1].starts_with("GET /media/playlists/9 "));
+        assert!(requests[2].starts_with("PUT /media/playlists/9/items?"));
+        assert!(requests[2].contains(
+            "uri=server%3A%2F%2Fexample%2Fcom.plexapp.plugins.library%2Flibrary%2Fmetadata%2F42"
+        ));
+        assert!(requests[3].starts_with("POST /media/playlists?"));
+        assert!(requests[3].contains("title=A+%26+B"));
+        assert!(requests[4].starts_with("GET /media/playlists/9 "));
+        assert!(requests[5].starts_with("POST /media/playlists?"));
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.contains("x-plex-token: pms-only"))
+        );
+    }
+
+    #[test]
     fn servers_with_the_same_section_id_keep_separate_names_and_tokens() {
         let sections = r#"{"MediaContainer":{"Directory":[{"key":"x","type":"artist"},{"key":4,"type":"artist","title":"Music"}]}}"#;
         let (one, first) = mock(vec![(JSON, sections)]);
         let (two, second) = mock(vec![(JSON, sections)]);
         let resource = |name, owned, presence| {
             json!({"product":"Plex Media Server", "provides":"server",
-            "name":name, "owned":owned, "presence":presence, "accessToken":name})
+            "name":name, "clientIdentifier":name, "owned":owned, "presence":presence, "accessToken":name})
         };
         let resources = json!([
             resource("Shared", false, true),
@@ -523,14 +821,16 @@ mod tests {
             resource("Unreachable", true, true),
             resource("Studio", true, true)
         ]);
-        let sessions = sessions(&resources, "example", |resource| {
-            match resource["name"].as_str() {
+        let sessions = sessions(
+            &resources,
+            &account(headers("example")).device,
+            |resource| match resource["name"].as_str() {
                 Some("Home") => Server::new(&one),
                 Some("Studio") => Server::new(&two),
                 Some("Unreachable") => Err("offline".into()),
                 _ => panic!("unexpected resource"),
-            }
-        })
+            },
+        )
         .unwrap();
         assert_eq!(sessions.len(), 2);
         assert_ne!(sessions[0].cache_scope(), sessions[1].cache_scope());
@@ -563,10 +863,7 @@ mod tests {
             ),
             (JSON, album),
         ]);
-        let account = Account {
-            headers: headers("example"),
-            name: None,
-        };
+        let account = account(headers("example"));
         let server = Server::new(&base).unwrap();
         let mut cursor = Cursor::default();
         let (artists, _, more) = account
@@ -628,10 +925,7 @@ mod tests {
         ]);
         let session = Session {
             server: Server::new(&base).unwrap(),
-            login: Arc::new(Login::Plex(Account {
-                headers: headers("example"),
-                name: None,
-            })),
+            login: Arc::new(Login::Plex(account(headers("example")))),
         };
         let mut cursor = Cursor::default();
         assert!(session.browse("a", "", &mut cursor).is_err());
@@ -659,7 +953,7 @@ mod tests {
             ),
             (
                 JSON,
-                r#"{"MediaContainer":{"Metadata":[{"title":"Test","grandparentTitle":"Nord","thumb":"/library/metadata/7/thumb/2",
+                r#"{"MediaContainer":{"Metadata":[{"ratingKey":"12","title":"Test","grandparentTitle":"Nord","thumb":"/library/metadata/7/thumb/2",
                     "index":4,"parentYear":2021,"Genre":[{"tag":"Pop"}],"Media":[{"bitrate":800,
                     "Part":[{"key":"/library/parts/5/123/file.flac","Stream":[{"streamType":2,"bitDepth":16}]}]}]}]}}"#,
             ),
@@ -671,10 +965,7 @@ mod tests {
         headers.insert("X-Plex-Token", sensitive("pms-only").unwrap());
         let session = Session {
             server,
-            login: Arc::new(Login::Plex(Account {
-                headers,
-                name: None,
-            })),
+            login: Arc::new(Login::Plex(account(headers))),
         };
         let libraries = session.libraries().unwrap();
         assert_eq!(libraries.len(), 2);
@@ -683,6 +974,7 @@ mod tests {
             .browse(&libraries[1].id, "Süd & West", &mut Cursor::default())
             .unwrap();
         assert!(!more);
+        assert_eq!(tracks[0].id, "12");
         assert_eq!(tracks[0].artist, "Nord");
         assert_eq!(tracks[0].number, Some(4));
         assert_eq!(tracks[0].year, Some(2021));

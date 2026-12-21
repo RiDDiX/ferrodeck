@@ -2,6 +2,7 @@
 use super::{PlaybackError, PlaybackError::Unavailable};
 use ferrodeck_cache::{Cache, Usage as CacheInfo};
 use ferrodeck_playlists::{Format, Library, Playlist as SavedList, Track as MusicTrack};
+use ferrodeck_providers::ServerPlaylist;
 use ferrodeck_providers::browser::{Browser, LibraryItem, LibraryView, MediaLibrary, Source};
 use ferrodeck_providers::{
     self as providers, Book, Chapter, OAuth, Remote, RemoteTrack, Roon, Session, Track, Transport,
@@ -67,6 +68,19 @@ pub struct CatalogPage {
 pub struct SavedList {
     pub name: String,
     pub tracks: Vec<MusicTrack>,
+}
+
+#[derive(uniffi::Record)]
+pub struct PlaylistChoice {
+    pub name: String,
+    pub included: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct ServerPlaylist {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
 }
 
 #[uniffi::remote(Record)]
@@ -135,6 +149,7 @@ enum Challenge {
 
 enum Device {
     Http(Remote, Option<Vec<Zone>>),
+    Mpd(providers::Mpd),
     Roon(Box<Roon>),
 }
 
@@ -204,7 +219,7 @@ impl MusicLibrary {
         let source = browser
             .sources()
             .iter()
-            .find(|s| s.scope == track.provider)
+            .find(|s| s.matches_scope(&track.provider))
             .ok_or_else(missing)?;
         let session = &source.session;
         if let Some(info) = source.track(&track.id) {
@@ -213,11 +228,12 @@ impl MusicLibrary {
         let info = session
             .saved_track(&track.provider, &track.id)
             .ok_or_else(missing)?;
-        if !self.store()?.lists().iter().any(|list| {
-            list.tracks
-                .iter()
-                .any(|t| t.provider == track.provider && t.id == track.id)
-        }) {
+        if !self
+            .store()?
+            .lists()
+            .iter()
+            .any(|list| list.includes(track))
+        {
             return Err(missing());
         }
         Ok((session.clone(), info))
@@ -259,8 +275,49 @@ impl MusicLibrary {
         Ok(self.store()?.lists().to_vec())
     }
 
+    pub fn playlist_membership(&self, tracks: Vec<MusicTrack>) -> Result<Vec<bool>> {
+        Ok(self.store()?.membership(&tracks))
+    }
+
+    pub fn server_playlists(&self, track: MusicTrack) -> Result<Vec<ServerPlaylist>> {
+        let (session, _) = self.find(&track)?;
+        Ok(session.server_playlists()?)
+    }
+
+    pub fn save_to_server(
+        &self,
+        track: MusicTrack,
+        playlist: Option<ServerPlaylist>,
+        name: String,
+    ) -> Result<()> {
+        let (session, _) = self.find(&track)?;
+        session.save_to_server(&track.provider, &track.id, playlist.as_ref(), &name)?;
+        Ok(())
+    }
+
+    pub fn playlist_choices(&self, track: MusicTrack) -> Result<Vec<PlaylistChoice>> {
+        Ok(self
+            .store()?
+            .lists()
+            .iter()
+            .map(|list| PlaylistChoice {
+                name: list.name.clone(),
+                included: list.includes(&track),
+            })
+            .collect())
+    }
+
     pub fn create_list(&self, name: String) -> Result<u32> {
         Ok(self.store()?.create(&name)? as u32)
+    }
+
+    pub fn create_list_with_track(&self, name: String, track: MusicTrack) -> Result<u32> {
+        Ok(self.store()?.create_with_track(&name, track)? as u32)
+    }
+
+    pub fn undo_playlist_add(&self, index: u32, track: MusicTrack, created: bool) -> Result<()> {
+        self.store()?.undo_add(index as usize, &track, created)?;
+        Ok(())
     }
 
     pub fn rename_list(&self, index: u32, name: String) -> Result<()> {
@@ -426,6 +483,7 @@ impl MusicLibrary {
                 return Ok(Some(code));
             }
             "Navidrome" => ("Navidrome", providers::navidrome(&server, &secret)?),
+            "WebDAV" => ("WebDAV", providers::webdav(&server, &user, &secret)?),
             "Emby" => ("Emby", providers::emby(&server, &user, &secret)?),
             "Airsonic" => ("Airsonic", providers::airsonic(&server, &user, &secret)?),
             "OpenSubsonic" => (
@@ -450,24 +508,37 @@ impl MusicLibrary {
                 *self.remote.lock().map_err(|_| Unavailable)? = Some(device);
                 return Ok(None);
             }
+            "MPD" => {
+                let mpd = providers::Mpd::connect(&server)?;
+                mpd.zones()?;
+                *self.remote.lock().map_err(|_| Unavailable)? = Some(Device::Mpd(mpd));
+                return Ok(None);
+            }
             _ => return Err(PlaybackError::invalid("service")),
         };
         self.register(name, vec![session])?;
         Ok(None)
     }
 
-    pub fn confirm_login(&self) -> Result<bool> {
+    pub fn restore_plex(&self, credential: Vec<u8>) -> Result<()> {
+        self.register("Plex", providers::restore_plex(&credential)?)
+    }
+
+    /// None while pending, empty on Jellyfin approval, device credentials on Plex approval.
+    pub fn confirm_login(&self) -> Result<Option<Vec<u8>>> {
         let mut pending = self.pending.lock().map_err(|_| Unavailable)?;
         let (name, sessions) = match pending.as_ref().ok_or(Unavailable)? {
             Challenge::Plex(pin) => ("Plex", pin.poll()?),
             Challenge::Jellyfin(pin) => ("Jellyfin", pin.poll()?.map(|s| vec![s])),
         };
         let Some(sessions) = sessions else {
-            return Ok(false);
+            return Ok(None);
         };
-        pending.take();
         self.register(name, sessions)?;
-        Ok(true)
+        Ok(Some(match pending.take() {
+            Some(Challenge::Plex(pin)) => pin.credential().to_vec(),
+            _ => Vec::new(),
+        }))
     }
 
     pub fn zones(&self) -> Result<Vec<Zone>> {
@@ -478,6 +549,7 @@ impl MusicLibrary {
                     initial.take().map_or_else(|| remote.zones(), Ok)?
                 }
                 Some(Device::Roon(roon)) => roon.zones()?,
+                Some(Device::Mpd(mpd)) => mpd.zones()?,
             },
         )
     }
@@ -521,6 +593,28 @@ impl MusicLibrary {
                 remote.control(&zone, action)?;
             }
             Device::Roon(roon) => roon.control(&zone, action)?,
+            Device::Mpd(mpd) => mpd.control(&zone, action)?,
+        }
+        Ok(())
+    }
+
+    pub fn source_matches(&self, provider: String, saved: String) -> Result<bool> {
+        Ok(self
+            .browser()?
+            .sources()
+            .iter()
+            .any(|s| s.scope == provider && s.matches_scope(&saved)))
+    }
+
+    pub fn disconnect_source(&self, provider: String) -> Result<()> {
+        let mut browser = self.browser()?;
+        if !browser.sources().iter().any(|s| s.scope == provider) {
+            return Err(Unavailable);
+        }
+        let sources = browser.remove(&provider);
+        drop(browser);
+        for source in sources {
+            source.session.logout()?;
         }
         Ok(())
     }
@@ -560,6 +654,17 @@ mod tests {
             ..Default::default()
         };
         library.add_track(index, song.clone()).unwrap();
+        let next = library
+            .create_list_with_track("New".into(), song.clone())
+            .unwrap();
+        assert_eq!(
+            library.playlist_membership(vec![song.clone()]).unwrap(),
+            [true]
+        );
+        let choices = library.playlist_choices(song.clone()).unwrap();
+        assert_eq!(choices[next as usize].name, "New");
+        assert!(choices.iter().all(|list| list.included));
+        library.undo_playlist_add(next, song.clone(), true).unwrap();
         for json in [true, false] {
             let data = library.export_list(index, json).unwrap();
             let id = library
@@ -589,6 +694,13 @@ mod tests {
         );
         assert!(reopened.oauth.lock().unwrap().is_none());
         assert!(reopened.confirm_login().is_err());
+        assert!(reopened.restore_plex(vec![1; 16]).is_err());
+        assert!(
+            !reopened
+                .source_matches("Plex".into(), "Plex".into())
+                .unwrap()
+        );
+        assert!(reopened.disconnect_source("Plex".into()).is_err());
         reopened.disconnect().unwrap();
         drop(reopened);
         std::fs::remove_dir_all(path).unwrap();

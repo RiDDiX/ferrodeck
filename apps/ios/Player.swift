@@ -9,7 +9,7 @@ struct Track {
     var artist = ""
     var album = ""
     var cover: UIImage?
-    var tint: UIColor?
+    var palette: CoverPalette?
 
     static func thumbnail(_ data: Data, size: Int) -> CGImage? {
         guard data.count <= 8 * 1024 * 1024,
@@ -33,24 +33,17 @@ struct Track {
               let pixels = sample.data?.assumingMemoryBound(to: UInt8.self) else { return }
         sample.interpolationQuality = .none
         sample.draw(image, in: CGRect(x: 0, y: 0, width: 32, height: 32))
-        var red = 0, green = 0, blue = 0, count = 0
+        var samples = [UInt32]()
+        samples.reserveCapacity(1024)
         for offset in stride(from: 0, to: 4096, by: 4) {
-            let alpha = Int(pixels[offset + 3])
+            let alpha = UInt32(pixels[offset + 3])
             if alpha < 128 { continue }
-            let r = Int(pixels[offset]) * 255 / alpha
-            let g = Int(pixels[offset + 1]) * 255 / alpha
-            let b = Int(pixels[offset + 2]) * 255 / alpha
-            if max(r, g, b) - min(r, g, b) < 20 { continue }
-            red += r
-            green += g
-            blue += b
-            count += 1
+            let r = UInt32(pixels[offset]) * 255 / alpha
+            let g = UInt32(pixels[offset + 1]) * 255 / alpha
+            let b = UInt32(pixels[offset + 2]) * 255 / alpha
+            samples.append(alpha << 24 | r << 16 | g << 8 | b)
         }
-        if count > 0 {
-            let total = CGFloat(count * 255)
-            tint = UIColor(red: CGFloat(red) / total, green: CGFloat(green) / total,
-                           blue: CGFloat(blue) / total, alpha: 1)
-        }
+        palette = coverPalette(pixels: samples)
     }
 
     static func read(_ url: URL) async -> Track {
@@ -173,6 +166,7 @@ final class Player {
     private var pauseRequested = false
     private(set) var busy = false
     private(set) var queue: [MusicTrack] = []
+    var playlistRevision = 0
     private var queuedCatalog: MusicLibrary?
     private(set) var chapters: [Chapter] = []
     private var selectedFiles: [String: URL] = [:]
@@ -190,6 +184,8 @@ final class Player {
     private(set) var status: PlaybackStatus?
     var error: String?
     var deck = false
+    var analyzing = false
+    private(set) var spectrum = [Float]()
     var visible = true
     var volume: Float = 1
     var bands = [Float](repeating: 0, count: 10)
@@ -254,8 +250,11 @@ final class Player {
         return try URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
     }
 
-    func disconnect() async throws {
-        if let current, !current.provider.isEmpty {
+    func disconnect(provider: String? = nil) async throws {
+        let library = try await Store.shared.library()
+        let playing = current?.provider ?? ""
+        let disconnectPlaying = try provider.map { try library.sourceMatches(provider: $0, saved: playing) } ?? true
+        if !playing.isEmpty && disconnectPlaying {
             tags?.cancel()
             try audio.core.stop()
             track = nil
@@ -266,8 +265,10 @@ final class Player {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
-        let library = try await Store.shared.library()
-        try await Task.detached { try library.disconnect() }.value
+        try await Task.detached {
+            if let provider { try library.disconnectSource(provider: provider) }
+            else { try library.disconnect() }
+        }.value
     }
 
     func saveProgress() {
@@ -285,6 +286,7 @@ final class Player {
         guard !busy, queue.indices.contains(next) else { return }
         saveProgress()
         tags?.cancel()
+        spectrum = []
         chapters = []
         index = next
         track = nil
@@ -307,8 +309,11 @@ final class Player {
                 var info = initial
                 if let url { info = await Track.read(url) }
                 else if let library = try? await Store.shared.library() {
-                    let bytes = await Task.detached { try? library.cover(track: item) }.value
-                    if let bytes { info.artwork(bytes) }
+                    info = await Task.detached {
+                        var result = initial
+                        if let bytes = try? library.cover(track: item) { result.artwork(bytes) }
+                        return result
+                    }.value
                 }
                 guard !Task.isCancelled else { return }
                 self.track = info
@@ -380,7 +385,7 @@ final class Player {
 
     func monitor() async {
         while visible && playing && !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(deck ? 100 : 200))
+            try? await Task.sleep(for: .milliseconds(deck || analyzing ? 100 : 200))
             guard !Task.isCancelled else { return }
             if !busy { refresh() }
         }
@@ -392,6 +397,9 @@ final class Player {
         do {
             let state = try audio.core.status()
             status = state
+            if state.playing && visible && analyzing, let levels = try? audio.core.spectrum(), !levels.isEmpty {
+                spectrum = levels
+            }
             if !state.playing { finish(state) }
         } catch {
             self.error = Display.text("Playback status unavailable.")

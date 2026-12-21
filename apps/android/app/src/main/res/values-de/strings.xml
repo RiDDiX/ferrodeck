@@ -119,4 +119,26 @@
     <string name="queued">Eingereiht</string>
     <string name="previous_page">Vorherige Seite</string>
     <string name="next_page">Nächste Seite</string>
+    <string name="add_to_playlist">Zur Playlist hinzufügen</string>
+    <string name="already_added">Schon hinzugefügt</string>
+    <string name="add_again">Erneut hinzufügen</string>
+    <string name="added_to">Zu %1$s hinzugefügt</string>
+    <string name="undo">Rückgängig</string>
+    <string name="new_playlist">Neue Playlist</string>
+    <string name="create_add">Erstellen und hinzufügen</string>
+    <string name="queue">Warteschlange</string>
+    <string name="show_spectrum">Spektrum anzeigen</string>
+    <string name="hide_spectrum">Spektrum ausblenden</string>
+    <string name="mpd_hint">Gib die private IPv4-Adresse und den Port eines MPD-Servers ohne Passwort in einem vertrauenswürdigen LAN ein.</string>
+    <string name="webdav_hint">Gib die HTTPS-Adresse eines WebDAV-Musikordners ein. Dateien werden nur gelesen.</string>
+    <string name="server_playlists">Server-Playlists</string>
+    <string name="save_to_server">Auf Server speichern</string>
+    <string name="check_server">Bitte vor einem erneuten Versuch den Server prüfen.</string>
+    <string name="plex_save_error">Plex-Anmeldung konnte nicht gespeichert werden. Nur für diese Sitzung verbunden.</string>
+    <string name="remember_plex">Plex-Anmeldung auf diesem Gerät speichern</string>
+    <string name="restore_plex">Gespeicherte Plex-Anmeldung verwenden</string>
+    <string name="disconnect_server">Server trennen</string>
+    <string name="no_saved_plex">Keine Plex-Anmeldung gespeichert.</string>
+    <string name="fixed_colors">Feste Farben verwenden</string>
+    <string name="artwork_colors">Coverfarben verwenden</string>
 </resources>

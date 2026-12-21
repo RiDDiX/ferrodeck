@@ -3,20 +3,26 @@
 mod bookshelf;
 pub mod browser;
 mod catalog;
+mod mpd;
 pub use catalog::{Cursor, Library};
+pub use mpd::Mpd;
 mod oauth;
 pub use oauth::{OAuth, OAuthTokens};
+mod playlist;
 mod plex;
 mod remote;
 mod roon;
 mod services;
 mod stream;
+mod webdav;
+pub use webdav::webdav;
 #[cfg(test)]
 mod tests;
 
 pub use bookshelf::{Book, Chapter, audiobookshelf};
 pub use ferrodeck_provider_core::{Service, Track};
-pub use plex::{PlexChallenge, begin_plex};
+pub use playlist::{ServerPlaylist, playlist_service};
+pub use plex::{PlexChallenge, begin_plex, restore_plex};
 pub use remote::{Remote, RemoteTrack, Transport, Zone};
 pub use roon::Roon;
 pub use services::SERVICES;
@@ -40,6 +46,15 @@ use uuid::Uuid;
 const INVALID: &str = "Invalid server response.";
 const SERVER: &str = "Enter an HTTPS server address without credentials, parameters or a fragment.";
 const LIMIT: usize = 200;
+
+fn lan_endpoint(server: &str) -> Result<std::net::SocketAddrV4, String> {
+    server
+        .trim()
+        .parse::<std::net::SocketAddrV4>()
+        .ok()
+        .filter(|s| s.port() != 0 && (s.ip().is_private() || s.ip().is_loopback()))
+        .ok_or_else(|| "Enter a private IPv4 address and port.".into())
+}
 
 #[derive(Clone)]
 struct Server {
@@ -76,6 +91,7 @@ impl Server {
             .push("");
         let client = Client::builder()
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
@@ -277,6 +293,10 @@ impl Challenge {
 }
 
 enum Login {
+    WebDav {
+        user: String,
+        password: zeroize::Zeroizing<String>,
+    },
     Plex(plex::Account),
     MediaBrowser {
         headers: HeaderMap,
@@ -465,16 +485,21 @@ impl Session {
 
     /// Saved IDs may fall outside the current catalog page.
     pub fn saved_track(&self, scope: &str, id: &str) -> Option<Track> {
-        if scope != self.cache_scope() || id.len() > 256 {
+        if id.len() > 256 && !matches!(&*self.login, Login::WebDav { .. })
+            || (scope != self.cache_scope() && !self.legacy_scope(scope))
+        {
             return None;
         }
         let valid = match &*self.login {
-            Login::Plex(_) => plex::media_key(id, false),
+            Login::WebDav { .. } => webdav::audio_path(id).is_ok(),
+            Login::Plex(_) => plex::track_id(id),
             Login::MediaBrowser { .. } => media_browser_id(id),
             Login::Audiobookshelf(_) | Login::Subsonic { .. } => path_id(id).is_ok(),
         };
         valid.then(|| Track {
             id: id.into(),
+            cover_id: (matches!(&*self.login, Login::Plex(_)) && !id.starts_with('/'))
+                .then(|| format!("/library/metadata/{id}/thumb")),
             ..Track::default()
         })
     }
@@ -482,6 +507,16 @@ impl Session {
     fn media(&self, id: &str, size: Option<u32>, start: u64) -> Result<Response, String> {
         let cover = size.is_some();
         let request = match &*self.login {
+            Login::WebDav { user, password } => {
+                if cover {
+                    return Err(INVALID.into());
+                }
+                let url = webdav::file_url(&self.server, id)?;
+                self.server
+                    .client
+                    .get(url)
+                    .basic_auth(user, Some(password.as_str()))
+            }
             Login::Audiobookshelf(account) => account.media(&self.server, id, cover)?,
             Login::Plex(library) => library.media(&self.server, id, cover)?,
             Login::MediaBrowser { headers, .. } => {
@@ -510,6 +545,7 @@ impl Session {
         };
         let response = match &*self.login {
             Login::Audiobookshelf(account) => account.request(&self.server, request)?,
+            Login::Plex(account) => account.request(&self.server, request)?,
             _ => perform(request)?,
         };
         let response = if !cover && response.status() == 206 {

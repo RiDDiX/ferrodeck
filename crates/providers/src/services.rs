@@ -85,4 +85,16 @@ pub static SERVICES: &[Service] = &[
         detail: "Requires formPost v1. Enter a username and password, or leave the username blank and enter an API key.",
         url: None,
     },
+    Service {
+        name: "WebDAV",
+        method: "Username and password",
+        detail: "Enter the HTTPS address of a WebDAV music folder. Files are read only.",
+        url: None,
+    },
+    Service {
+        name: "MPD",
+        method: "Remote control",
+        detail: "Enter the private IPv4 address and port of a password-free MPD server on a trusted LAN.",
+        url: None,
+    },
 ];

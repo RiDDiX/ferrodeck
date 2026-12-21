@@ -3,7 +3,7 @@ use ferrodeck_cache::Cache;
 use ferrodeck_core::{Queue, clock};
 use ferrodeck_playlists::Track as Entry;
 use ferrodeck_providers::browser::{Browser, Discovery, Hits, LibraryView, Search, Source};
-use ferrodeck_providers::{Book, Session, Track, Transfer};
+use ferrodeck_providers::{Book, ServerPlaylist, Session, Track, Transfer};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     path::{Path, PathBuf},
@@ -16,14 +16,17 @@ use std::{
 };
 
 use crate::{
-    LibraryPanel, LibraryTab, PlayerWindow, ResultRow, library,
+    CollectionState, LibraryPanel, LibraryTab, PlayerWindow, ResultRow, library,
     media::{Metadata, file_entry, local},
 };
 
 pub enum Command {
     Files(Vec<PathBuf>),
+    Folder(PathBuf),
+    Scanned(Weak<()>, crate::folder::Scan),
+    CancelFolder,
     Tags(Weak<()>, usize, Vec<Entry>),
-    Connected(Vec<Source>),
+    Connected(Vec<Source>, bool),
     Refresh(String, LibraryTab),
     Refreshed(Discovery, String, LibraryTab),
     Search(i32, String, LibraryTab),
@@ -31,9 +34,11 @@ pub enum Command {
     Tab(LibraryTab),
     Navigate(Option<(i32, String, String)>),
     Results(Box<Search>, Result<(Hits, bool), String>, bool),
-    Browse(&'static str),
-    Disconnect(&'static str),
+    Browse(&'static str, String),
+    Disconnect(&'static str, String),
     Playlist(String, Vec<Entry>, usize),
+    ServerLists(Entry, i32),
+    ServerSave(String, String, Option<ServerPlaylist>, String),
     Chapter(i32),
     Select(i32),
     Toggle,
@@ -43,11 +48,40 @@ pub enum Command {
     Eq([f32; 10], f32),
     Mode(bool, bool),
     Deck(bool),
+    Spectrum(bool),
     Visible(bool),
     Loaded(Transfer, Result<Box<Loaded>, String>),
     Cover(Transfer, image::RgbaImage),
     Finished,
     Close,
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    pub rows: Mutex<Vec<Entry>>,
+    pub playing: Mutex<Option<Entry>>,
+}
+
+impl Catalog {
+    pub fn track(&self, index: i32) -> Option<Entry> {
+        if index == -1 {
+            self.playing.lock().unwrap().clone()
+        } else {
+            self.rows.lock().unwrap().get(index as usize).cloned()
+        }
+    }
+}
+
+#[test]
+fn picker_keeps_the_playing_track_when_browsing_another_source() {
+    let catalog = Catalog::default();
+    let playing = file_entry(Path::new("playing.flac"));
+    let visible = file_entry(Path::new("visible.flac"));
+    *catalog.playing.lock().unwrap() = Some(playing.clone());
+    catalog.rows.lock().unwrap().push(visible.clone());
+    assert_eq!(catalog.track(-1), Some(playing));
+    assert_eq!(catalog.track(0), Some(visible));
+    assert_eq!(catalog.track(1), None);
 }
 
 fn entry(scope: &str, t: &Track) -> Entry {
@@ -212,14 +246,16 @@ struct Playback {
     cache: Cache,
     files: Arc<Vec<Entry>>,
     scan: Arc<()>,
+    folder: Option<Arc<()>>,
     browser: Browser,
     location: library::Location,
-    catalog: Arc<Mutex<Vec<Entry>>>,
+    catalog: Arc<Catalog>,
     active: Arc<Vec<Entry>>,
     visible_list: Arc<Vec<Entry>>,
     reading: Option<Reading>,
     positions: Sender<(Session, String, f64, f64)>,
     deck: bool,
+    spectrum: bool,
     visible: bool,
     transfer: Option<Transfer>,
     last_position: u64,
@@ -251,9 +287,10 @@ impl Playback {
         let current = self.current_row();
         self.update(move |ui| {
             let titles = captions(0, &list, -1).collect::<Vec<_>>();
-            *catalog.lock().unwrap() = list;
+            *catalog.rows.lock().unwrap() = list;
             ui.set_queue_name(source);
             ui.set_titles(ModelRc::new(VecModel::from(titles)));
+            ui.global::<CollectionState>().invoke_refresh_saved(false);
             ui.set_current(current);
         });
     }
@@ -283,7 +320,11 @@ impl Playback {
         self.update(move |ui| {
             let titles = ui.get_titles();
             if let Some(model) = titles.as_any().downcast_ref::<VecModel<ResultRow>>() {
-                update_rows(model, &catalog, start, rows, library);
+                let append = start == model.row_count();
+                update_rows(model, &catalog.rows, start, rows, library);
+                if append {
+                    ui.global::<CollectionState>().invoke_refresh_saved(false);
+                }
             }
         });
     }
@@ -321,7 +362,7 @@ impl Playback {
             .browser
             .sources()
             .iter()
-            .find(|l| l.scope == t.provider)?;
+            .find(|l| l.matches_scope(&t.provider))?;
         let track = lib.track(&t.id).cloned().or_else(|| {
             let mut track = lib.session.saved_track(&t.provider, &t.id)?;
             track.title.clone_from(&t.title);
@@ -368,7 +409,10 @@ impl Playback {
         self.player.stop();
         self.monitoring = false;
         self.last_position = u64::MAX;
-        self.update(|ui| {
+        let catalog = self.catalog.clone();
+        self.update(move |ui| {
+            *catalog.playing.lock().unwrap() = None;
+            ui.global::<CollectionState>().set_playing_saved(false);
             ui.set_track(Default::default());
             ui.set_chapters(Default::default());
             ui.set_current(-1);
@@ -441,7 +485,15 @@ impl Playback {
             .and_then(|i| self.remote(i))
             .map_or("Local", |(l, _)| l.name);
         let index = self.current_row();
+        let catalog = self.catalog.clone();
+        let playing = self
+            .queue
+            .current()
+            .and_then(|i| self.active.get(i))
+            .cloned();
         self.update(move |ui| {
+            *catalog.playing.lock().unwrap() = playing;
+            ui.global::<CollectionState>().invoke_refresh_saved(true);
             ui.set_current(index);
             ui.set_track(meta.view(source));
             ui.set_total(
@@ -569,8 +621,88 @@ impl Playback {
         });
     }
 
+    fn show_accounts(&self, name: &'static str) {
+        let Some(index) = crate::SERVICES.iter().position(|s| s.name == name) else {
+            return;
+        };
+        let (labels, scopes): (Vec<_>, Vec<_>) = self
+            .browser
+            .sources()
+            .iter()
+            .filter(|s| s.name == name && !s.label.is_empty())
+            .map(|s| (s.label.clone(), s.scope.clone()))
+            .unzip();
+        self.update(move |ui| {
+            let model = ui.get_services();
+            if let Some(mut item) = model.row_data(index) {
+                item.accounts = ModelRc::new(VecModel::from(
+                    labels
+                        .into_iter()
+                        .map(SharedString::from)
+                        .collect::<Vec<_>>(),
+                ));
+                item.scopes = ModelRc::new(VecModel::from(
+                    scopes
+                        .into_iter()
+                        .map(SharedString::from)
+                        .collect::<Vec<_>>(),
+                ));
+                model.set_row_data(index, item);
+            }
+        });
+    }
+
     fn dispatch(&mut self, command: Command) {
+        if self.folder.is_some()
+            && matches!(
+                command,
+                Command::CancelFolder
+                    | Command::Files(_)
+                    | Command::Playlist(..)
+                    | Command::Select(_)
+                    | Command::Search(..)
+                    | Command::Navigate(_)
+                    | Command::Tab(_)
+            )
+        {
+            self.folder = None;
+            self.update(|ui| ui.set_scanning_folder(false));
+        }
         match command {
+            Command::CancelFolder => (),
+            Command::Folder(path) => {
+                let live = Arc::downgrade(self.folder.insert(Arc::new(())));
+                let tx = self.tx.clone();
+                self.update(|ui| ui.set_scanning_folder(true));
+                thread::spawn(move || {
+                    let result = crate::folder::scan(&path, &live);
+                    if live.strong_count() > 0
+                        && let Some(tx) = tx.upgrade()
+                    {
+                        let _ = tx.send(Command::Scanned(live, result));
+                    }
+                });
+            }
+            Command::Scanned(live, result) => {
+                if live.strong_count() == 0 {
+                    return;
+                }
+                self.folder = None;
+                self.update(|ui| ui.set_scanning_folder(false));
+                match result {
+                    Err(error) => self.update(move |ui| ui.set_message(error.into())),
+                    Ok((paths, skipped)) => {
+                        self.dispatch(Command::Files(paths));
+                        if skipped {
+                            self.update(|ui| {
+                                if ui.get_message().is_empty() {
+                                    ui.set_message("Some folders could not be read.".into());
+                                }
+                            });
+                        }
+                    }
+                }
+            }
             Command::Files(paths) => {
                 if paths.is_empty() {
                     return;
@@ -612,20 +744,31 @@ impl Playback {
                     self.file_tags(start, rows);
                 }
             }
-            Command::Connected(sources) => {
-                let Some(name) = sources.first().map(|s| s.name) else {
+            Command::Connected(sources, browse) => {
+                let Some((scope, name)) = sources.first().map(|s| (s.scope.clone(), s.name)) else {
                     return;
                 };
                 for source in sources {
                     self.browser.add(source);
                 }
-                self.dispatch(Command::Browse(name));
+                self.show_accounts(name);
+                if browse {
+                    let index = self
+                        .browser
+                        .libraries()
+                        .iter()
+                        .position(|l| l.provider == scope)
+                        .map_or(0, |i| i as i32 + 1);
+                    self.dispatch(Command::Search(index, String::new(), LibraryTab::None));
+                } else if self.location.index() >= 0 {
+                    self.search(self.location.clone(), false);
+                }
             }
-            Command::Browse(name) => {
+            Command::Browse(name, scope) => {
                 let libraries = self.browser.libraries();
                 let index = libraries
                     .iter()
-                    .position(|l| l.service == name)
+                    .position(|l| l.service == name && (scope.is_empty() || l.provider == scope))
                     .map_or(0, |i| i as i32 + 1);
                 self.dispatch(Command::Search(index, String::new(), LibraryTab::None));
             }
@@ -719,11 +862,15 @@ impl Playback {
                     ui.set_has_more(more);
                 });
             }
-            Command::Disconnect(name) => {
-                let sources = self.browser.remove(name);
+            Command::Disconnect(name, scope) => {
+                let sources = self
+                    .browser
+                    .remove(if scope.is_empty() { name } else { &scope });
+                self.show_accounts(name);
                 if !sources.is_empty() {
-                    let removed =
-                        |track: &Entry| sources.iter().any(|lib| lib.scope == track.provider);
+                    let removed = |track: &Entry| {
+                        sources.iter().any(|lib| lib.matches_scope(&track.provider))
+                    };
                     if self
                         .queue
                         .current()
@@ -754,18 +901,41 @@ impl Playback {
                     });
                 }
             }
-            Command::Playlist(name, tracks, start) => {
-                let catalog: Vec<_> = self
-                    .files
+            Command::ServerLists(track, request) => {
+                let session = self
+                    .browser
+                    .sources()
                     .iter()
-                    .cloned()
-                    .chain(
-                        self.browser
-                            .sources()
-                            .iter()
-                            .flat_map(|source| source.known().map(|t| entry(&source.scope, t))),
-                    )
-                    .collect();
+                    .find(|s| s.scope == track.provider)
+                    .map(|s| s.session.clone());
+                if let Some(tx) = self.tx.upgrade() {
+                    crate::collections::load_server(self.ui.clone(), tx, session, track, request);
+                }
+            }
+            Command::ServerSave(scope, id, list, name) => {
+                let session = self
+                    .browser
+                    .sources()
+                    .iter()
+                    .find(|s| s.scope == scope)
+                    .map(|s| s.session.clone());
+                let ui = self.ui.clone();
+                thread::spawn(move || {
+                    let result = session
+                        .ok_or_else(|| "This action is unavailable.".to_string())
+                        .and_then(|s| s.save_to_server(&scope, &id, list.as_ref(), &name));
+                    let _ = ui.upgrade_in_event_loop(move |ui| {
+                        let state = ui.global::<CollectionState>();
+                        state.set_saving(false);
+                        match result {
+                            Ok(()) => state.set_server_added(list.map_or(name, |l| l.name).into()),
+                            Err(error) => state.set_save_error(error.into()),
+                        }
+                    });
+                });
+            }
+            Command::Playlist(name, tracks, start) => {
+                let mut catalog = None;
                 let mut selected = 0;
                 let mut resolved = vec![];
                 let len = tracks.len();
@@ -773,16 +943,33 @@ impl Playback {
                     if i == start {
                         selected = resolved.len();
                     }
-                    if !t.path.is_empty() && Path::new(&t.path).is_file() {
-                        resolved.push(t);
-                    } else if let Some(track) = t.resolve(&catalog) {
-                        resolved.push(track.clone());
+                    if !t.path.is_empty() {
+                        if Path::new(&t.path).is_file() {
+                            resolved.push(t);
+                            continue;
+                        }
+                        let known = catalog.get_or_insert_with(|| {
+                            self.files
+                                .iter()
+                                .cloned()
+                                .chain(self.browser.sources().iter().flat_map(|source| {
+                                    source.known().map(|t| entry(&source.scope, t))
+                                }))
+                                .collect::<Vec<_>>()
+                        });
+                        if let Some(track) = t.resolve(known) {
+                            resolved.push(track.clone());
+                            continue;
+                        }
                     } else if self.browser.sources().iter().any(|lib| {
-                        lib.scope == t.provider
-                            && lib.session.saved_track(&t.provider, &t.id).is_some()
+                        lib.matches_scope(&t.provider)
+                            && (lib.track(&t.id).is_some()
+                                || lib.session.saved_track(&t.provider, &t.id).is_some())
                     }) {
                         resolved.push(t);
-                    } else if i == start {
+                        continue;
+                    }
+                    if i == start {
                         self.update(|ui| {
                             ui.set_message(
                                 "Track unavailable. Open the file or connect the source.".into(),
@@ -883,8 +1070,7 @@ impl Playback {
                 self.update(move |ui| {
                     if !transfer.cancelled() {
                         let mut view = ui.get_track();
-                        view.tint = crate::media::tint(&image);
-                        view.cover = crate::media::artwork(image);
+                        view.set_artwork(image);
                         ui.set_track(view);
                     }
                 });
@@ -937,6 +1123,7 @@ impl Playback {
             Command::Volume(v) => self.player.set_volume(v),
             Command::Mode(shuffle, repeat) => self.queue.mode(shuffle, repeat),
             Command::Deck(deck) => self.deck = deck,
+            Command::Spectrum(enabled) => self.spectrum = enabled,
             Command::Visible(value) => self.visible = value,
             Command::Eq(bands, preamp) => self.player.set_eq(bands, preamp),
             Command::Finished => (), // Check the current output below, including after a late wakeup.
@@ -972,6 +1159,11 @@ impl Playback {
         self.last_position = second;
         let rate = self.player.output_rate();
         let playing = self.player.playing();
+        let spectrum = if self.spectrum {
+            self.player.spectrum()
+        } else {
+            None
+        };
         let [left, right] = if self.deck && playing {
             self.player.peaks().map(meter)
         } else {
@@ -997,6 +1189,12 @@ impl Playback {
             ui.set_playing(playing);
             ui.set_left(left);
             ui.set_right(right);
+            if let Some(levels) = spectrum {
+                let bars = ui.get_spectrum();
+                for (i, level) in levels.into_iter().enumerate() {
+                    bars.set_row_data(i, level);
+                }
+            }
         });
     }
 }
@@ -1012,16 +1210,13 @@ fn stereo_meter_uses_dbfs() {
     assert!((meter(10f32.powf(-24. / 20.)) - 0.5).abs() < 1e-5);
 }
 
-pub fn start(
-    ui: &PlayerWindow,
-    cache: Cache,
-    catalog: Arc<Mutex<Vec<Entry>>>,
-) -> Arc<Sender<Command>> {
+pub fn start(ui: &PlayerWindow, cache: Cache, catalog: Arc<Catalog>) -> Arc<Sender<Command>> {
     let (tx, rx) = mpsc::channel();
     let tx = Arc::new(tx);
     let sender = Arc::downgrade(&tx);
     let weak = ui.as_weak();
     let volume = ui.get_volume();
+    ui.set_spectrum(VecModel::from_slice(&[0.; 24]));
     let (positions, updates) = mpsc::channel::<(Session, String, f64, f64)>();
     let (flushed, done) = mpsc::channel();
     let warning = ui.as_weak();
@@ -1043,6 +1238,7 @@ pub fn start(
             queue: Queue::default(),
             files: Arc::default(),
             scan: Arc::default(),
+            folder: None,
             cache,
             catalog,
             active: Arc::default(),
@@ -1052,6 +1248,7 @@ pub fn start(
             reading: None,
             positions,
             deck: false,
+            spectrum: false,
             visible: true,
             transfer: None,
             last_position: u64::MAX,

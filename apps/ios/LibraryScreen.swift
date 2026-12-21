@@ -1,6 +1,196 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct PlaylistSelection: Identifiable {
+    let id = UUID()
+    let track: MusicTrack
+}
+
+struct PlaylistStar: View {
+    let track: MusicTrack
+    let index: Int
+    @Binding var selection: PlaylistSelection?
+    let saved: [Bool]
+
+    var body: some View {
+        let included = saved.indices.contains(index) && saved[index]
+        Button {
+            selection = PlaylistSelection(track: track)
+        } label: {
+            Image(systemName: included ? "star.fill" : "star").frame(width: 44, height: 44)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(Display.text("Add to playlist") + " · " + track.label)
+        .accessibilityValue(included ? Display.text("Already added") : "")
+    }
+}
+
+private struct MembershipRequest: Equatable {
+    let tracks: [MusicTrack]
+    let revision: Int
+}
+
+extension View {
+    @MainActor func playlistPicker(_ player: Player, tracks: [MusicTrack],
+                                   selection: Binding<PlaylistSelection?>, saved: Binding<[Bool]>) -> some View {
+        self.sheet(item: selection) { item in
+            PlaylistPicker(player: player, track: item.track)
+        }
+        .task(id: MembershipRequest(tracks: tracks, revision: player.playlistRevision)) {
+            guard !tracks.isEmpty else { saved.wrappedValue = []; return }
+            let flags = try? await Task.detached {
+                let library = try await Store.shared.library()
+                return try library.playlistMembership(tracks: tracks)
+            }.value
+            if !Task.isCancelled { saved.wrappedValue = flags ?? [] }
+        }
+    }
+}
+
+private struct PlaylistPicker: View {
+    let player: Player
+    let track: MusicTrack
+    @Environment(\.dismiss) private var dismiss
+    @State private var choices: [PlaylistChoice] = []
+    @State private var name = ""
+    @State private var busy = true
+    @State private var failure: String?
+    @State private var added: UInt32?
+    @State private var created = false
+    @State private var server = false
+    @State private var lists: [ServerPlaylist] = []
+    @State private var confirm: Int?
+    @State private var sent: String?
+    @State private var uncertain = false
+
+    private var service: String { playlistService(provider: track.provider, id: track.id) }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Text(track.label).font(.headline)
+                if busy { ProgressView() }
+                if let failure { Text(failure).foregroundStyle(.red) }
+                if server && failure != nil {
+                    if uncertain { Text("Please check the server before trying again.") }
+                } else if let sent {
+                    Text(Display.text("Added to %@", sent))
+                } else if let confirm {
+                    Text(confirm < 0 ? name : lists[confirm].name)
+                    Button("Save to server") { send(confirm) }
+                } else if let added {
+                    Text(Display.text("Added to %@", created ? name : choices[Int(added)].name))
+                    Button("Undo") { save(nil) }
+                } else {
+                    if !server && !service.isEmpty {
+                        Button(Display.text("Server playlists") + " · " + service) {
+                            failure = nil
+                            name = ""
+                            busy = true
+                            server = true
+                        }
+                    }
+                    Section("New playlist") {
+                        TextField("Playlist name", text: $name)
+                        Button("Create and add") {
+                            if server { confirm = -1 } else { save(nil) }
+                        }
+                            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if server {
+                        ForEach(lists.indices, id: \.self) { i in
+                            Button(lists[i].name) { confirm = i }
+                        }
+                    } else {
+                        ForEach(choices.indices, id: \.self) { i in
+                            Button { save(UInt32(i)) } label: {
+                                HStack {
+                                    Text(choices[i].name)
+                                    Spacer()
+                                    if choices[i].included { Label("Add again", systemImage: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .disabled(busy)
+            .navigationTitle(server ? Display.text("Server playlists") + " · " + service : Display.text("Add to playlist"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                Button(added == nil && sent == nil ? Display.text("Cancel") : Display.text("Done")) { dismiss() }
+                    .disabled(busy)
+            }
+        }
+        .interactiveDismissDisabled(busy)
+        .task(id: server) {
+            defer { busy = false }
+            do {
+                let library = try await Store.shared.library()
+                if server {
+                    lists = try await Task.detached { try library.serverPlaylists(track: track) }.value
+                } else {
+                    choices = try await Task.detached { try library.playlistChoices(track: track) }.value
+                }
+            } catch { failure = (error as? PlaybackError)?.message ?? Display.text("Couldn’t open the library.") }
+        }
+    }
+
+    private func send(_ index: Int) {
+        guard !busy else { return }
+        busy = true
+        let list = index < 0 ? nil : lists[index]
+        let title = list?.name ?? name.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            defer { busy = false }
+            do {
+                let library = try await Store.shared.library()
+                try await Task.detached {
+                    try library.saveToServer(track: track, playlist: list, name: list == nil ? title : "")
+                }.value
+                sent = title
+            } catch {
+                uncertain = true
+                failure = (error as? PlaybackError)?.message ?? Display.text("Couldn’t process the playlist.")
+            }
+        }
+    }
+
+    private func save(_ index: UInt32?) {
+        guard !busy else { return }
+        busy = true
+        failure = nil
+        let undo = added
+        let newList = created
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            defer { busy = false }
+            do {
+                let library = try await Store.shared.library()
+                if undo == nil { try player.rememberFile(track) }
+                let result = try await Task.detached { () throws -> UInt32? in
+                    if let undo {
+                        try library.undoPlaylistAdd(index: undo, track: track, created: newList)
+                        return nil
+                    }
+                    if let index {
+                        try library.addTrack(index: index, track: track)
+                        return index
+                    }
+                    return try library.createListWithTrack(name: title, track: track)
+                }.value
+                player.playlistRevision += 1
+                if undo != nil { dismiss() }
+                else {
+                    name = title
+                    created = index == nil
+                    added = result
+                }
+            } catch { failure = (error as? PlaybackError)?.message ?? Display.text("Couldn’t process the playlist.") }
+        }
+    }
+}
+
 struct LibraryScreen: View {
     let player: Player
     @Environment(\.dismiss) private var dismiss
@@ -266,6 +456,7 @@ private struct PlaylistEditor: View {
             do {
                 let result = try await Task.detached { (try change(), try library.lists()) }.value
                 lists = result.1
+                player.playlistRevision += 1
                 selected = result.0
                 name = ""
             } catch { failed = true }

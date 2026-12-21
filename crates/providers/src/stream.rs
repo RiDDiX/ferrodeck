@@ -52,14 +52,26 @@ pub struct AudioStream {
     eof: bool,
 }
 
+fn scope(provider: &str, server: &str, account: &str) -> String {
+    use ring::digest::{Context, SHA256};
+    use std::fmt::Write;
+    let mut hash = Context::new(&SHA256);
+    hash.update(server.as_bytes());
+    hash.update(&[0]);
+    hash.update(account.as_bytes());
+    let mut scope = format!("{provider}-");
+    for byte in hash.finish().as_ref() {
+        write!(scope, "{byte:02x}").unwrap();
+    }
+    scope
+}
+
 impl Session {
     /// Separate accounts, servers and protocols even when media IDs match.
     pub fn cache_scope(&self) -> String {
-        use ring::digest::{Context, SHA256};
-        use std::fmt::Write;
         let (provider, account): (&str, &str) = match &*self.login {
-            // The Plex adapter accepts only the verified server owned by the user.
-            Login::Plex(_) => ("Plex", ""),
+            // A verified, owned server can move between local and remote addresses.
+            Login::Plex(plex) => return scope("Plex", &plex.machine, ""),
             Login::MediaBrowser { headers, user } => {
                 if headers.contains_key("x-emby-token") {
                     ("Emby", user)
@@ -67,6 +79,7 @@ impl Session {
                     ("Jellyfin", user)
                 }
             }
+            Login::WebDav { user, .. } => ("WebDAV", user),
             Login::Audiobookshelf(account) => ("Audiobookshelf", &account.1),
             // OpenSubsonic ping omits the account ID for API key authentication.
             Login::Subsonic { service, auth } => match auth {
@@ -75,21 +88,26 @@ impl Session {
                 SubsonicAuth::Account { username, .. } => (service, username),
             },
         };
-        let mut hash = Context::new(&SHA256);
-        hash.update(self.server.base.as_str().as_bytes());
-        hash.update(&[0]);
-        hash.update(account.as_bytes());
-        let mut scope = format!("{provider}-");
-        for byte in hash.finish().as_ref() {
-            write!(scope, "{byte:02x}").unwrap();
-        }
-        scope
+        scope(provider, self.server.base.as_str(), account)
+    }
+
+    pub(super) fn legacy_scope(&self, saved: &str) -> bool {
+        matches!(&*self.login, Login::Plex(_))
+            && saved.starts_with("Plex-")
+            && saved == scope("Plex", self.server.base.as_str(), "")
     }
 
     pub fn stream(&self, id: &str, transfer: Transfer) -> Result<AudioStream, String> {
         if transfer.cancelled() {
             return Err("Cancelled.".into());
         }
+        let part;
+        let id = if let Login::Plex(account) = &*self.login {
+            part = account.part(&self.server, id)?;
+            part.as_str()
+        } else {
+            id
+        };
         let response = self.media(id, None, 0)?;
         let ranges = response.status() == 206;
         let length = if ranges {

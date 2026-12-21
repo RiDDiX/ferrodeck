@@ -130,4 +130,26 @@
     <string name="queued">Queued</string>
     <string name="previous_page">Previous page</string>
     <string name="next_page">Next page</string>
+    <string name="add_to_playlist">Add to playlist</string>
+    <string name="already_added">Already added</string>
+    <string name="add_again">Add again</string>
+    <string name="added_to">Added to %1$s</string>
+    <string name="undo">Undo</string>
+    <string name="new_playlist">New playlist</string>
+    <string name="create_add">Create and add</string>
+    <string name="queue">Queue</string>
+    <string name="show_spectrum">Show spectrum</string>
+    <string name="hide_spectrum">Hide spectrum</string>
+    <string name="mpd_hint">Enter the private IPv4 address and port of a password-free MPD server on a trusted LAN.</string>
+    <string name="webdav_hint">Enter the HTTPS address of a WebDAV music folder. Files are read only.</string>
+    <string name="server_playlists">Server playlists</string>
+    <string name="save_to_server">Save to server</string>
+    <string name="check_server">Please check the server before trying again.</string>
+    <string name="plex_save_error">Could not save your Plex sign-in. Connected for this session only.</string>
+    <string name="remember_plex">Remember Plex on this device</string>
+    <string name="restore_plex">Use saved Plex sign-in</string>
+    <string name="disconnect_server">Disconnect server</string>
+    <string name="no_saved_plex">No Plex sign-in saved.</string>
+    <string name="fixed_colors">Use fixed colors</string>
+    <string name="artwork_colors">Use artwork colors</string>
 </resources>

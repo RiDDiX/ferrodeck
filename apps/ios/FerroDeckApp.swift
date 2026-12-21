@@ -5,7 +5,11 @@ import UniformTypeIdentifiers
 
 @main @MainActor
 struct FerroDeckApp: App {
+    #if FERRODECK_CARPLAY
+    @State private var player = CarScene.player
+    #else
     @State private var player = Player()
+    #endif
 
     var body: some Scene {
         WindowGroup {
@@ -28,6 +32,11 @@ struct FerroDeckApp: App {
 }
 
 extension Color {
+    init(argb: UInt32) {
+        self.init(red: Double((argb >> 16) & 255) / 255, green: Double((argb >> 8) & 255) / 255,
+                  blue: Double(argb & 255) / 255)
+    }
+
     static let display = Color(red: 6 / 255, green: 9 / 255, blue: 10 / 255)
     static let turquoise = Color(red: 98 / 255, green: 210 / 255, blue: 193 / 255)
     static let ink = Color(red: 6 / 255, green: 33 / 255, blue: 29 / 255)
@@ -39,6 +48,7 @@ private struct PlayerScreen: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.displayScale) private var scale
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
     private var opaque: Bool { reduceTransparency || contrast == .increased }
     private var dark: Bool { player.deck || scheme == .dark }
@@ -46,11 +56,22 @@ private struct PlayerScreen: View {
     @State private var importing = false
     @State private var equalizer = false
     @State private var queue = false
+    @State private var saving: PlaylistSelection?
+    @State private var saved = [Bool]()
     @State private var keepAwake = false
     @State private var remaining = false
+    @State private var showSpectrum = false
+    @AppStorage("artworkColors") private var artworkColors = true
+
+    private var analyzing: Bool {
+        showSpectrum && !reduceMotion && !library && !equalizer && !queue && !importing && saving == nil && phase == .active
+    }
 
     private var accent: Color {
-        player.deck || scheme == .dark ? .turquoise : Color(red: 0, green: 105 / 255, blue: 94 / 255)
+        if artworkColors, !opaque, let palette = player.track?.palette {
+            return Color(argb: dark ? palette.dark : palette.light)
+        }
+        return dark ? .turquoise : Color(red: 0, green: 105 / 255, blue: 94 / 255)
     }
 
     var body: some View {
@@ -75,9 +96,9 @@ private struct PlayerScreen: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background {
-            let shade = (player.track?.tint).map { Color(uiColor: $0) } ?? Color.turquoise
+            let shade = artworkColors ? (player.track?.palette.map { Color(argb: $0.tint) } ?? Color.turquoise) : Color.turquoise
             let base = dark ? Color(red: 16/255, green: 21/255, blue: 27/255) : Color(uiColor: .systemGroupedBackground)
-            base.overlay(LinearGradient(colors: [shade.opacity(opaque ? 0 : (dark ? 0.14 : 0.07)), .clear],
+            base.overlay(LinearGradient(colors: [shade.opacity(opaque ? 0 : (dark ? 0.24 : 0.12)), .clear],
                                         startPoint: .topLeading, endPoint: .bottomTrailing))
                 .ignoresSafeArea()
         }
@@ -92,9 +113,11 @@ private struct PlayerScreen: View {
         .sheet(isPresented: $equalizer) { Equalizer(player: player).tint(accent) }
         .sheet(isPresented: $library) { LibraryScreen(player: player).tint(accent) }
         .sheet(isPresented: $queue) { QueueSheet(player: player).tint(accent) }
+        .playlistPicker(player, tracks: [player.current].compactMap { $0 }, selection: $saving, saved: $saved)
         .alert("Playback", isPresented: Binding(get: { player.error != nil }, set: { if !$0 { player.error = nil } })) {
             Button("OK") { player.error = nil }
         } message: { Text(player.error ?? "") }
+        .onChange(of: analyzing, initial: true) { _, value in player.analyzing = value }
         .onChange(of: phase, initial: true) { _, value in
             player.visible = value == .active
             if !player.visible { keepAwake = false }
@@ -138,6 +161,12 @@ private struct PlayerScreen: View {
             tool("Playlists, sources and cache", icon: "music.note.list") { library = true }
             Menu {
                 Button("Queue") { queue = true }.disabled(player.queue.isEmpty)
+                if !opaque {
+                    Button(artworkColors ? "Use fixed colors" : "Use artwork colors") { artworkColors.toggle() }
+                }
+                if !reduceMotion {
+                    Button(showSpectrum ? "Hide spectrum" : "Show spectrum") { showSpectrum.toggle() }
+                }
                 ForEach(player.chapters.indices, id: \.self) { i in
                     Button(player.chapters[i].title) { player.seek(player.chapters[i].start) }
                 }
@@ -168,11 +197,19 @@ private struct PlayerScreen: View {
                         .frame(width: wide ? min(side, size.width * 0.28) : min(side, size.width - 56))
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Marquee(text: track.title, font: player.deck ? .title2.bold() : .title2.weight(.semibold))
+                    HStack(spacing: 4) {
+                        Marquee(text: track.title, font: player.deck ? .title2.bold() : .title2.weight(.semibold))
+                        if let current = player.current {
+                            PlaylistStar(track: current, index: 0, selection: $saving, saved: saved)
+                        }
+                    }
                     if !track.artist.isEmpty { Marquee(text: track.artist, font: .body) }
                     if !track.album.isEmpty { Marquee(text: track.album, font: .subheadline).foregroundStyle(.secondary) }
                     if !player.deck || size.height >= 360 {
                         Text(player.format).font(.custom("B612Mono-Regular", size: 13)).foregroundStyle(accent)
+                    }
+                    if analyzing {
+                        Spectrum(levels: player.playing ? player.spectrum : [], accent: accent)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -187,7 +224,7 @@ private struct PlayerScreen: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(Display.text(remaining ? "Time remaining" : "Elapsed time"))
-                        Meter(left: player.status?.peakLeft ?? 0, right: player.status?.peakRight ?? 0)
+                        Meter(left: player.status?.peakLeft ?? 0, right: player.status?.peakRight ?? 0, accent: accent)
                     }
                     .frame(maxWidth: wide ? min(290, size.width * 0.36) : 360)
                 }

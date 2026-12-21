@@ -19,6 +19,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 lofty = { version = "0.26", default-features = false }
 rfd = "0.18"
 webbrowser = "1"
+keyring-core = "1"
+zeroize = "1"
 unicode-bidi = "0.3"
 slint = { version = "=1.18.1", default-features = false, features = [
     "std", "compat-1-18", "backend-winit", "renderer-software",
@@ -28,6 +30,15 @@ slint = { version = "=1.18.1", default-features = false, features = [
 
 [build-dependencies]
 slint-build = "=1.18.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1.1", default-features = false }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [features]
 spotify = ["dep:ferrodeck-provider-spotify"]

@@ -81,6 +81,10 @@ internal class LibraryBrowser(
         results = null
     }
 
+    fun disconnect(action: suspend () -> Unit) = run {
+        try { action() } finally { libraries = list(false) }
+    }
+
     fun open(first: LibraryResults) {
         results = first
         fetch(first, false)
@@ -160,7 +164,18 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
     var target by rememberSaveable { mutableStateOf(LibraryView.TRACKS) }
     val focus = LocalFocusManager.current
     val results = browser.results
+    val star = playlistStar(player, results?.tracks.orEmpty())
     val selection = results?.selection
+    var removing by remember { mutableStateOf<MediaLibrary?>(null) }
+    removing?.let { library ->
+        AlertDialog(onDismissRequest = { removing = null }, title = { Text(stringResource(R.string.disconnect_server)) },
+            text = { Text(library.service + " · " + library.name) },
+            dismissButton = { TextButton({ removing = null }) { Text(stringResource(R.string.cancel)) } },
+            confirmButton = { TextButton({
+                removing = null
+                browser.disconnect { player.disconnect(library.provider) }
+            }) { Text(stringResource(R.string.disconnect_server)) } })
+    }
     val available = browser.libraries
     val music = selection?.isMusic ?: available.any { it.isMusic }
     val services = remember(available) { available.associate { it.provider to it.service } }
@@ -248,6 +263,11 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
                         item { Text(service, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary) }
                         items(group) { library ->
                             ListItem(headlineContent = { Text(library.name) },
+                                trailingContent = {
+                                    TextButton({ removing = library }, enabled = !browser.loading) {
+                                        Text(stringResource(R.string.disconnect_server))
+                                    }
+                                },
                                 modifier = Modifier.clickable(role = Role.Button) { submit(library) })
                         }
                     }
@@ -281,6 +301,7 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
                     ListItem(
                         headlineContent = { Text(track.title.ifBlank { stringResource(R.string.unknown_track) }) },
                         supportingContent = { Text(details) },
+                        trailingContent = { star(index) },
                         modifier = Modifier.clickable(role = Role.Button) {
                             player.chooseTracks(results.tracks, index, fromCatalog = true)
                             dismiss()

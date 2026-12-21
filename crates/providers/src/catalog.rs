@@ -38,7 +38,7 @@ pub struct Cursor {
     pub(super) offset: usize,
     pub(super) page: usize,
     seen: HashSet<u64>,
-    directories: Vec<String>,
+    pub(super) directories: Vec<String>,
     pending: VecDeque<(&'static str, String)>,
     matched: HashSet<String>,
 }
@@ -160,7 +160,7 @@ impl Session {
                 ))
             }
             Login::Subsonic { .. } => self.subsonic_catalog(library, view, parent, query, cursor),
-            Login::Audiobookshelf(_) => Err(INVALID.into()),
+            Login::WebDav { .. } | Login::Audiobookshelf(_) => Err(INVALID.into()),
         }
     }
 
@@ -253,6 +253,7 @@ impl Session {
 
     pub fn libraries(&self) -> Result<Vec<Library>, String> {
         match &*self.login {
+            Login::WebDav { .. } => self.dav_libraries(),
             Login::Audiobookshelf(account) => account.libraries(&self.server),
             Login::Plex(account) => account.libraries(&self.server),
             Login::MediaBrowser { headers, user } => {
@@ -306,6 +307,7 @@ impl Session {
         let id = path_id(library_id)?;
         let query = query.trim();
         match &*self.login {
+            Login::WebDav { .. } => self.dav_page(id, query, cursor),
             Login::Audiobookshelf(account) => account.browse(&self.server, id, query, cursor),
             Login::Plex(account) => account.browse(&self.server, id, query, cursor),
             Login::MediaBrowser { headers, user } => {

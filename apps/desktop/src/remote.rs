@@ -37,6 +37,7 @@ impl Drop for Controller {
 
 enum Target {
     Http(Remote),
+    Mpd(ferrodeck_providers::Mpd),
     Roon(Roon),
     #[cfg(feature = "spotify")]
     Spotify(ferrodeck_provider_spotify::Receiver),
@@ -51,7 +52,9 @@ impl Target {
             })
             .map(Self::Spotify);
         }
-        if name == "Roon Server" {
+        if name == "MPD" {
+            ferrodeck_providers::Mpd::connect(address).map(Self::Mpd)
+        } else if name == "Roon Server" {
             Roon::connect(address).map(Self::Roon)
         } else {
             Remote::connect(name, address, key).map(Self::Http)
@@ -94,6 +97,12 @@ impl Target {
                 Ok(Reply::Zones(vec![target.zone()]))
             }
             Self::Http(target) => {
+                if let Some(cmd) = command {
+                    target.control(&id, cmd)?;
+                }
+                target.zones().map(Reply::Zones)
+            }
+            Self::Mpd(target) => {
                 if let Some(cmd) = command {
                     target.control(&id, cmd)?;
                 }

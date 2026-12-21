@@ -1,6 +1,7 @@
 //! Playback and frequency response of the ten-band equalizer.
 
 mod player;
+mod spectrum;
 
 pub use player::{Player, Prepared};
 

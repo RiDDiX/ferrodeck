@@ -9,7 +9,11 @@ export global Theme {
     out property <color> rail: light ? #68737b : #89949c;
     out property <color> text: light ? #14191c : #f1f4f5;
     out property <color> dim: light ? #465158 : #b4bec4;
-    out property <color> accent: light ? #00695e : #62d2c1;
+    in-out property <color> light-accent: #00695e;
+    in-out property <color> cover-accent: #62d2c1;
+    out property <color> dark-accent: artwork ? cover-accent : #62d2c1;
+    in-out property <bool> artwork: true;
+    out property <color> accent: light ? (artwork ? light-accent : #00695e) : dark-accent;
     out property <color> on-accent: light ? #fff : #06211d;
     out property <color> display: #06090a;
     out property <color> display-text: #e3f5f1;

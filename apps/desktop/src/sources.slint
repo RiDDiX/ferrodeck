@@ -1,6 +1,6 @@
 import { I18n } from "i18n.slint";
 import { RemoteView, RemotePanel } from "remote.slint";
-import { LineEdit, ListView } from "std-widgets.slint";
+import { CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
 import { LightEdge, Theme, Button, Mono } from "controls.slint";
 
 export struct Source {
@@ -8,6 +8,18 @@ export struct Source {
     method: string,
     detail: string,
     external: bool,
+    accounts: [string],
+    scopes: [string],
+}
+
+export global PlexLogin {
+    in property <bool> enabled;
+    in-out property <bool> remember: true;
+    in property <bool> saved;
+    in property <bool> busy;
+    in property <string> status;
+    callback restore;
+    callback forget;
 }
 
 export component Sources inherits Rectangle {
@@ -19,17 +31,21 @@ export component Sources inherits Rectangle {
     private property <bool> online: connected[max(0,selected)];
     in property <string> pending;
     in-out property <int> selected: -1;
-    changed selected => { if RemotePanel.name == "" { RemotePanel.status = ""; } }
+    private property <bool> adding;
+    private property <int> account;
+    private property <string> scope: service.scopes.length > 1 ? service.scopes[min(root.account, service.scopes.length - 1)] : "";
+    changed selected => { root.account = 0; root.adding = false; if RemotePanel.name == "" { RemotePanel.status = ""; } }
     callback login(int, string, string, string);
-    callback disconnect(int);
-    callback browse(int);
+    callback disconnect(int, string);
+    callback browse(int, string);
     callback external(int);
     private property <bool> narrow: self.width < 680px;
     private property <Source> service: services[max(0, selected)];
-    private property <bool> remote: service.method == "Connect" || service.name == "Roon Server" || service.name == "Music Assistant" || service.name == "Volumio";
-    private property <bool> pin: service.name == "Plex" || service.name == "Jellyfin";
+    private property <bool> remote: service.method == "Connect" || service.method == "Remote control";
+    private property <bool> plex: service.name == "Plex";
+    private property <bool> pin: plex || service.name == "Jellyfin";
     private property <bool> opensubsonic: service.name == "OpenSubsonic";
-    private property <bool> direct: pin || opensubsonic || service.name == "Navidrome" || service.name == "Airsonic" || service.name == "Emby" || service.name == "Audiobookshelf";
+    private property <bool> direct: pin || service.name == "WebDAV" || opensubsonic || service.name == "Navidrome" || service.name == "Airsonic" || service.name == "Emby" || service.name == "Audiobookshelf";
     if !root.narrow || root.selected < 0 : ListView {
         x: 0px;
         width: root.narrow ? parent.width : 320px;
@@ -90,7 +106,12 @@ export component Sources inherits Rectangle {
                 color: Theme.dim;
             }
             if root.remote : RemoteView { service: root.service.name; active: root.active; }
-            if root.direct && !root.online && root.pending == "" : VerticalLayout {
+            if root.plex && (PlexLogin.saved || PlexLogin.status != "") && !root.online && !PlexLogin.busy && root.pending == "" : VerticalLayout {
+                spacing: 8px;
+                Button { label: I18n.tr("Retry saved sign-in"); primary: true; clicked => { PlexLogin.restore(); } }
+                if PlexLogin.saved : Button { label: I18n.tr("Forget saved sign-in"); clicked => { PlexLogin.forget(); } }
+            }
+            if root.direct && (!root.online || root.adding) && root.pending == "" && !(root.plex && (PlexLogin.saved || PlexLogin.busy)) : VerticalLayout {
                 spacing: 8px;
                 changed-guard := Rectangle {
                     height: 0px;
@@ -111,11 +132,16 @@ export component Sources inherits Rectangle {
                         ? I18n.tr("API key") : I18n.tr("Password");
                     accessible-label: self.placeholder-text;
                 }
+                if root.plex && PlexLogin.enabled : CheckBox {
+                    text: I18n.tr("Remember Plex on this device");
+                    checked <=> PlexLogin.remember;
+                }
                 Button {
                     label: root.pin ? I18n.tr("Request code") : I18n.tr("Connect");
                     primary: true;
                     clicked => {
                         root.login(max(0, root.selected), server.text, user.text, secret.text);
+                        root.adding = false;
                         secret.text = "";
                     }
                 }
@@ -123,18 +149,30 @@ export component Sources inherits Rectangle {
             if root.pending == root.service.name && root.code != "" : Mono {
                 height: 34px; text: root.code; font-size: 22px; color: Theme.accent;
             }
-            if root.online : Button { label: I18n.tr("Show libraries"); primary: true; clicked => { root.browse(max(0,root.selected)); } }
-            if root.direct && (root.online || root.pending == root.service.name) : Button {
-                label: root.online ? I18n.arg("Disconnect %1", root.service.name) : I18n.tr("Cancel sign-in");
+            if root.direct && !root.plex && root.online && root.pending == "" : Button {
+                label: root.adding ? I18n.tr("Cancel") : I18n.tr("Add another server");
                 selected: true;
-                clicked => { root.disconnect(max(0,root.selected)); }
+                clicked => { root.adding = !root.adding; }
+            }
+            if root.online && !root.adding && root.pending != root.service.name && root.service.accounts.length > 1 : ComboBox {
+                model: root.service.accounts;
+                current-index: min(root.account, root.service.accounts.length - 1);
+                selected(_) => { root.account = self.current-index; }
+                accessible-label: I18n.tr("Server address");
+            }
+            if root.online && !root.adding && root.pending != root.service.name : Button { label: I18n.tr("Show libraries"); primary: true; clicked => { root.browse(max(0,root.selected), root.scope); } }
+            if root.direct && !root.adding && (root.online || root.pending == root.service.name) && !(root.plex && PlexLogin.busy) : Button {
+                label: root.pending != root.service.name ? I18n.arg("Disconnect %1", root.service.name) : I18n.tr("Cancel sign-in");
+                selected: true;
+                clicked => { root.disconnect(max(0,root.selected), root.scope); root.account = 0; }
             }
             if root.service.external || (root.service.name == "Plex" && root.pending == "Plex" && root.code != "") : Button {
                 label: root.service.name == "Plex" ? I18n.tr("Open plex.tv/link") : I18n.arg("Open %1 externally", root.service.name); primary: true;
                 clicked => { root.external(max(0, root.selected)); }
             }
             Text {
-                text: root.direct && (root.pending == "" || root.pending == root.service.name) ? I18n.tr(root.message) : ""; wrap: word-wrap;
+                text: root.plex && PlexLogin.status != "" ? I18n.tr(PlexLogin.status)
+                    : root.direct && (root.pending == "" || root.pending == root.service.name) ? I18n.tr(root.message) : ""; wrap: word-wrap;
                 font-size: 13px; color: Theme.text;
             }
         }

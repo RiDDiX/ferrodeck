@@ -3,6 +3,7 @@ mod m3u8;
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -42,6 +43,12 @@ pub struct Playlist {
     pub name: String,
     #[serde(deserialize_with = "read_tracks")]
     pub tracks: Vec<Track>,
+}
+
+impl Playlist {
+    pub fn includes(&self, track: &Track) -> bool {
+        self.tracks.iter().any(|t| t.source() == track.source())
+    }
 }
 
 // Even small JSON objects occupy a full Track after parsing.
@@ -112,28 +119,22 @@ impl Track {
         Ok(())
     }
 
-    fn same_source(&self, other: &Self) -> bool {
-        if self.path.is_empty() {
-            !self.id.is_empty() && self.provider == other.provider && self.id == other.id
-        } else {
-            Path::new(&self.path) == Path::new(&other.path)
-        }
+    fn source(&self) -> (&str, &str, &Path) {
+        (&self.provider, &self.id, Path::new(&self.path))
     }
 
-    /// Try the source and ID or file path first. Leave ambiguous matches unresolved.
+    /// Only missing files can be matched by tags. A server ID belongs to one source.
     pub fn resolve<'a>(&self, catalog: &'a [Track]) -> Option<&'a Track> {
         if catalog.is_empty() {
             return None;
         }
-        if let Some(track) = catalog.iter().find(|t| self.same_source(t)) {
+        if let Some(track) = catalog.iter().find(|t| self.source() == t.source()) {
             return Some(track);
         }
         fn matches(a: &str, b: &str) -> bool {
             a.trim().is_empty() || a.trim().to_lowercase() == b.trim().to_lowercase()
         }
-        if self.title.trim().is_empty()
-            || (!self.path.is_empty() && Path::new(&self.path).is_file())
-        {
+        if self.path.is_empty() || self.title.trim().is_empty() || Path::new(&self.path).is_file() {
             return None;
         }
         let mut candidates = catalog.iter().filter(|t| {
@@ -142,7 +143,9 @@ impl Track {
                 && matches(&self.album, &t.album)
         });
         let first = candidates.next()?;
-        candidates.all(|t| first.same_source(t)).then_some(first)
+        candidates
+            .all(|t| first.source() == t.source())
+            .then_some(first)
     }
 
     fn rebase(&mut self, base: &Path) -> io::Result<()> {
@@ -252,6 +255,16 @@ impl Library {
         &self.lists
     }
 
+    pub fn membership(&self, tracks: &[Track]) -> Vec<bool> {
+        let saved: HashSet<_> = self
+            .lists
+            .iter()
+            .flat_map(|l| &l.tracks)
+            .map(Track::source)
+            .collect();
+        tracks.iter().map(|t| saved.contains(&t.source())).collect()
+    }
+
     fn edit<T>(
         &mut self,
         change: impl FnOnce(&mut Vec<Playlist>) -> io::Result<T>,
@@ -277,6 +290,13 @@ impl Library {
         self.insert(Playlist {
             name: name.trim().into(),
             tracks: Vec::new(),
+        })
+    }
+
+    pub fn create_with_track(&mut self, name: &str, track: Track) -> io::Result<usize> {
+        self.insert(Playlist {
+            name: name.trim().into(),
+            tracks: vec![track],
         })
     }
 
@@ -308,6 +328,18 @@ impl Library {
                 .push(track);
             Ok(())
         })
+    }
+
+    pub fn undo_add(&mut self, index: usize, track: &Track, created: bool) -> io::Result<()> {
+        let list = self.lists.get(index).ok_or_else(index_error)?;
+        if list.tracks.last() != Some(track) || (created && list.tracks.len() != 1) {
+            return Err(index_error());
+        }
+        if created {
+            self.delete(index)
+        } else {
+            self.remove(index, list.tracks.len() - 1)
+        }
     }
 
     pub fn remove(&mut self, index: usize, pos: usize) -> io::Result<()> {

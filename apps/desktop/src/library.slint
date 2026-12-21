@@ -2,6 +2,7 @@ import { I18n } from "i18n.slint";
 import { ListView, LineEdit, ComboBox } from "std-widgets.slint";
 import { LightEdge, Theme, Action, Button, Artwork, Icon, Mono } from "controls.slint";
 import { Marquee } from "marquee.slint";
+import { CollectionState } from "collections.slint";
 
 export struct ResultRow {
     original: int,
@@ -44,10 +45,25 @@ export struct NowPlaying {
     source: string,
     cover: image,
     tint: color,
+    light-accent: color,
+    dark-accent: color,
+}
+
+component PlaylistStar inherits Action {
+    in property <int> row-index: -1;
+    in property <string> caption;
+    label: I18n.tr("Add to playlist") + " " + caption;
+    icon: "M12 2 L15 8.5 L22 9.5 L17 14.5 L18 22 L12 18 L6 22 L7 14.5 L2 9.5 L9 8.5 Z";
+    solid: row-index < 0 ? CollectionState.playing-saved : CollectionState.saved[row-index];
+    ink: self.solid ? Theme.accent : Theme.dim;
+    clicked => { CollectionState.pick(row-index); }
 }
 
 export component Library inherits Rectangle {
     in property <NowPlaying> track;
+    in property <[float]> spectrum;
+    in property <bool> visualizing;
+    in-out property <bool> show-spectrum;
     in property <[string]> chapters;
     in-out property <int> chapter-index;
     callback chapter(int);
@@ -83,6 +99,7 @@ export component Library inherits Rectangle {
     }
     callback select(int);
     callback open;
+    callback open-folder;
     callback sources;
     private property <bool> split: !root.show-list && self.width >= 684px && self.titles.length > 0;
     private property <bool> list: split || remote || (show-list && self.titles.length > 0);
@@ -104,7 +121,22 @@ export component Library inherits Rectangle {
             alignment: center; spacing: 4px;
             HorizontalLayout {
                 alignment: center; height: details.side;
-                Artwork { width: self.height; cover: root.track.cover; }
+                Artwork {
+                    width: self.height; cover: root.track.cover;
+                    if root.visualizing : Rectangle {
+                        x: 0px; y: parent.height - self.height;
+                        height: clamp(parent.height * 0.22, 32px, 72px);
+                        background: @linear-gradient(180deg, #06090a00, #06090aef);
+                        for level[i] in root.spectrum : Rectangle {
+                            private property <length> cell: (parent.width - 16px) / root.spectrum.length;
+                            x: 8px + i * cell;
+                            width: cell * 0.72;
+                            height: max(1px, (parent.height - 8px) * level);
+                            y: parent.height - 5px - self.height;
+                            background: Theme.dark-accent;
+                        }
+                    }
+                }
             }
             Rectangle { height: 6px; }
             if details.empty : Text {
@@ -120,6 +152,11 @@ export component Library inherits Rectangle {
             if details.empty : HorizontalLayout {
                 alignment: center; spacing: 8px; height: 36px;
                 Button { label: I18n.tr("Open files"); primary: true; clicked => { root.open(); } }
+                if details.width >= 420px : Button { label: I18n.tr("Open folder"); selected: true; clicked => { root.open-folder(); } }
+                if details.width < 420px : Action {
+                    label: I18n.tr("Open folder"); icon: "M3 19 H21 V7 H11 L9 4 H3 Z M12 10 V16 M9 13 H15";
+                    clicked => { root.open-folder(); }
+                }
                 Button { label: I18n.tr("Sources"); selected: true; clicked => { root.sources(); } }
             }
             title := Marquee {
@@ -148,10 +185,20 @@ export component Library inherits Rectangle {
                 height: 34px; accessible-label: I18n.tr("Chapters");
                 selected(value) => { root.chapter(self.current-index); }
             }
-            if !details.empty : Mono {
-                text: root.split ? root.track.format : I18n.tr(root.track.source) + "\n" + root.track.format;
-                color: Theme.accent; horizontal-alignment: left;
-                wrap: word-wrap; height: 32px;
+            if !details.empty : HorizontalLayout {
+                height: 32px; spacing: 4px;
+                Mono {
+                    text: root.split ? root.track.format : I18n.tr(root.track.source) + "\n" + root.track.format;
+                    color: Theme.accent; horizontal-alignment: left;
+                    wrap: word-wrap; horizontal-stretch: 1;
+                }
+                PlaylistStar { caption: root.track.title; }
+                Action {
+                    icon: "M4 10 V15 M8 6 V18 M12 3 V21 M16 7 V17 M20 9 V15";
+                    label: root.show-spectrum ? I18n.tr("Hide spectrum") : I18n.tr("Show spectrum");
+                    ink: root.show-spectrum ? Theme.accent : Theme.dim;
+                    clicked => { root.show-spectrum = !root.show-spectrum; }
+                }
             }
         }
     }
@@ -224,6 +271,10 @@ export component Library inherits Rectangle {
                 y: 8px; height: 32px; width: min(320px, parent.width * 0.36);
                 text <=> root.query;
                 placeholder-text: I18n.tr("Search"); accessible-label: I18n.tr("Search this list");
+            }
+            if root.show-list && root.width < 536px && !root.remote : Action {
+                y: 8px; label: I18n.tr("Open folder"); icon: "M3 19 H21 V7 H11 L9 4 H3 Z M12 10 V16 M9 13 H15";
+                clicked => { root.open-folder(); }
             }
             Mono { width: max(30px, self.preferred-width); text: "\{root.count}" + (root.has-more && root.library-index >= 0 ? "+" : ""); horizontal-alignment: right; }
         }
@@ -341,22 +392,34 @@ export component Library inherits Rectangle {
                 if root.current == row.original : Rectangle { x: 0px; width: 3px; background: Theme.accent; }
                 Mono { x: 4px; width: 38px; text: "\{row.original + 1}"; color: root.current == row.original ? Theme.accent : Theme.dim; }
                 caption := Marquee {
-                    x: 44px; width: parent.width - 56px;
+                    x: 44px; width: parent.width - 88px;
                     background: row.original == root.current || touch.has-hover ? Theme.hover : Theme.panel; color: row.original == root.current ? Theme.accent : Theme.text;
                     text: row.caption;
                     active: root.active;
                     paused: !parent.eligible || (queue.first != i && queue.second != i);
                     completed => { queue.release(i); }
                 }
-                touch := TouchArea { clicked => { root.select(row.original); } mouse-cursor: pointer; }
+                touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select(row.original); }
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.right {
+                            CollectionState.pick(row.original);
+                        }
+                    }
+                }
                 focus := FocusScope {
                     width: 0px;
                     key-pressed(ev) => {
+                        if ev.text == Key.F10 && ev.modifiers.shift { CollectionState.pick(row.original); return accept; }
                         if ev.text == Key.Return || ev.text == Key.Space { root.select(row.original); return accept; }
                         return reject;
                     }
                 }
                 if focus.has-focus : Rectangle { border-width: 2px; border-color: Theme.accent; }
+                PlaylistStar {
+                    x: parent.width - 36px; row-index: row.original; caption: row.caption;
+                }
             }
         }
         if root.groups : ListView {

@@ -88,9 +88,10 @@ struct Accounts: View {
     @State private var zones: [Zone] = []
     @State private var assistantConnected = false
     @State private var notice = ""
+    @State private var rememberPlex = true
     @State private var busy = false
 
-    private var account: Bool { ["Emby", "Airsonic", "Audiobookshelf", "OpenSubsonic"].contains(service) }
+    private var account: Bool { ["Emby", "Airsonic", "Audiobookshelf", "OpenSubsonic", "WebDAV"].contains(service) }
     private var assistant: Bool { service == "Music Assistant" }
     private var token: Bool { service == "Navidrome" || assistant || (service == "OpenSubsonic" && username.isEmpty) }
     private var client: String {
@@ -113,14 +114,22 @@ struct Accounts: View {
                         } label: {
                             LabeledContent(item.name, value: item.service)
                         }
+                        .swipeActions(allowsFullSwipe: false) {
+                            Button("Disconnect server", role: .destructive) {
+                                perform {
+                                    defer { libraries.removeAll { $0.provider == item.provider } }
+                                    try await player.disconnect(provider: item.provider)
+                                }
+                            }
+                        }
                     }
                 }
             }
             Section {
                 Picker("Service", selection: $service) {
                     ForEach(["Jellyfin", "Navidrome", "Airsonic", "Emby", "Plex", "Audiobookshelf",
-                             "Volumio", "Roon Server", "Music Assistant", "Apple Music", "Spotify",
-                             "TIDAL", "Deezer", "OpenSubsonic"], id: \.self) { Text($0) }
+                             "Volumio", "Roon Server", "Music Assistant", "MPD", "Apple Music", "Spotify",
+                             "TIDAL", "Deezer", "OpenSubsonic", "WebDAV"], id: \.self) { Text($0) }
                 }
                 switch service {
                 case "Apple Music":
@@ -189,9 +198,13 @@ struct Accounts: View {
             }
             Button("Check approval") {
                 perform {
-                    if try await Task.detached(operation: { try library.confirmLogin() }).value {
+                    if let approved = try await Task.detached(operation: { try library.confirmLogin() }).value {
                         self.code = nil
                         notice = Display.text("Connected")
+                        if !approved.isEmpty && rememberPlex {
+                            do { try Credentials.save(approved.base64EncodedString(), scope: "Plex") }
+                            catch { notice = Display.text("Could not save your Plex sign-in. Connected for this session only.") }
+                        }
                     } else { notice = Display.text("Waiting for approval.") }
                 }
             }
@@ -209,8 +222,22 @@ struct Accounts: View {
                     .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.URL)
                     .onChange(of: server) { _, _ in secret = "" }
             }
+            if service == "Plex" {
+                Button("Use saved Plex sign-in") {
+                    perform {
+                        guard let device = Data(base64Encoded: try Credentials.read("Plex")) else {
+                            throw PlaybackError.Unavailable
+                        }
+                        try await Task.detached { try library.restorePlex(credential: device) }.value
+                        notice = Display.text("Connected")
+                    }
+                }
+                Toggle("Remember Plex on this device", isOn: $rememberPlex)
+            }
+            if service == "WebDAV" { Text("Enter the HTTPS address of a WebDAV music folder. Files are read only.") }
             if service == "Roon Server" { Text("Enter a private IP address and port, then approve the extension in Roon.") }
             if service == "Volumio" { Text("Use HTTP only on a trusted local network.") }
+            if service == "MPD" { Text("Enter the private IPv4 address and port of a password-free MPD server on a trusted LAN.") }
             if account {
                 TextField("Username", text: $username).autocorrectionDisabled().textInputAutocapitalization(.never)
                     .onChange(of: username) { _, _ in if service == "OpenSubsonic" { secret = "" } }
@@ -458,6 +485,8 @@ private struct LibraryBrowser: View {
     @State private var target: LibraryView = .tracks
     @State private var draft = ""
     @State private var results = LibraryResults<MusicTrack, LibraryItem>()
+    @State private var saving: PlaylistSelection?
+    @State private var saved = [Bool]()
 
     var body: some View {
         if parent == nil {
@@ -510,18 +539,23 @@ private struct LibraryBrowser: View {
             }
             ForEach(results.tracks.indices, id: \.self) { index in
                 let track = results.tracks[index]
-                Button {
-                    player.loadTracks(results.tracks, start: index, catalog: library)
-                    close()
-                } label: {
-                    VStack(alignment: .leading) {
-                        Text(track.title).foregroundStyle(.primary)
-                        let service = libraries.first { $0.provider == track.provider }?.service ?? ""
-                        Text([track.artist, track.album, service].filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.subheadline).foregroundStyle(.secondary)
+                HStack {
+                    Button {
+                        player.loadTracks(results.tracks, start: index, catalog: library)
+                        close()
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text(track.title).foregroundStyle(.primary)
+                            let service = libraries.first { $0.provider == track.provider }?.service ?? ""
+                            Text([track.artist, track.album, service].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .disabled(player.busy)
+                    PlaylistStar(track: track, index: index, selection: $saving, saved: saved)
                 }
-                .disabled(player.busy)
             }
             if results.request != nil {
                 ProgressView()
@@ -538,6 +572,7 @@ private struct LibraryBrowser: View {
             }
         }
         .navigationTitle(parent?.title ?? selection?.name ?? Display.text("All libraries"))
+        .playlistPicker(player, tracks: results.tracks, selection: $saving, saved: $saved)
         .onAppear {
             // Opening a child replaces the server cursor for the previous list.
             if results.hasMore { results.search(results.query) }

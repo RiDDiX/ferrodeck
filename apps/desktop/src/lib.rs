@@ -16,8 +16,10 @@ use std::{
 };
 
 mod collections;
+mod folder;
 mod i18n;
 mod library;
+mod plex;
 use i18n::tr;
 mod media;
 mod playback;
@@ -107,10 +109,7 @@ fn bind_eq(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
 fn pick_files(ui: &PlayerWindow, tx: &Sender<Command>) {
     if let Some(paths) = rfd::FileDialog::new()
         .set_title(tr(ui, "Open music"))
-        .add_filter(
-            tr(ui, "Audio"),
-            &["flac", "mp3", "ogg", "wav", "m4a", "m4b", "mp4", "aac"],
-        )
+        .add_filter(tr(ui, "Audio"), folder::AUDIO)
         .pick_files()
         .filter(|v| !v.is_empty())
     {
@@ -128,6 +127,7 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
                 "Sign in with your approved client ID and select FerroDeck in Spotify. Redirect URI http://127.0.0.1:43821/spotify."
             } else {s.detail}.into(),
             external: s.url.is_some(),
+            ..Default::default()
         })
         .collect();
     ui.set_connected(slint::ModelRc::new(slint::VecModel::from(vec![
@@ -135,7 +135,8 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
         services
             .len()
     ])));
-    ui.set_services(services.as_slice().into());
+    ui.set_services(ModelRc::new(slint::VecModel::from(services)));
+    plex::bind(ui, tx.clone());
     use slint::Model;
     let generation = Arc::new(AtomicUsize::new(0));
     let weak = ui.as_weak();
@@ -164,14 +165,21 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
         let tx = tx.clone();
         let weak = weak.clone();
         let generation = generation.clone();
-        move |i| {
+        move |i, scope| {
             let Some(service) = SERVICES.get(i as usize) else {
                 return;
             };
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_connected().row_data(i as usize) == Some(true) {
-                ui.get_connected().set_row_data(i as usize, false);
-                let _ = tx.send(Command::Disconnect(service.name));
+            if ui.get_pending() != service.name
+                && ui.get_connected().row_data(i as usize) == Some(true)
+            {
+                if service.name == "Plex" {
+                    ui.global::<PlexLogin>().invoke_forget();
+                }
+                if scope.is_empty() {
+                    ui.get_connected().set_row_data(i as usize, false);
+                }
+                let _ = tx.send(Command::Disconnect(service.name, scope.to_string()));
                 return;
             }
             if ui.get_pending() != service.name {
@@ -190,10 +198,19 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        if !ui.get_pending().is_empty() || ui.get_connected().row_data(i as usize) == Some(true) {
+        if !ui.get_pending().is_empty()
+            || (service.name == "Plex" && ui.get_connected().row_data(i as usize) == Some(true))
+        {
             return;
         }
         let name = service.name;
+        if name == "Plex" {
+            let login = ui.global::<PlexLogin>();
+            if login.get_busy() || login.get_saved() {
+                return;
+            }
+            login.set_status("".into());
+        }
         ui.set_pending(name.into());
         ui.set_login_message("Connecting…".into());
         let (weak, tx, generation) = (weak.clone(), tx.clone(), generation.clone());
@@ -224,11 +241,13 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
                         }
                     }
                 };
-            let authorize = || -> Result<Vec<providers::Session>, String> {
+            let mut plex = None;
+            let mut authorize = || -> Result<Vec<providers::Session>, String> {
                 let session = match name {
                     "Navidrome" => providers::navidrome(&server, &secret),
                     "Airsonic" => providers::airsonic(&server, &user, &secret),
                     "OpenSubsonic" => providers::opensubsonic(&server, &user, &secret),
+                    "WebDAV" => providers::webdav(&server, &user, &secret),
                     "Emby" => providers::emby(&server, &user, &secret),
                     "Audiobookshelf" => providers::audiobookshelf(&server, &user, &secret),
                     "Jellyfin" => {
@@ -238,7 +257,7 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
                         });
                     }
                     "Plex" => {
-                        let challenge = providers::begin_plex()?;
+                        let challenge = plex.insert(providers::begin_plex()?);
                         return wait_for_code(&challenge.code, &|| challenge.poll());
                     }
                     _ => Err("This source is not available yet.".into()),
@@ -262,10 +281,13 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
                 ui.set_pending("".into());
                 match result {
                     Ok(sources) => {
+                        if let Some(challenge) = plex {
+                            plex::remember(&ui, challenge.credential());
+                        }
                         ui.get_connected().set_row_data(i as usize, true);
                         ui.set_login_message("".into());
                         ui.set_page(1);
-                        let _ = tx.send(Command::Connected(sources));
+                        let _ = tx.send(Command::Connected(sources, true));
                     }
                     Err(error) => ui.set_login_message(error.into()),
                 }
@@ -369,21 +391,9 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
         ui.set_message("Cache unavailable or already in use.".into());
         Default::default()
     });
-    let catalog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let catalog = Arc::new(playback::Catalog::default());
     let tx = playback::start(&ui, cache.clone(), catalog.clone());
-    let sender = tx.clone();
-    collections::bind(
-        &ui,
-        data.join("playlists.json"),
-        cache,
-        move |i| {
-            let track = catalog.lock().unwrap().get(i).cloned();
-            track.map(media::tagged)
-        },
-        move |name, tracks, index| {
-            let _ = sender.send(Command::Playlist(name.into(), tracks.to_vec(), index));
-        },
-    );
+    collections::bind(&ui, data.join("playlists.json"), cache, catalog, tx.clone());
     ui.window().on_winit_window_event({
         let tx = tx.clone();
         let weak = ui.as_weak();
@@ -435,6 +445,25 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
             }
         }
     });
+    ui.on_open_folder({
+        let tx = tx.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title(tr(&ui, "Open folder"))
+                .pick_folder()
+            {
+                let _ = tx.send(Command::Folder(path));
+            }
+        }
+    });
+    ui.on_cancel_folder({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Command::CancelFolder);
+        }
+    });
     ui.on_toggle({
         let tx = tx.clone();
         let weak = ui.as_weak();
@@ -463,12 +492,13 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
     bind!(on_select, Select, index);
     bind!(on_mode, Mode, shuffled, repeat);
     bind!(on_deck_changed, Deck, deck);
+    bind!(on_spectrum_changed, Spectrum, enabled);
     bind!(on_chapter, Chapter, index);
     ui.on_browse({
         let tx = tx.clone();
-        move |i| {
+        move |i, scope| {
             if let Some(service) = SERVICES.get(i as usize) {
-                let _ = tx.send(Command::Browse(service.name));
+                let _ = tx.send(Command::Browse(service.name, scope.to_string()));
             }
         }
     });
