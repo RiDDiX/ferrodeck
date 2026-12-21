@@ -40,6 +40,12 @@
 "You can link your account. Playback is unavailable in this build." = "Du kannst dein Konto verbinden. Die Wiedergabe ist in dieser Version nicht verfügbar.";
 "Sign in" = "Anmelden";
 "Partner access is not configured." = "Kein Partnerzugang eingerichtet.";
+"Browse tracks" = "Titel durchsuchen";
+"Add to queue" = "In die Warteschlange";
+"Queued" = "Eingereiht";
+"Previous page" = "Vorherige Seite";
+"Next page" = "Nächste Seite";
+"Search" = "Suchen";
 "Remote control" = "Fernsteuerung";
 "Previous" = "Zurück";
 "Next" = "Weiter";
@@ -67,6 +73,7 @@
 "Profile token" = "Profil-Token";
 "HTTP sends your token unencrypted. Use only a trusted network." = "Über HTTP wird das Token unverschlüsselt übertragen. Nur in einem vertrauenswürdigen Netzwerk verwenden.";
 "Connect via HTTP" = "Über HTTP verbinden";
+"Requires formPost v1. Enter a username and password, or leave the username blank and enter an API key." = "Erfordert formPost v1. Benutzername und Passwort eingeben oder den Benutzernamen leer lassen und einen API-Key eingeben.";
 "Username" = "Benutzername";
 "API key or token" = "API-Schlüssel oder Token";
 "Password" = "Passwort";

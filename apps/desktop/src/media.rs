@@ -11,6 +11,17 @@ use slint::{Color, Image, SharedPixelBuffer};
 
 use crate::NowPlaying;
 
+pub fn file_entry(path: &Path) -> Entry {
+    Entry {
+        path: std::path::absolute(path)
+            .unwrap_or_else(|_| path.to_owned())
+            .to_string_lossy()
+            .into_owned(),
+        title: stem(path),
+        ..Default::default()
+    }
+}
+
 pub fn local(path: &Path) -> Entry {
     // The queue needs neither embedded artwork nor decoded audio.
     let tags = lofty::probe::Probe::open(path).and_then(|probe| {
@@ -18,14 +29,7 @@ pub fn local(path: &Path) -> Entry {
             .options(lofty::config::ParseOptions::new().read_cover_art(false))
             .read()
     });
-    let mut entry = Entry {
-        path: std::path::absolute(path)
-            .unwrap_or_else(|_| path.to_owned())
-            .to_string_lossy()
-            .into_owned(),
-        title: stem(path),
-        ..Default::default()
-    };
+    let mut entry = file_entry(path);
     if let Ok(file) = tags {
         entry.duration = u32::try_from(file.properties().duration().as_secs())
             .ok()

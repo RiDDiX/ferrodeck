@@ -44,6 +44,7 @@ struct LibraryResults<Track, Item> {
         let id = UUID()
         let query: String
         let more: Bool
+        var continuation: UInt64?
     }
 
     private(set) var request: Request? = Request(query: "", more: false)
@@ -68,12 +69,13 @@ struct LibraryResults<Track, Item> {
         request = Request(query: query, more: true)
     }
 
-    mutating func receive(_ pending: Request, items groups: [Item] = [], tracks page: [Track], hasMore: Bool) {
+    mutating func receive(_ pending: Request, items groups: [Item] = [], tracks page: [Track],
+                          hasMore: Bool, continuation: UInt64? = nil) {
         guard pending == request else { return }
         items.append(contentsOf: groups)
         tracks.append(contentsOf: page)
         self.hasMore = hasMore
-        request = nil
+        request = continuation.map { Request(query: query, more: true, continuation: $0) }
     }
 
     mutating func fail(_ pending: Request, message: String) {

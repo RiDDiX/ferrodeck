@@ -86,12 +86,13 @@ struct Accounts: View {
     @State private var code: String?
     @State private var libraries: [MediaLibrary] = []
     @State private var zones: [Zone] = []
+    @State private var assistantConnected = false
     @State private var notice = ""
     @State private var busy = false
 
-    private var account: Bool { ["Emby", "Airsonic", "Audiobookshelf"].contains(service) }
+    private var account: Bool { ["Emby", "Airsonic", "Audiobookshelf", "OpenSubsonic"].contains(service) }
     private var assistant: Bool { service == "Music Assistant" }
-    private var token: Bool { service == "Navidrome" || assistant }
+    private var token: Bool { service == "Navidrome" || assistant || (service == "OpenSubsonic" && username.isEmpty) }
     private var client: String {
         let key = service == "Spotify" ? "SpotifyClientID" : "TidalClientID"
         return Bundle.main.object(forInfoDictionaryKey: key) as? String ?? ""
@@ -119,7 +120,7 @@ struct Accounts: View {
                 Picker("Service", selection: $service) {
                     ForEach(["Jellyfin", "Navidrome", "Airsonic", "Emby", "Plex", "Audiobookshelf",
                              "Volumio", "Roon Server", "Music Assistant", "Apple Music", "Spotify",
-                             "TIDAL", "Deezer"], id: \.self) { Text($0) }
+                             "TIDAL", "Deezer", "OpenSubsonic"], id: \.self) { Text($0) }
                 }
                 switch service {
                 case "Apple Music":
@@ -139,21 +140,12 @@ struct Accounts: View {
             if !zones.isEmpty {
                 Section("Remote control") {
                     ForEach(zones, id: \.id) { zone in
-                        VStack(alignment: .leading) {
-                            Text(zone.name).bold()
-                            Text([zone.title, zone.artist].joined(separator: " · "))
-                            HStack {
-                                Button("Previous") { send(.previous, zone) }
-                                Button(Display.text(zone.playing ? "Pause" : "Play")) { send(zone.playing ? .pause : .play, zone) }
-                                Button("Next") { send(.next, zone) }
-                            }.buttonStyle(.bordered)
-                            if let volume = zone.volume {
-                                HStack {
-                                    Button("Volume down", systemImage: "minus") { send(.volumeDown, zone) }
-                                    Text("Volume")
-                                    Text(verbatim: "\(volume)%")
-                                    Button("Volume up", systemImage: "plus") { send(.volumeUp, zone) }
-                                }.labelStyle(.iconOnly).buttonStyle(.bordered)
+                        ZoneControls(zone: zone) { send($0, zone) }
+                        if assistantConnected {
+                            NavigationLink {
+                                AssistantTracks(library: library, zone: zone)
+                            } label: {
+                                Label("Browse tracks", systemImage: "music.note.list")
                             }
                         }
                     }
@@ -209,6 +201,9 @@ struct Accounts: View {
             if assistant {
                 Text("Use the Music Assistant address and a token from Settings → Profile → Security. For the Home Assistant app, use the host IP and port 8095.")
             }
+            if service == "OpenSubsonic" {
+                Text("Requires formPost v1. Enter a username and password, or leave the username blank and enter an API key.")
+            }
             if service != "Plex" {
                 TextField("Server address", text: $server, prompt: assistant ? Text(verbatim: "http://192.168.1.10:8095") : nil)
                     .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.URL)
@@ -216,7 +211,10 @@ struct Accounts: View {
             }
             if service == "Roon Server" { Text("Enter a private IP address and port, then approve the extension in Roon.") }
             if service == "Volumio" { Text("Use HTTP only on a trusted local network.") }
-            if account { TextField("Username", text: $username).autocorrectionDisabled().textInputAutocapitalization(.never) }
+            if account {
+                TextField("Username", text: $username).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .onChange(of: username) { _, _ in if service == "OpenSubsonic" { secret = "" } }
+            }
             if account || token {
                 SecureField(Display.text(assistant ? "Profile token" : token ? "API key or token" : "Password"), text: $secret)
             }
@@ -263,7 +261,11 @@ struct Accounts: View {
                     try refresh ? library.refreshLibraries() : library.libraries()
                 }.result
                 if case .success(let items) = catalog { libraries = items }
-                zones = try await Task.detached { try library.zones() }.value
+                let remote = try await Task.detached {
+                    try (library.zones(), library.assistantConnected())
+                }.value
+                zones = remote.0
+                assistantConnected = remote.1
                 _ = try catalog.get()
             } catch let error as PlaybackError {
                 notice = error.message
@@ -272,10 +274,128 @@ struct Accounts: View {
     }
 }
 
+private struct ZoneControls: View {
+    let zone: Zone
+    let send: (Transport) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text(zone.name).bold()
+            Text([zone.title, zone.artist].filter { !$0.isEmpty }.joined(separator: " · "))
+            HStack {
+                Button("Previous") { send(.previous) }
+                Button(Display.text(zone.playing ? "Pause" : "Play")) { send(zone.playing ? .pause : .play) }
+                Button("Next") { send(.next) }
+            }.buttonStyle(.bordered)
+            if let volume = zone.volume {
+                HStack {
+                    Button("Volume down", systemImage: "minus") { send(.volumeDown) }
+                    Text("Volume")
+                    Text(verbatim: "\(volume)%")
+                    Button("Volume up", systemImage: "plus") { send(.volumeUp) }
+                }.labelStyle(.iconOnly).buttonStyle(.bordered)
+            }
+        }
+    }
+}
+
+private struct AssistantTracks: View {
+    let library: MusicLibrary
+    @State var zone: Zone
+    @State private var draft = ""
+    @State private var query = ""
+    @State private var offset: UInt32 = 0
+    @State private var page: RemotePage?
+    @State private var queued: UInt64?
+    @State private var notice = ""
+    @State private var busy = false
+
+    var body: some View {
+        List {
+            Section {
+                ZoneControls(zone: zone) { action in
+                    command { try library.control(zone: $0, action: action) }
+                }
+                HStack {
+                    TextField("Title or artist", text: $draft).submitLabel(.search).onSubmit(search)
+                    Button("Search", action: search).buttonStyle(.bordered)
+                }
+                if !query.isEmpty { Text(Display.text("Results for “%@”", query)) }
+            }
+            if let page {
+                if page.tracks.isEmpty { Text("No results.") }
+                ForEach(page.tracks, id: \.id) { track in
+                    VStack(alignment: .leading) {
+                        Text(track.title)
+                        Text(track.artist).font(.subheadline).foregroundStyle(.secondary)
+                        HStack {
+                            Button("Play") {
+                                command { try library.playTrack(id: $0, track: track.id, append: false) }
+                            }
+                            Button(Display.text(queued == track.id ? "Queued" : "Add to queue")) {
+                                command(append: track.id) { try library.playTrack(id: $0, track: track.id, append: true) }
+                            }
+                        }.buttonStyle(.bordered)
+                    }
+                }
+                if offset > 0 || page.more {
+                    HStack {
+                        Button("Previous page") { load(query, offset - 50) }.disabled(offset == 0)
+                        Button("Next page") { load(query, offset + 50) }.disabled(!page.more)
+                    }.buttonStyle(.bordered)
+                }
+            }
+        }
+        .id(offset)
+        .disabled(busy)
+        .overlay { if busy { ProgressView() } }
+        .alert(notice, isPresented: Binding(get: { !notice.isEmpty }, set: { if !$0 { notice = "" } })) {
+            Button("OK") { notice = "" }
+        }
+        .navigationTitle(zone.name)
+        .task { if page == nil { load("", 0) } }
+    }
+
+    private func search() { load(draft.trimmingCharacters(in: .whitespacesAndNewlines), 0) }
+
+    private func load(_ text: String, _ start: UInt32) {
+        perform {
+            page = try await Task.detached { try library.tracks(query: text, offset: start) }.value
+            query = text
+            offset = start
+            queued = nil
+        }
+    }
+
+    private func command(append: UInt64? = nil, _ action: @escaping (String) throws -> Void) {
+        let id = zone.id
+        perform {
+            queued = nil
+            let current = try await Task.detached {
+                try action(id)
+                return append == nil ? try library.zones().first { $0.id == id } : nil
+            }.value
+            if let current { zone = current }
+            queued = append
+        }
+    }
+
+    private func perform(_ action: @escaping () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await action() }
+            catch { notice = (error as? PlaybackError)?.message ?? Display.text("The operation failed or was cancelled.") }
+        }
+    }
+}
+
 private extension MusicLibrary {
     func page(selection: MediaLibrary?, view: LibraryView, parent: LibraryItem?,
               request: LibraryResults<MusicTrack, LibraryItem>.Request) async throws -> CatalogPage {
         try Task.checkCancellation()
+        if let id = request.continuation { return try continueCatalog(id: id) }
         return try catalog(selection: selection, view: view, parent: parent?.id ?? "",
                            query: request.query, more: request.more)
     }
@@ -391,7 +511,7 @@ private struct LibraryBrowser: View {
             ForEach(results.tracks.indices, id: \.self) { index in
                 let track = results.tracks[index]
                 Button {
-                    player.loadTracks(results.tracks, start: index)
+                    player.loadTracks(results.tracks, start: index, catalog: library)
                     close()
                 } label: {
                     VStack(alignment: .leading) {
@@ -429,7 +549,8 @@ private struct LibraryBrowser: View {
                 guard !Task.isCancelled else { return }
                 guard selection != nil || page.items.allSatisfy({ libraries.indices.contains(Int($0.libraryIndex)) })
                 else { throw PlaybackError.Unavailable }
-                results.receive(request, items: page.items, tracks: page.tracks, hasMore: page.hasMore)
+                results.receive(request, items: page.items, tracks: page.tracks,
+                                hasMore: page.hasMore, continuation: page.continuation)
             } catch {
                 guard !Task.isCancelled else { return }
                 let message = (error as? PlaybackError)?.message ?? Display.text("The operation failed or was cancelled.")

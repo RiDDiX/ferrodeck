@@ -125,8 +125,8 @@ private fun Player(service: PlayerService) {
     }
     val open = { picker.launch(arrayOf("audio/*")) }
     val focused = LocalWindowInfo.current.isWindowFocused
-    SideEffect { service.refreshMs = if (!focused) 1000 else if (deck) 100 else 200 }
-    DisposableEffect(service) { onDispose { service.refreshMs = 1000 } }
+    SideEffect { service.refreshMs = if (!focused) 0 else if (deck) 100 else 200 }
+    DisposableEffect(service) { onDispose { service.refreshMs = 0 } }
     BackHandler(enabled = deck || equalizer) { if (equalizer) equalizer = false else deck = false }
     MaterialTheme(colorScheme = colors) {
         Surface(color = colors.background, contentColor = colors.onBackground) {

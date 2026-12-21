@@ -1,6 +1,6 @@
 use ferrodeck_providers::{self as providers, SERVICES};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
-use slint::{ComponentHandle, LogicalSize, Timer};
+use slint::{ComponentHandle, LogicalSize, ModelExt, ModelRc, Timer};
 use std::{
     cell::RefCell,
     fmt::Write,
@@ -228,6 +228,7 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
                 let session = match name {
                     "Navidrome" => providers::navidrome(&server, &secret),
                     "Airsonic" => providers::airsonic(&server, &user, &secret),
+                    "OpenSubsonic" => providers::opensubsonic(&server, &user, &secret),
                     "Emby" => providers::emby(&server, &user, &secret),
                     "Audiobookshelf" => providers::audiobookshelf(&server, &user, &secret),
                     "Jellyfin" => {
@@ -273,33 +274,41 @@ fn bind_sources(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
     });
 }
 
-fn filter(
-    titles: slint::ModelRc<slint::SharedString>,
-    term: slint::SharedString,
-) -> slint::ModelRc<ResultRow> {
-    use slint::Model;
+fn filter(titles: ModelRc<ResultRow>, term: slint::SharedString) -> ModelRc<ResultRow> {
     let query = term.trim().to_lowercase();
-    let rows = titles
-        .iter()
-        .enumerate()
-        .filter(|(_, caption)| query.is_empty() || caption.to_lowercase().contains(&query))
-        .map(|(i, caption)| ResultRow {
-            original: i as i32,
-            caption,
-        })
-        .collect::<Vec<_>>();
-    slint::ModelRc::new(slint::VecModel::from(rows))
+    if query.is_empty() {
+        return titles;
+    }
+    ModelRc::new(titles.filter(move |row| row.caption.to_lowercase().contains(&query)))
 }
 
 #[test]
 fn search_keeps_queue_indices() {
     use slint::Model;
-    let result = filter(
-        ["Alpha".into(), "Übermorgen".into(), "Gamma".into()].into(),
-        " ÜBER ".into(),
+    let rows = Rc::new(slint::VecModel::default());
+    let all = filter(rows.clone().into(), "".into());
+    let result = filter(rows.clone().into(), " ÜBER ".into());
+    rows.extend(
+        ["Alpha", "Übermorgen", "Gamma"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, title)| ResultRow {
+                original: i as i32,
+                caption: title.into(),
+            }),
     );
+    assert_eq!(all.row_count(), 3);
     assert_eq!(result.row_count(), 1);
     assert_eq!(result.row_data(0).unwrap().original, 1);
+    rows.set_row_data(
+        0,
+        ResultRow {
+            original: 0,
+            caption: "Überall".into(),
+        },
+    );
+    assert_eq!(result.row_count(), 2);
+    assert_eq!(result.row_data(0).unwrap().original, 0);
 }
 
 fn portable_data(exe: &std::path::Path) -> Option<PathBuf> {
@@ -322,6 +331,7 @@ fn portable_and_installed_data_are_separate() {
 pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
     let ui = PlayerWindow::new()?;
     ui.on_filter(filter);
+    ui.on_captions(|rows| ModelRc::new(rows.map(|row| row.caption)));
     let home = std::env::home_dir()
         .ok_or_else(|| slint::PlatformError::from("Home directory unavailable."))?;
     let (data, cache_dir) = if cfg!(windows) {
@@ -366,7 +376,7 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
         &ui,
         data.join("playlists.json"),
         cache,
-        move || catalog.lock().unwrap().clone(),
+        move |i| catalog.lock().unwrap().get(i).cloned(),
         move |name, tracks, index| {
             let _ = sender.send(Command::Playlist(name.into(), tracks.to_vec(), index));
         },

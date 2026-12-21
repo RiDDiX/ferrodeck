@@ -49,9 +49,17 @@ impl Usage {
 
 type Key = [u8; 32];
 
-fn key(scope: &str, id: &str, cover: bool) -> Key {
+fn key(scope: &str, id: &str, size: Option<u32>) -> Key {
     let mut hash = Context::new(&SHA256);
-    hash.update(&[u8::from(cover)]);
+    // Keep existing audio and full-cover keys valid.
+    match size {
+        None => hash.update(&[0]),
+        Some(512) => hash.update(&[1]),
+        Some(size) => {
+            hash.update(&[2]);
+            hash.update(&size.to_be_bytes());
+        }
+    }
     hash.update(&(scope.len() as u64).to_be_bytes());
     hash.update(scope.as_bytes());
     hash.update(id.as_bytes());
@@ -276,13 +284,13 @@ impl Cache {
     }
 
     pub fn audio(&self, scope: &str, id: &str) -> Option<(File, u64, &'static str)> {
-        let (file, len, mime) = self.hit(key(scope, id, false))?;
+        let (file, len, mime) = self.hit(key(scope, id, None))?;
         Some((file, len, mime?))
     }
 
     pub fn remove_audio(&self, scope: &str, id: &str) -> io::Result<()> {
         let mut index = self.0.lock().unwrap();
-        let key = key(scope, id, false);
+        let key = key(scope, id, None);
         if index.entries.get(&key).is_some_and(|e| e.pending.is_none()) {
             index.remove(&key)?;
         }
@@ -295,7 +303,17 @@ impl Cache {
         id: &str,
         fetch: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<Vec<u8>, String> {
-        let key = key(scope, id, true);
+        self.thumbnail(scope, id, 512, fetch)
+    }
+
+    pub fn thumbnail(
+        &self,
+        scope: &str,
+        id: &str,
+        size: u32,
+        fetch: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let key = key(scope, id, Some(size));
         if let Some((file, len, _)) = self.hit(key) {
             let mut bytes = Vec::with_capacity(len as usize);
             if file.take(MAX_COVER + 1).read_to_end(&mut bytes).is_ok() && bytes.len() as u64 == len
@@ -326,7 +344,7 @@ impl Cache {
         source: R,
     ) -> Recording<R> {
         let format = FORMATS.iter().position(|&s| s == mime).unwrap_or_default();
-        let writer = self.begin(key(scope, id, false), length, Some(format));
+        let writer = self.begin(key(scope, id, None), length, Some(format));
         Recording {
             source,
             writer,

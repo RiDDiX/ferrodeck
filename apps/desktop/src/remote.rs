@@ -1,6 +1,6 @@
 //! Independent zone controller. Playback and EQ stay local.
-use crate::{PlayerWindow, RemoteAction, RemotePanel, ZoneView};
-use ferrodeck_providers::{Remote, Roon, Transport, Zone};
+use crate::{PlayerWindow, RemoteAction, RemotePanel, RemoteRow, ZoneView};
+use ferrodeck_providers::{REMOTE_PAGE, Remote, RemoteTrack, Roon, Transport, Zone};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -13,7 +13,16 @@ use std::{
     thread,
 };
 
-type Request = (String, RemoteAction);
+enum Request {
+    Control(String, RemoteAction),
+    Search(String, u32),
+    Play(String, u64, bool),
+}
+
+enum Reply {
+    Zones(Vec<Zone>),
+    Tracks(String, u32, Vec<RemoteTrack>),
+}
 
 struct Controller {
     tx: mpsc::Sender<Request>,
@@ -49,7 +58,25 @@ impl Target {
         }
     }
 
-    fn perform(&self, (id, action): Request) -> Result<Vec<Zone>, String> {
+    fn perform(&self, request: Request) -> Result<Reply, String> {
+        let (id, action) = match request {
+            Request::Control(id, action) => (id, action),
+            Request::Search(query, page) => {
+                let Self::Http(target) = self else {
+                    return Err("No zones available.".into());
+                };
+                let offset = page.checked_mul(REMOTE_PAGE).ok_or("No results")?;
+                let rows = target.tracks(&query, offset)?;
+                return Ok(Reply::Tracks(query, page, rows));
+            }
+            Request::Play(zone, track, append) => {
+                let Self::Http(target) = self else {
+                    return Err("No zones available.".into());
+                };
+                target.play_track(&zone, track, append)?;
+                (zone, RemoteAction::Refresh)
+            }
+        };
         let command = match action {
             RemoteAction::Refresh => None,
             RemoteAction::Previous => Some(Transport::Previous),
@@ -65,19 +92,19 @@ impl Target {
                 if let Some(cmd) = command {
                     target.control(cmd)?;
                 }
-                Ok(vec![target.zone()])
+                Ok(Reply::Zones(vec![target.zone()]))
             }
             Self::Http(target) => {
                 if let Some(cmd) = command {
                     target.control(&id, cmd)?;
                 }
-                target.zones()
+                target.zones().map(Reply::Zones)
             }
             Self::Roon(target) => {
                 if let Some(cmd) = command {
                     target.control(&id, cmd)?;
                 }
-                target.zones()
+                target.zones().map(Reply::Zones)
             }
         }
     }
@@ -97,24 +124,45 @@ pub fn bind(ui: &PlayerWindow) {
                 let panel = ui.global::<RemotePanel>();
                 panel.set_name("".into());
                 panel.set_zones(Default::default());
+                panel.set_rows(Default::default());
+                panel.set_query("".into());
+                panel.set_page(0);
+                panel.set_more(false);
                 panel.set_status("".into());
                 panel.set_busy(false);
             }
         }
     });
-    panel.on_send({
+    let submit = {
         let weak = weak.clone();
         let controller = controller.clone();
-        move |id, action| {
+        move |request| {
             if let Some(ui) = weak.upgrade()
                 && let Some(connection) = controller.borrow().as_ref()
             {
                 let panel = ui.global::<RemotePanel>();
-                if !panel.get_busy() && connection.tx.send((id.to_string(), action)).is_ok() {
+                if !panel.get_busy() && connection.tx.send(request).is_ok() {
                     panel.set_busy(true);
                     panel.set_status("Updating zone…".into());
                 }
             }
+        }
+    };
+    panel.on_send({
+        let submit = submit.clone();
+        move |id, action| submit(Request::Control(id.into(), action))
+    });
+    panel.on_search({
+        let submit = submit.clone();
+        move |query, page| {
+            if let Ok(page) = u32::try_from(page) {
+                submit(Request::Search(query.trim().into(), page));
+            }
+        }
+    });
+    panel.on_play_track(move |zone, id, append| {
+        if let Ok(track) = id.parse() {
+            submit(Request::Play(zone.into(), track, append));
         }
     });
     panel.on_connect(move |name, address, key| {
@@ -138,7 +186,7 @@ pub fn bind(ui: &PlayerWindow) {
         thread::spawn(move || {
             let target = Target::connect(&name, &address, &key, &active);
             drop(key);
-            let first = std::iter::once((String::new(), RemoteAction::Refresh));
+            let first = std::iter::once(Request::Control(String::new(), RemoteAction::Refresh));
             for (index, request) in first.chain(rx).enumerate() {
                 if !active.load(Ordering::Relaxed) {
                     break;
@@ -163,7 +211,28 @@ pub fn bind(ui: &PlayerWindow) {
                             }
                             panel.set_status(e.into());
                         }
-                        Ok(zones) => {
+                        Ok(Reply::Tracks(query, page, tracks)) => {
+                            panel.set_status(
+                                if tracks.is_empty() { "No results" } else { "" }.into(),
+                            );
+                            panel.set_query(query.into());
+                            panel.set_page(page as i32);
+                            panel.set_more(tracks.len() == REMOTE_PAGE as usize);
+                            let rows = tracks
+                                .into_iter()
+                                .map(|track| RemoteRow {
+                                    id: track.id.to_string().into(),
+                                    caption: if track.artist.is_empty() {
+                                        track.title
+                                    } else {
+                                        format!("{}  ·  {}", track.title, track.artist)
+                                    }
+                                    .into(),
+                                })
+                                .collect::<Vec<_>>();
+                            panel.set_rows(ModelRc::new(VecModel::from(rows)));
+                        }
+                        Ok(Reply::Zones(zones)) => {
                             panel.set_status(
                                 if zones.is_empty() {
                                     "No zones available."

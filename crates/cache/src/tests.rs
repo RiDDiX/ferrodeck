@@ -30,7 +30,7 @@ fn shared_lru_survives_restart_and_shrinking_the_limit() {
     play(&store, "a", b"aaaa");
     store.cover("source", "a", || Ok(b"art".to_vec())).unwrap();
     // Simulate an older file on filesystems with coarse timestamps.
-    let key = key("source", "a", true);
+    let key = key("source", "a", Some(512));
     let path = store.0.lock().unwrap().entries[&key].path.clone();
     File::options()
         .write(true)
@@ -63,6 +63,18 @@ fn shared_lru_survives_restart_and_shrinking_the_limit() {
     assert_eq!(store.usage().audio, 0);
     assert!(store.audio("source", "a").is_none());
     assert_eq!(io::read_to_string(file).unwrap(), "aaaa");
+}
+
+#[test]
+fn thumbnails_keep_their_own_size_and_account() {
+    let (_dir, store) = cache(1024);
+    for (account, size, data) in [("a", 88, 1), ("a", 160, 2), ("b", 88, 3)] {
+        store
+            .thumbnail(account, "art", size, || Ok(vec![data]))
+            .unwrap();
+    }
+    assert_eq!(store.cover("a", "art", || Ok(vec![4])).unwrap(), [4]);
+    assert_eq!(store.thumbnail("a", "art", 88, || panic!()).unwrap(), [1]);
 }
 
 #[test]
@@ -138,7 +150,7 @@ fn interrupted_and_truncated_files_are_not_hits() {
     drop(stream);
     assert_eq!(store.usage().audio, 0);
     play(&store, "a", b"abcdef");
-    let path = store.0.lock().unwrap().entries[&key("source", "a", false)]
+    let path = store.0.lock().unwrap().entries[&key("source", "a", None)]
         .path
         .clone();
     fs::write(&path, "abc").unwrap();

@@ -52,15 +52,15 @@ FerroDeck follows your system language. English, German and Russian are availabl
 
 - **Ctrl+O** opens the file picker. Your selection replaces the queue. Supported formats include FLAC, MP3, PCM-WAV, Ogg Vorbis and M4A with AAC or ALAC. Search the queue by title or artist.
 - **Space** pauses or resumes playback. Click the progress bar to seek. Click the clock to switch between elapsed and remaining time. Shuffle and repeat apply to the list.
-- **Ctrl+D** switches between Full and Deck. Each mode remembers its window size during the session. Long lines scroll with a 1.5 s pause at each end. Hover to pause a line. You can turn scrolling off in **Settings**.
+- **Ctrl+D** switches between Full and Deck. Each mode remembers its window size during the session. Long lines scroll during playback with a 1.5 s pause at each end. Pausing playback also stops scrolling. Hover to pause a line. You can turn scrolling off in **Settings**.
 - **Ctrl+E** opens the 10-band EQ. Choose a preset or drag the sliders. Double-click a slider to reset it to 0 dB. The preamp ranges from −24 to +12 dB. Press **Esc** to return to the player.
 - Under **Sources**, [connect a service](docs/PROVIDERS.md). The bottom bar and EQ control this device. Remote controls for Volumio, Roon and [Music Assistant](docs/PROVIDERS.md#music-assistant) appear under their respective sources.
 
 ### Server libraries
 
-Connect a server under **Sources** and choose a music library. Open **Albums** to pick a record, **Artists** to browse an artist’s albums, or **Tracks** for the full song list. Select a track to play it. **Back** returns to the previous level. Browsing leaves the playing queue alone.
+Connect a server under **Sources** and choose a music library. For a compatible server without its own entry, try **OpenSubsonic**. Open **Albums** to pick a record, **Artists** to browse an artist’s albums, or **Tracks** for the full song list. Select a track to play it. **Back** returns to the previous level. Browsing leaves the playing queue alone.
 
-Search the current library or choose **All libraries** to search across connected servers. Choose **Tracks** (the default), **Artists** or **Albums** in the search menu, enter a name and press **Enter** or **Search**. Open an artist to see their albums or an album to see its tracks. **Back** returns to the search results. **Load more** continues the submitted search.
+Search the current library or choose **All libraries** to search across connected servers. Choose **Tracks** (the default), **Artists** or **Albums** in the search menu, enter a name and press **Enter** or **Search**. Open an artist to see their albums or an album to see its tracks. **Back** returns to the search results. Results appear as each server responds. **Load more** continues the submitted search.
 
 - **Desktop** opens **Libraries** after sign-in. In a narrow window, open **List → Libraries**. To return from a local queue, choose **Show libraries** under the connected source.
 - **Android** lists libraries by service in the **Libraries** tab.

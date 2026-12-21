@@ -158,12 +158,22 @@ private actor Audio {
 
 @MainActor @Observable
 final class Player {
+    @MainActor private final class Completion: PlaybackListener {
+        weak var player: Player?
+        init(_ player: Player) { self.player = player }
+        nonisolated func finished() {
+            Task { @MainActor in player?.refresh() }
+        }
+    }
+
     private let audio = Audio()
+    private var refreshPending = false
     private var tags: Task<Void, Never>?
     private var commandsInstalled = false
     private var pauseRequested = false
     private(set) var busy = false
     private(set) var queue: [MusicTrack] = []
+    private var queuedCatalog: MusicLibrary?
     private(set) var chapters: [Chapter] = []
     private var selectedFiles: [String: URL] = [:]
     var current: MusicTrack? {
@@ -197,6 +207,11 @@ final class Player {
         return "\(container)  ·  \(rate)"
     }
 
+    init() {
+        do { try audio.core.setListener(listener: Completion(self)) }
+        catch { self.error = Display.text("Playback status unavailable.") }
+    }
+
     func load(_ files: [URL]) {
         guard !busy, !files.isEmpty else { return }
         selectedFiles.removeAll()
@@ -207,11 +222,19 @@ final class Player {
         }, start: 0)
     }
 
-    func loadTracks(_ items: [MusicTrack], start: Int) {
+    func loadTracks(_ items: [MusicTrack], start: Int, catalog: MusicLibrary? = nil) {
         guard !busy, items.indices.contains(start) else { return }
         saveProgress()
+        do {
+            try (catalog ?? queuedCatalog)?.setCatalogQueue(playing: catalog != nil)
+        } catch {
+            self.error = Display.text("This action is unavailable.")
+            return
+        }
+        queuedCatalog = catalog
         queue = items
         track = nil
+        status = nil
         select(start)
     }
 
@@ -237,6 +260,7 @@ final class Player {
             try audio.core.stop()
             track = nil
             queue = []
+            queuedCatalog = nil
             status = nil
             chapters = []
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -247,15 +271,14 @@ final class Player {
     }
 
     func saveProgress() {
-        guard let item = current, item.provider.hasPrefix("Audiobookshelf-"), let state = status,
-              let length = state.durationSeconds, length > 0 else { return }
-        let seconds = state.finished && !state.interrupted && !state.deviceFailed ? length : state.positionSeconds
-        Task {
-            do {
-                let library = try await Store.shared.library()
-                try await Task.detached { try library.progress(track: item, seconds: seconds, duration: length) }.value
-            } catch { self.error = Display.text("Couldn’t save your listening position.") }
-        }
+        guard current?.provider.hasPrefix("Audiobookshelf-") == true, status != nil else { return }
+        do {
+            guard let progress = try audio.core.bookProgress() else { return }
+            Task {
+                do { try await Task.detached { try progress.save() }.value }
+                catch { self.error = Display.text("Couldn’t save your listening position.") }
+            }
+        } catch { self.error = Display.text("Couldn’t save your listening position.") }
     }
 
     func select(_ next: Int) {
@@ -321,6 +344,7 @@ final class Player {
     private func perform(_ operation: @escaping () async throws -> PlaybackStatus) {
         busy = true
         Task {
+            let starting = status == nil
             do {
                 status = try await operation()
                 if pauseRequested && playing { status = try await audio.play(false) }
@@ -329,9 +353,16 @@ final class Player {
             } catch {
                 self.error = Display.text("The audio file or output device is unavailable. Try again.")
             }
+            let completed = starting && !pauseRequested && status?.finished == true
             pauseRequested = false
             busy = false
-            publish()
+            let pending = refreshPending
+            refreshPending = false
+            if completed, let status { finish(status) }
+            else {
+                publish()
+                if pending { refresh() }
+            }
         }
     }
 
@@ -348,32 +379,38 @@ final class Player {
     }
 
     func monitor() async {
-        while playing && !Task.isCancelled {
-            do {
-                try await Task.sleep(for: .milliseconds(visible ? (deck ? 100 : 200) : 1000))
-                guard !busy, playing else { continue }
-                let state = try audio.core.status()
-                status = state
-                guard !state.playing else { continue }
-                if state.interrupted {
-                    error = Display.text("The audio stream was interrupted.")
-                } else if state.deviceFailed {
-                    error = Display.text("Audio device disconnected.")
-                } else if state.finished && queue.indices.contains(index + 1) {
-                    select(index + 1)
-                    return
-                }
-                saveProgress()
-                publish()
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            } catch is CancellationError {
-                return
-            } catch {
-                self.error = Display.text("Playback status unavailable.")
-                play(false)
-                return
-            }
+        while visible && playing && !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(deck ? 100 : 200))
+            guard !Task.isCancelled else { return }
+            if !busy { refresh() }
         }
+    }
+
+    private func refresh() {
+        if busy { refreshPending = true; return }
+        guard playing else { return }
+        do {
+            let state = try audio.core.status()
+            status = state
+            if !state.playing { finish(state) }
+        } catch {
+            self.error = Display.text("Playback status unavailable.")
+            play(false)
+        }
+    }
+
+    private func finish(_ state: PlaybackStatus) {
+        if state.interrupted {
+            error = Display.text("The audio stream was interrupted.")
+        } else if state.deviceFailed {
+            error = Display.text("Audio device disconnected.")
+        } else if state.finished && queue.indices.contains(index + 1) {
+            select(index + 1)
+            return
+        }
+        saveProgress()
+        publish()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func publish() {

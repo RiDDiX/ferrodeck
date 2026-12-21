@@ -3,9 +3,9 @@ use ferrodeck_cache::Cache;
 use ferrodeck_providers::{Session, browser::LibraryItem};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
-    collections::HashSet,
+    collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Sender},
     },
     thread,
@@ -98,6 +98,7 @@ pub fn reset(ui: &PlayerWindow) {
     panel.set_parent_title(Default::default());
     panel.set_rows(Default::default());
     panel.on_thumbnail(|_, _, _| {});
+    panel.on_scrolled(|| {});
 }
 
 pub fn append(ui: &PlayerWindow, items: Vec<LibraryItem>) {
@@ -118,46 +119,100 @@ pub fn append(ui: &PlayerWindow, items: Vec<LibraryItem>) {
     }
 }
 
-// Only visible rows ask for artwork. Replacing the callback cancels the previous view.
+const THUMB_SIZE: u32 = 88;
+const THUMB_LIMIT: usize = 6 * 1024 * 1024 / (THUMB_SIZE * THUMB_SIZE * 4) as usize;
+
+fn set_cover(rows: &ModelRc<LibraryRow>, index: usize, cover: slint::Image) {
+    if let Some(mut item) = rows.row_data(index) {
+        item.cover = cover;
+        rows.set_row_data(index, item);
+    }
+}
+
+// Scrolling drops queued work. Replacing the callback cancels the previous view.
 pub fn thumbnails(ui: &PlayerWindow, sessions: Vec<(String, Session)>, cache: Cache) {
-    let (tx, rx) = mpsc::channel::<(usize, usize, String)>();
+    let (tx, rx) = mpsc::sync_channel(1);
     let tx = Arc::new(tx);
     let active = Arc::downgrade(&tx);
-    ui.global::<LibraryPanel>()
-        .on_thumbnail(move |index, library, id| {
-            let _ = tx.send((index as usize, (library - 1) as usize, id.into()));
-        });
-    let weak = ui.as_weak();
-    thread::spawn(move || {
-        let mut requested = HashSet::new();
-        for (index, library, id) in rx {
-            if active.strong_count() == 0 {
-                break;
+    let pending = Arc::new(Mutex::new(VecDeque::<(usize, usize, String)>::new()));
+    let panel = ui.global::<LibraryPanel>();
+    let requests = pending.clone();
+    panel.on_scrolled(move || requests.lock().unwrap().clear());
+    let requests = pending.clone();
+    panel.on_thumbnail(move |index, library, id| {
+        let mut requests = requests.lock().unwrap();
+        let index = index as usize;
+        if !requests.iter().any(|r| r.0 == index) {
+            if requests.len() == THUMB_LIMIT {
+                requests.pop_front();
             }
-            if !requested.insert(index) {
-                continue;
-            }
-            let Some((scope, session)) = sessions.get(library) else {
-                continue;
-            };
-            let Ok(bytes) = cache.cover(scope, &id, || session.cover(&id)) else {
-                continue;
-            };
-            let Some(thumb) = media::decode_art(&bytes, 88) else {
-                continue;
-            };
-            let live = active.clone();
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                let rows = ui.global::<LibraryPanel>().get_rows();
-                if live.strong_count() > 0
-                    && let Some(mut item) = rows.row_data(index)
-                {
-                    item.cover = media::artwork(thumb);
-                    rows.set_row_data(index, item);
-                }
-            });
+            requests.push_back((index, (library - 1) as usize, id.into()));
+            let _ = tx.try_send(());
         }
     });
+    let weak = ui.as_weak();
+    thread::spawn(move || {
+        let mut resident = VecDeque::new();
+        for () in rx {
+            while active.strong_count() > 0 {
+                let Some((index, library, id)) = pending.lock().unwrap().pop_front() else {
+                    break;
+                };
+                if resident.contains(&index) {
+                    continue;
+                }
+                let Some((scope, session)) = sessions.get(library) else {
+                    continue;
+                };
+                let Ok(bytes) = cache.thumbnail(scope, &id, THUMB_SIZE, || {
+                    session.thumbnail(&id, THUMB_SIZE)
+                }) else {
+                    continue;
+                };
+                if active.strong_count() == 0 {
+                    break;
+                }
+                let Some(thumb) = media::decode_art(&bytes, THUMB_SIZE) else {
+                    continue;
+                };
+                let evicted = retain_thumbnail(&mut resident, index);
+                let live = active.clone();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if live.strong_count() == 0 {
+                        return;
+                    }
+                    let rows = ui.global::<LibraryPanel>().get_rows();
+                    if let Some(old) = evicted {
+                        // An empty cover requests a reload when this row reappears.
+                        set_cover(&rows, old, slint::Image::default());
+                    }
+                    set_cover(&rows, index, media::artwork(thumb));
+                });
+            }
+        }
+    });
+}
+
+fn retain_thumbnail(resident: &mut VecDeque<usize>, index: usize) -> Option<usize> {
+    resident.push_back(index);
+    if resident.len() > THUMB_LIMIT {
+        resident.pop_front()
+    } else {
+        None
+    }
+}
+
+#[test]
+fn thumbnails_evict_and_allow_reloading_earlier_rows() {
+    let mut resident = VecDeque::new();
+    for index in 0..THUMB_LIMIT {
+        assert_eq!(retain_thumbnail(&mut resident, index), None);
+    }
+    assert_eq!(retain_thumbnail(&mut resident, THUMB_LIMIT), Some(0));
+    assert!(!resident.contains(&0));
+    assert_eq!(retain_thumbnail(&mut resident, 0), Some(1));
+    assert!(resident.contains(&0));
+    assert!(resident.len() * THUMB_SIZE.pow(2) as usize * 4 <= 6 * 1024 * 1024);
 }
 
 #[test]

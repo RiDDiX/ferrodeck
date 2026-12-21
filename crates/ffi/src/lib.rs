@@ -58,11 +58,35 @@ pub struct PlaybackStatus {
     pub peak_right: f32,
 }
 
+#[uniffi::export(callback_interface)]
+pub trait PlaybackListener: Send + Sync {
+    /// Enqueue a status check on the host. Never call back into playback from this thread.
+    fn finished(&self);
+}
+
 struct Stream {
     cache: Cache,
     session: Session,
     id: String,
     transfer: Transfer,
+}
+
+// Keep the exact playing session until the background save completes.
+#[derive(uniffi::Object)]
+pub struct BookProgress {
+    session: Session,
+    id: String,
+    seconds: f64,
+    duration: f64,
+}
+
+#[uniffi::export]
+impl BookProgress {
+    pub fn save(&self) -> Result<(), PlaybackError> {
+        Ok(self
+            .session
+            .progress(&self.id, self.seconds, self.duration)?)
+    }
 }
 
 impl Drop for Stream {
@@ -134,6 +158,11 @@ impl Playback {
         Arc::new(Self::default())
     }
 
+    pub fn set_listener(&self, listener: Box<dyn PlaybackListener>) -> Result<(), PlaybackError> {
+        self.lock()?.player.on_finished(move || listener.finished());
+        Ok(())
+    }
+
     /// Start a local file. The host maintains file access.
     pub fn open(&self, path: String) -> Result<(), PlaybackError> {
         let path = Path::new(&path);
@@ -196,6 +225,26 @@ impl Playback {
         Ok(())
     }
 
+    pub fn book_progress(&self) -> Result<Option<Arc<BookProgress>>, PlaybackError> {
+        let state = self.lock()?;
+        let player = &state.player;
+        let (Some(stream), Some(duration)) = (&state.stream, player.duration().filter(|d| *d > 0.))
+        else {
+            return Ok(None);
+        };
+        let seconds = if player.finished() && !player.device_failed() && !stream.transfer.failed() {
+            duration
+        } else {
+            player.position().clamp(0., duration)
+        };
+        Ok(Some(Arc::new(BookProgress {
+            session: stream.session.clone(),
+            id: stream.id.clone(),
+            seconds,
+            duration,
+        })))
+    }
+
     pub fn stop(&self) -> Result<(), PlaybackError> {
         let mut state = self.lock()?;
         state.stream = None;
@@ -246,16 +295,17 @@ impl Playback {
         let state = self.lock()?;
         let player = &state.player;
         let [peak_left, peak_right] = player.peaks();
+        let playing = player.playing();
+        let finished = player.finished();
         Ok(PlaybackStatus {
-            playing: player.playing(),
-            finished: player.finished(),
+            playing: playing && !finished,
+            finished,
             device_failed: player.device_failed(),
             position_seconds: player.position(),
             duration_seconds: player.duration(),
             sample_rate: player.sample_rate(),
             output_rate: player.output_rate().unwrap_or(48000),
-            interrupted: state.stream.as_ref().is_some_and(|s| s.transfer.failed())
-                && player.finished(),
+            interrupted: finished && state.stream.as_ref().is_some_and(|s| s.transfer.failed()),
             peak_left,
             peak_right,
         })
@@ -269,6 +319,7 @@ mod tests {
     #[test]
     fn idle_session_needs_no_device() {
         let playback = Playback::new();
+        assert!(playback.book_progress().unwrap().is_none());
         playback.pause().unwrap();
         assert!(playback.open(String::new()).is_err());
         assert!(matches!(playback.play(), Err(PlaybackError::Audio { .. })));

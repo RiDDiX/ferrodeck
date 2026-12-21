@@ -4,7 +4,7 @@ use ferrodeck_core::{Queue, clock};
 use ferrodeck_playlists::Track as Entry;
 use ferrodeck_providers::browser::{Browser, Discovery, Hits, LibraryView, Search, Source};
 use ferrodeck_providers::{Book, Session, Track, Transfer};
-use slint::{ComponentHandle, SharedString};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -16,12 +16,13 @@ use std::{
 };
 
 use crate::{
-    LibraryPanel, LibraryTab, PlayerWindow, library,
-    media::{Metadata, local},
+    LibraryPanel, LibraryTab, PlayerWindow, ResultRow, library,
+    media::{Metadata, file_entry, local},
 };
 
 pub enum Command {
     Files(Vec<PathBuf>),
+    Tags(Weak<()>, usize, Vec<Entry>),
     Connected(Vec<Source>),
     Refresh(String, LibraryTab),
     Refreshed(Discovery, String, LibraryTab),
@@ -29,7 +30,7 @@ pub enum Command {
     More,
     Tab(LibraryTab),
     Navigate(Option<(i32, String, String)>),
-    Results(Box<Search>, Result<Hits, String>, bool),
+    Results(Box<Search>, Result<(Hits, bool), String>, bool),
     Browse(&'static str),
     Disconnect(&'static str),
     Playlist(String, Vec<Entry>, usize),
@@ -45,6 +46,7 @@ pub enum Command {
     Visible(bool),
     Loaded(Transfer, Result<Box<Loaded>, String>),
     Cover(Transfer, image::RgbaImage),
+    Finished,
     Close,
 }
 
@@ -57,6 +59,94 @@ fn entry(scope: &str, t: &Track) -> Entry {
         album: t.album.clone(),
         ..Default::default()
     }
+}
+
+fn captions(start: usize, rows: &[Entry], library: i32) -> impl Iterator<Item = ResultRow> {
+    rows.iter().enumerate().map(move |(offset, t)| {
+        let mut caption = t.title.clone();
+        let service = t.provider.split('-').next().unwrap_or_default();
+        for field in [
+            t.artist.as_str(),
+            if library >= 0 { &t.album } else { "" },
+            if library == 0 { service } else { "" },
+        ] {
+            if !field.is_empty() {
+                caption.push_str("  ·  ");
+                caption.push_str(field);
+            }
+        }
+        ResultRow {
+            original: (start + offset) as i32,
+            caption: caption.into(),
+        }
+    })
+}
+
+fn update_rows(
+    model: &VecModel<ResultRow>,
+    catalog: &Mutex<Vec<Entry>>,
+    start: usize,
+    rows: Vec<Entry>,
+    library: i32,
+) {
+    if start == model.row_count() {
+        model.extend(captions(start, &rows, library));
+        catalog.lock().unwrap().extend(rows);
+    } else {
+        for row in captions(start, &rows, library) {
+            model.set_row_data(row.original as usize, row);
+        }
+        for (old, new) in catalog.lock().unwrap()[start..].iter_mut().zip(rows) {
+            *old = new;
+        }
+    }
+}
+
+#[test]
+fn added_pages_preserve_captions_and_catalog_indices() {
+    let rows = VecModel::default();
+    let catalog = Mutex::default();
+    let track = |title: &str| Entry {
+        title: title.into(),
+        provider: "Plex-server".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        ..Default::default()
+    };
+    update_rows(&rows, &catalog, 0, vec![track("First")], 0);
+    update_rows(&rows, &catalog, 1, vec![track("Second")], 0);
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(
+        rows.row_data(0).unwrap().caption,
+        "First  ·  Artist  ·  Album  ·  Plex"
+    );
+    let second = rows.row_data(1).unwrap();
+    assert_eq!(second.original, 1);
+    assert_eq!(
+        catalog.lock().unwrap()[second.original as usize].title,
+        "Second"
+    );
+}
+
+#[test]
+fn file_tags_replace_only_the_scanned_rows() {
+    let files = vec![
+        file_entry(Path::new("one.flac")),
+        file_entry(Path::new("two.flac")),
+    ];
+    let rows = VecModel::from(captions(0, &files, -1).collect::<Vec<_>>());
+    let mut tag = files[1].clone();
+    tag.title = "Two".into();
+    tag.artist = "Artist".into();
+    tag.album = "Album".into();
+    let catalog = Mutex::new(files);
+    update_rows(&rows, &catalog, 1, vec![tag], -1);
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(rows.row_data(0).unwrap().caption, "one");
+    let second = rows.row_data(1).unwrap();
+    assert_eq!(second.original, 1);
+    assert_eq!(second.caption, "Two  ·  Artist");
+    assert_eq!(catalog.lock().unwrap()[1].title, "Two");
 }
 
 struct Reading {
@@ -120,7 +210,8 @@ struct Playback {
     player: Player,
     queue: Queue,
     cache: Cache,
-    files: Vec<Entry>,
+    files: Arc<Vec<Entry>>,
+    scan: Arc<()>,
     browser: Browser,
     location: library::Location,
     catalog: Arc<Mutex<Vec<Entry>>>,
@@ -140,7 +231,7 @@ impl Playback {
         let _ = self.ui.upgrade_in_event_loop(f);
     }
 
-    fn browse(&mut self, source: &str, entries: Vec<Entry>) {
+    fn browse(&mut self, source: &str, entries: Arc<Vec<Entry>>) {
         self.browser.reset();
         self.location = library::Location::new(-1, LibraryTab::None, String::new());
         self.update(|ui| {
@@ -149,45 +240,71 @@ impl Playback {
             ui.set_searching(false);
             ui.set_has_more(false);
         });
-        self.visible_list = Arc::new(entries);
+        self.visible_list = entries;
         self.display(source);
     }
 
     fn display(&self, source: &str) {
         let source = SharedString::from(source);
-        self.update(move |ui| ui.set_queue_name(source));
-        self.publish_rows();
-    }
-
-    fn publish_rows(&self) {
-        let list = self.visible_list.clone();
-        let all = self.location.index() == 0;
-        let server = self.location.index() >= 0;
         let catalog = self.catalog.clone();
+        let list = self.visible_list.as_ref().clone();
         let current = self.current_row();
         self.update(move |ui| {
-            let names: Vec<SharedString> = list
-                .iter()
-                .map(|t| {
-                    let mut caption = t.title.clone();
-                    let service = t.provider.split('-').next().unwrap_or_default();
-                    for field in [
-                        t.artist.as_str(),
-                        if server { &t.album } else { "" },
-                        if all { service } else { "" },
-                    ] {
-                        if !field.is_empty() {
-                            caption.push_str("  ·  ");
-                            caption.push_str(field);
-                        }
-                    }
-                    caption.into()
-                })
-                .collect();
-            *catalog.lock().unwrap() = list.as_ref().clone();
-            ui.set_titles(names.as_slice().into());
+            let titles = captions(0, &list, -1).collect::<Vec<_>>();
+            *catalog.lock().unwrap() = list;
+            ui.set_queue_name(source);
+            ui.set_titles(ModelRc::new(VecModel::from(titles)));
             ui.set_current(current);
         });
+    }
+
+    fn append_tracks(&mut self, hits: &Hits, append: bool) {
+        if hits.is_empty() {
+            return;
+        }
+        let start = self.visible_list.len();
+        let rows: Vec<_> = hits.iter().map(|(scope, t)| entry(scope, t)).collect();
+        let playing = append && Arc::ptr_eq(&self.active, &self.visible_list);
+        if playing {
+            // Release the queue alias before extending, avoiding a copy of earlier pages.
+            self.active = Arc::default();
+        }
+        Arc::make_mut(&mut self.visible_list).extend_from_slice(&rows);
+        if playing {
+            self.active = self.visible_list.clone();
+            self.queue.extend(self.active.len());
+        }
+        self.publish_rows(start, rows);
+    }
+
+    fn publish_rows(&self, start: usize, rows: Vec<Entry>) {
+        let library = self.location.index();
+        let catalog = self.catalog.clone();
+        self.update(move |ui| {
+            let titles = ui.get_titles();
+            if let Some(model) = titles.as_any().downcast_ref::<VecModel<ResultRow>>() {
+                update_rows(model, &catalog, start, rows, library);
+            }
+        });
+    }
+
+    fn file_tags(&mut self, start: usize, rows: Vec<Entry>) {
+        let visible = Arc::ptr_eq(&self.files, &self.visible_list);
+        let playing = Arc::ptr_eq(&self.files, &self.active);
+        if visible {
+            self.visible_list = Arc::default();
+        }
+        if playing {
+            self.active = Arc::default();
+        }
+        Arc::make_mut(&mut self.files)[start..start + rows.len()].clone_from_slice(&rows);
+        if playing {
+            self.active = self.files.clone();
+        }
+        if visible {
+            self.visible_list = self.files.clone();
+            self.publish_rows(start, rows);
+        }
     }
 
     fn current_row(&self) -> i32 {
@@ -205,7 +322,7 @@ impl Playback {
             .sources()
             .iter()
             .find(|l| l.scope == t.provider)?;
-        let track = lib.tracks.get(&t.id).cloned().or_else(|| {
+        let track = lib.track(&t.id).cloned().or_else(|| {
             let mut track = lib.session.saved_track(&t.provider, &t.id)?;
             track.title.clone_from(&t.title);
             track.artist.clone_from(&t.artist);
@@ -222,7 +339,9 @@ impl Playback {
         let Some(duration) = self.player.duration().filter(|d| *d > 0.) else {
             return;
         };
-        let pos = if self.player.finished() && !self.transfer.as_ref().is_some_and(Transfer::failed)
+        let pos = if self.player.finished()
+            && !self.player.device_failed()
+            && !self.transfer.as_ref().is_some_and(Transfer::failed)
         {
             duration
         } else {
@@ -262,8 +381,8 @@ impl Playback {
         } else {
             self.clear();
             let path = Path::new(&self.active[index].path);
-            let meta = Metadata::read(path);
             let error = self.player.open(path).err();
+            let meta = Metadata::read(path);
             self.show_track(meta, true, error);
         }
     }
@@ -311,7 +430,7 @@ impl Playback {
     }
 
     fn show_track(&mut self, meta: Metadata, seekable: bool, error: Option<String>) {
-        self.monitoring = self.player.playing();
+        self.monitoring = self.player.playing() || (error.is_none() && self.player.finished());
         let duration = self.player.duration().filter(|d| *d > 0.);
         let source = self
             .queue
@@ -372,7 +491,7 @@ impl Playback {
             LibraryTab::Albums => LibraryView::Albums,
             _ => LibraryView::Tracks,
         };
-        let mut search = match self
+        let search = match self
             .browser
             .catalog(selection, view, parent, location.query(), more)
         {
@@ -434,11 +553,15 @@ impl Playback {
             self.visible_list = Arc::default();
             self.display(&name);
         }
+        self.fetch_batch(search, more);
+    }
+
+    fn fetch_batch(&self, mut search: Search, append: bool) {
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = search.fetch();
+            let result = search.fetch_batch();
             if let Some(tx) = tx.upgrade() {
-                let _ = tx.send(Command::Results(Box::new(search), result, more));
+                let _ = tx.send(Command::Results(Box::new(search), result, append));
             }
         });
     }
@@ -449,10 +572,42 @@ impl Playback {
                 if paths.is_empty() {
                     return;
                 }
-                self.files = paths.iter().map(|p| local(p)).collect();
+                self.scan = Arc::new(());
+                self.files = Arc::new(paths.iter().map(|p| file_entry(p)).collect());
                 self.browse("", self.files.clone());
                 self.update(|ui| ui.set_page(0));
                 self.dispatch(Command::Select(0));
+
+                let live = Arc::downgrade(&self.scan);
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let mut batch = Vec::new();
+                    for (i, path) in paths.iter().enumerate() {
+                        if live.strong_count() == 0 {
+                            break;
+                        }
+                        batch.push(local(path));
+                        if i == 0 || batch.len() == 64 || i + 1 == paths.len() {
+                            let Some(tx) = tx.upgrade() else { break };
+                            let start = i + 1 - batch.len();
+                            if tx
+                                .send(Command::Tags(
+                                    live.clone(),
+                                    start,
+                                    std::mem::take(&mut batch),
+                                ))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            Command::Tags(live, start, rows) => {
+                if live.strong_count() > 0 {
+                    self.file_tags(start, rows);
+                }
             }
             Command::Connected(sources) => {
                 let Some(name) = sources.first().map(|s| s.name) else {
@@ -532,7 +687,7 @@ impl Playback {
                 if !search.is_active() {
                     return;
                 }
-                let hits = match result {
+                let (hits, pending) = match result {
                     Ok(hits) => hits,
                     Err(error) => {
                         self.update(move |ui| {
@@ -543,20 +698,18 @@ impl Playback {
                     }
                 };
                 let items = std::mem::take(&mut search.items);
+                let id = search.id();
                 let Ok(more) = self.browser.accept(*search, &hits) else {
                     return;
                 };
                 if matches!(self.location.tab, LibraryTab::Artists | LibraryTab::Albums) {
                     self.update(move |ui| library::append(&ui, items));
                 } else {
-                    let playing = append && Arc::ptr_eq(&self.active, &self.visible_list);
-                    Arc::make_mut(&mut self.visible_list)
-                        .extend(hits.iter().map(|(scope, t)| entry(scope, t)));
-                    if playing {
-                        self.active = self.visible_list.clone();
-                        self.queue.extend(self.active.len());
-                    }
-                    self.publish_rows();
+                    self.append_tracks(&hits, append);
+                }
+                if pending && let Ok(next) = self.browser.resume(id) {
+                    self.fetch_batch(next, true);
+                    return;
                 }
                 self.update(move |ui| {
                     ui.set_searching(false);
@@ -636,7 +789,7 @@ impl Playback {
                     return;
                 }
                 let skipped = len - resolved.len();
-                self.browse(&name, resolved);
+                self.browse(&name, Arc::new(resolved));
                 self.update(|ui| ui.set_page(0));
                 self.dispatch(Command::Select(selected as i32));
                 if skipped > 0 {
@@ -664,6 +817,7 @@ impl Playback {
                     return;
                 }
                 if !Arc::ptr_eq(&self.active, &self.visible_list) {
+                    self.browser.set_catalog_queue(self.location.index() >= 0);
                     self.active = self.visible_list.clone();
                     self.queue.replace(self.active.len());
                 }
@@ -779,6 +933,7 @@ impl Playback {
             Command::Deck(deck) => self.deck = deck,
             Command::Visible(value) => self.visible = value,
             Command::Eq(bands, preamp) => self.player.set_eq(bands, preamp),
+            Command::Finished => (), // Check the current output below, including after a late wakeup.
             Command::Close => unreachable!(),
         }
     }
@@ -880,7 +1035,8 @@ pub fn start(
             tx: sender,
             player: Player::default(),
             queue: Queue::default(),
-            files: vec![],
+            files: Arc::default(),
+            scan: Arc::default(),
             cache,
             catalog,
             active: Arc::default(),
@@ -896,10 +1052,16 @@ pub fn start(
             monitoring: false,
         };
         p.player.set_volume(volume);
+        let wake = p.tx.clone();
+        p.player.on_finished(move || {
+            if let Some(tx) = wake.upgrade() {
+                let _ = tx.send(Command::Finished);
+            }
+        });
         loop {
-            let message = if p.monitoring {
+            let message = if p.monitoring && (p.visible || p.reading.is_some()) {
                 let interval = if !p.visible {
-                    500
+                    15_000
                 } else if p.deck {
                     100
                 } else {

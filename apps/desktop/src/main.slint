@@ -2,7 +2,7 @@ export { I18n } from "i18n.slint";
 import { I18n } from "i18n.slint";
 import { Collections } from "collections.slint";
 export { CollectionState, CollectionAction } from "collections.slint";
-export { RemotePanel, RemoteAction, ZoneView } from "remote.slint";
+export { RemotePanel, RemoteAction, RemoteRow, ZoneView } from "remote.slint";
 export { LibraryPanel, LibraryTab, LibraryRow } from "library.slint";
 export { TextDirection } from "marquee.slint";
 import "../fonts/B612Mono-Regular.ttf";
@@ -23,7 +23,7 @@ export component PlayerWindow inherits Window {
     in property <bool> searching;
     in property <bool> has-more;
     in property <string> search-term;
-    in property <[string]> titles;
+    in property <[ResultRow]> titles;
     in property <[Source]> services;
     in property <string> queue-name;
     in property <int> current: -1;
@@ -56,7 +56,8 @@ export component PlayerWindow inherits Window {
     callback resize(length, length);
     callback open;
     callback files([string]);
-    pure callback filter([string], string) -> [ResultRow];
+    pure callback filter([ResultRow], string) -> [ResultRow];
+    pure callback captions([ResultRow]) -> [string];
     callback refresh-eq;
     callback browse(int);
     callback toggle;
@@ -204,7 +205,7 @@ export component PlayerWindow inherits Window {
                 search-term: root.search-term;
                 current: root.current;
                 show-list: root.page == 1;
-                active: root.running && root.message == "";
+                active: root.running && root.playing && root.message == "";
                 source: root.library-index == 0 ? I18n.tr("All libraries") : root.queue-name == "" ? I18n.tr("Queue") : root.queue-name;
                 select(i) => { root.select(i); root.navigate(0); }
                 sources => { root.navigate(3); }
@@ -227,7 +228,7 @@ export component PlayerWindow inherits Window {
                 settings: root.page == 6;
                 active: root.visible-window;
                 current: root.current;
-                titles: root.titles;
+                titles: root.captions(root.titles);
             }
             if root.page == 4 : VerticalLayout {
                 alignment: center; spacing: 6px;
@@ -291,7 +292,7 @@ export component PlayerWindow inherits Window {
             art: root.track.cover;
             time: root.time;
             left: root.left; right: root.right;
-            active: root.running && root.message == "";
+            active: root.running && root.playing && root.message == "";
             toggle-time => { root.show-remaining = !root.show-remaining; }
         }
         Rectangle {
@@ -323,7 +324,7 @@ export component PlayerWindow inherits Window {
                     if !root.eq && !root.compact : Marquee {
                         text: root.track.title == "" ? I18n.tr("This device") : root.page == 0 ?
                             I18n.tr(root.track.source) + "  ·  " + (root.playing ? I18n.tr("Playing") : I18n.tr("Paused")) : root.track.title;
-                        active: root.running && root.message == "";
+                        active: root.running && root.playing && root.message == "";
                         color: Theme.text; background: Theme.panel; font-weight: 600;
                         x: 0px; width: parent.width - 78px;
                     }

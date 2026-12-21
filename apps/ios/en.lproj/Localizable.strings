@@ -40,6 +40,12 @@
 "You can link your account. Playback is unavailable in this build." = "You can link your account. Playback is unavailable in this build.";
 "Sign in" = "Sign in";
 "Partner access is not configured." = "Partner access is not configured.";
+"Browse tracks" = "Browse tracks";
+"Add to queue" = "Add to queue";
+"Queued" = "Queued";
+"Previous page" = "Previous page";
+"Next page" = "Next page";
+"Search" = "Search";
 "Remote control" = "Remote control";
 "Previous" = "Previous";
 "Next" = "Next";
@@ -67,6 +73,7 @@
 "Profile token" = "Profile token";
 "HTTP sends your token unencrypted. Use only a trusted network." = "HTTP sends your token unencrypted. Use only a trusted network.";
 "Connect via HTTP" = "Connect via HTTP";
+"Requires formPost v1. Enter a username and password, or leave the username blank and enter an API key." = "Requires formPost v1. Enter a username and password, or leave the username blank and enter an API key.";
 "Username" = "Username";
 "API key or token" = "API key or token";
 "Password" = "Password";

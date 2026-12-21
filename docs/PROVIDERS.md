@@ -4,19 +4,20 @@ Provider terms as of December 16, 2026
 
 ## Available in the desktop player
 
-Under **Sources**, you can connect one account per library service and a separate remote control. Credentials stay in memory. Sign in again after restarting. Local server tests covered Navidrome 0.65.0 with cached playback and seeking while the server was stopped, Jellyfin 12.4.0 with Quick Connect, cover art and FLAC, and Audiobookshelf 2.39.0 with M4B, chapter navigation and resume after signing in again. An isolated Plex Media Server 1.43.6 test covered two music libraries, artists, albums, search and FLAC streaming. It used a local connection without Plex account sign-in. An isolated Music Assistant 2.11.1 server with two demo players covered transport and volume commands. Other protocols were tested with simulated responses. Tests with personal accounts and physical devices are still pending. The mobile apps use the nine server and zone adapters through UniFFI.
+Under **Sources**, you can connect one account per library service and a separate remote control. Credentials stay in memory. Sign in again after restarting. Local server tests covered Navidrome 0.65.0 with cached playback and seeking while the server was stopped, Jellyfin 12.4.0 with Quick Connect, cover art and FLAC, and Audiobookshelf 2.39.0 with M4B, chapter navigation and resume after signing in again. An isolated Plex Media Server 1.43.6 test covered two music libraries, artists, albums, search and FLAC streaming. It used a local connection without Plex account sign-in. An isolated Music Assistant 2.11.1 server with two demo players covered transport, volume, track search across two pages, playback and adding tracks to a group queue. The OpenSubsonic adapter streamed FLAC from Navidrome 0.65.0 using both sign-in methods. Other protocols were tested with simulated responses. Tests with personal accounts and physical devices are still pending. The mobile apps use the same Rust adapters through UniFFI.
 
 | Service | Sign-in and current capabilities |
 |---|---|
 | Jellyfin | Enter the HTTPS address and confirm the Quick Connect code in an app where you are signed in. Load tracks, cover art and original files through the session. |
 | Plex | Request a device PIN and confirm it at plex.tv/link in the system browser. FerroDeck lists music libraries from reachable servers you own. Each needs a verified direct HTTPS connection through an IPv4 `plex.direct` address. Shared servers and relay connections are excluded. Device keys and tokens are temporary. Reconnect on expiry. |
 | Navidrome | Enter your own OpenSubsonic API key. |
+| OpenSubsonic | The server must advertise [formPost v1](https://opensubsonic.github.io/docs/extensions/formpost/). Enter a username and password, or leave the username blank and enter an [API key](https://opensubsonic.github.io/docs/extensions/apikeyauth/) if the server advertises that extension. |
 | Airsonic | Use your server account. The adapter generates a new salt for each Subsonic request. |
 | Emby | Sign in to your server with your username and password. Subsequent requests use the session token. |
 | Audiobookshelf | Use a server account with download permission. Supports single-file items from each accessible book library. Fetch chapters and listening position through `GET /api/items/{id}?expanded=1&include=progress` and sync progress in seconds through `PATCH /api/me/progress/{id}`. |
 | Volumio | REST at the device address. Use unencrypted HTTP only on a trusted local network with a private IPv4 address. |
 | Roon Server | Enter a private IPv4 address and port. Approve the extension in Roon and choose a zone. The adapter checks zone state after each action. An unchanged display or delayed response may leave the action unconfirmed. |
-| Music Assistant | [Connect directly](#music-assistant) with a profile token. Control playback and volume on available, visible players. |
+| Music Assistant | [Connect directly](#music-assistant) with a profile token. Search tracks, add them to a player’s queue and control playback and volume. |
 | Apple Music, Deezer, TIDAL | Open the provider’s website externally. Sign-in and playback take place there. The player has no session of its own. |
 | Spotify | Disabled in the overview with an explanation. The optional Connect adapter is off in the default build. |
 
@@ -30,10 +31,10 @@ Choose **Tracks** for playable results, **Artists** for artists whose albums you
 | --- | --- |
 | Jellyfin and Emby | **Artists** searches album artists, so guest performers may be absent. **Albums** searches music albums. **Tracks** also expands matching artists and albums into playable tracks and removes duplicate matches within the library. |
 | Plex | Each music section appears separately, with the server name when several servers are online. **Artists** and **Albums** search names in the selected category. **Tracks** matches track, artist and album titles. |
-| Navidrome and Airsonic | Search requests only the chosen result type from Subsonic `search3` in the selected music folder. Matching depends on the server index. Opening an artist uses `getArtist`, which can include albums from other folders of the same account. Airsonic uses its directory tree for the full track list. |
+| Navidrome, OpenSubsonic and Airsonic | Search requests only the chosen result type from Subsonic `search3` in the selected music folder. Matching depends on the server index. Opening an artist uses `getArtist`, which can include albums from other folders of the same account. Airsonic uses its directory tree for the full track list. The OpenSubsonic adapter uses an empty search to list all tracks and artists, which requires server support. |
 | Audiobookshelf | Choose a book library. FerroDeck checks each page of book metadata for matching titles, authors or series. A rare match can take longer to find in a large collection. |
 
-The browser requests pages of up to 200 items from paginated endpoints. **Load more** continues the list. A failed page can be retried without losing earlier results. If one server does not respond, the other libraries still return their results, and **Load more** retries that server. The desktop count shows how many items are loaded and adds a plus sign when more pages are available.
+The browser requests up to 200 items per page from paginated endpoints. It can search three servers at once and shows results as they arrive. A library with few matches yields after four pages. **Load more** continues from there. A failed page can be retried without losing earlier results. If one server does not respond, the other libraries still return their results, and **Load more** retries that server. The desktop count shows how many items are loaded and adds a plus sign when more pages are available.
 
 ### Playback
 
@@ -50,9 +51,10 @@ Remote controls show a snapshot. **Refresh** fetches the latest state. Previous,
 1. Open Music Assistant and create a [long-lived access token](https://www.music-assistant.io/api/) under **Settings → Profile → Security**. Home Assistant access tokens do not work here.
 2. In FerroDeck, choose **Sources → Music Assistant**. Enter the direct HTTPS address of the Music Assistant server and paste the token. Leave off `/api`.
 3. If you run the [Home Assistant app](https://www.music-assistant.io/integration/installation/) on a trusted LAN without HTTPS, use the host’s private IPv4 address with port 8095, for example `http://192.168.1.10:8095`. **Connect via HTTP** sends the token unencrypted. The Home Assistant dashboard on port 8123 and its sidebar links are unsuitable for this connection.
-4. Choose a player and control its queue. Add music in Music Assistant first if the queue is empty. The **−** and **+** controls appear when the player reports adjustable volume. Use **Refresh** to see changes made elsewhere.
+4. Choose a player. Open **Tracks** on desktop or **Browse tracks** on mobile to search the Music Assistant library. Use the arrows to move through pages of 50 tracks.
+5. Choose **Play** to start a track now or **+** beside the track to add it to the queue. A grouped player may share its active queue with other players. The **−** and **+** controls beside the volume adjust it on supported players. Use **Refresh** to see changes made elsewhere.
 
-Audio plays on the Music Assistant player. This connection does not import the Music Assistant library or turn FerroDeck into a speaker.
+Music Assistant plays the audio on the selected player. Its tracks stay separate from **All libraries**, the local queue, EQ and offline cache.
 
 ## Mobile accounts
 
@@ -60,7 +62,7 @@ Server adapters use their own sign-in methods. The iOS app also includes MusicKi
 
 The optional public build settings `FERRODECK_SPOTIFY_CLIENT_ID` and `FERRODECK_TIDAL_CLIENT_ID` come from Xcode or Gradle, or from Actions variables with the same names. Both are empty by default. For an approved app, register the exact redirect URI. On iOS use `app.ferrodeck.ios://auth/spotify` or `app.ferrodeck.ios://auth/tidal`. On Android use `app.ferrodeck.android://auth/spotify` or `app.ferrodeck.android://auth/tidal`. The Rust adapter generates state and PKCE S256 for each attempt, validates the destination and expiry, and exchanges the code once. iOS presents sign-in through ASWebAuthenticationSession and uses Keychain. Android uses Custom Tabs and Keystore-protected storage. Connecting an account alone does not enable mobile Spotify or TIDAL playback.
 
-## Target support for 13 services on five platforms
+## Target support on five platforms
 
 Each cell uses the sign-in method in its row unless it specifies a variant. **D** means direct decoding in Rust, **N** a native provider player on this device and **R** remote control of another player. **L** opens an existing public link externally without a session in FerroDeck. **–** means no access is planned. **P** allows a preview at most. `*` indicates a conditional option that requires the checks below.
 
@@ -76,6 +78,7 @@ Each cell uses the sign-in method in its row unless it specifies a variant. **D*
 | Jellyfin | D | D | D | D | D | Quick Connect or user sign-in through the server API, then a session token |
 | Emby | D | D | D | D | D | Server and user sign-in, client-specific AccessToken |
 | Navidrome | D | D | D | D | D | OpenSubsonic with a personal API key, or Subsonic with token and salt |
+| OpenSubsonic | D | D | D | D | D | Discover extensions before sending credentials. Use form POST with token and salt or a supported API key |
 | Airsonic | D | D | D | D | D | Subsonic with token and salt. Verify OpenSubsonic extensions before use |
 | Volumio | R | R | R | R | R | Device address, local REST and Socket.IO interfaces. Access depends on installation and proxy |
 | Roon Server | R | R | R | R | R | Enable the extension on the server, authorization token per Core, pairing and zone selection |
@@ -126,7 +129,7 @@ The [Developer Terms](https://developer.tidal.com/documentation/guidelines/guide
 | Airsonic | Use the [Subsonic baseline](https://airsonic.github.io/docs/api/) with ping, search, album, cover and stream. Legacy authentication needs a fresh salt per request. The client must retrieve the password from secure storage or ask the user again. | Test with and without extensions, incompatible LDAP sign-in and missing range support. Never switch automatically to passwords in URLs or hex encoding. |
 | Volumio | Use [REST](https://developers.volumio.com/api/rest-api) for state and commands, [Socket.IO](https://developers.volumio.com/api/websocket-api) for pushState. The documented LAN examples provide no universal SSO flow. | Check Engine.IO version and access protection per firmware. A bare WebSocket cannot substitute for Socket.IO. Without push, refresh after actions and indicate data freshness. |
 | Roon Server | Use [extension authorization](https://github.com/RoonLabs/node-roon-api/blob/master/README.md) and [transport](https://roonlabs.github.io/node-roon-api/RoonApiTransport.html) over LAN. Consider [roon-api](https://docs.rs/roon-api/latest/roon_api/) for SOOD, MOO, Browse and zones in Rust. Connect TokenStore to OS storage. | Test manual addressing when discovery fails, pairing, revocation, disabled seeking and fixed zone volume. Use the Node reference for documentation only. |
-| Music Assistant | Send `players/all` and `players/cmd/…` to the [server API](https://www.music-assistant.io/api/) via `POST /api` with a Music Assistant bearer token. | Validate the schema and reload the snapshot on reconnect. [Sendspin](https://www.music-assistant.io/player-support/sendspin/) requires its own clock-synchronized receiver. Offer a local path only after checking permissions, clock drift, buffering and latency. |
+| Music Assistant | Send `players/all`, `players/cmd/…`, `music/tracks/library_items`, `player_queues/get_active_queue` and `player_queues/play_media` to the [server API](https://www.music-assistant.io/api/) via `POST /api` with a Music Assistant bearer token. | Validate the schema and reload the snapshot on reconnect. [Sendspin](https://www.music-assistant.io/player-support/sendspin/) requires its own clock-synchronized receiver. Offer a local path only after checking permissions, clock drift, buffering and latency. |
 | Audiobookshelf | Use [JWT rotation](https://github.com/advplyr/audiobookshelf/discussions/4460), an [API key](https://audiobookshelf.org/docs/documentation/server-management/api-keys/) or, on compatible servers, [OIDC](https://audiobookshelf.org/docs/documentation/server-management/oidc-authentication/). Use the [API](https://api.audiobookshelf.org/) for play sessions, chapters, progress, sync and close. | Test multi-file books, episode IDs, resume across file boundaries, conflicting progress and server versions. Offer only supported direct tracks. HLS needs a separate transport. |
 
 **Roon carries no local PCM in this design.** Public transport commands address a zone. The [Connect stream example](https://github.com/RoonLabs/roon-connect-stream-example) sends a source to Roon. It does not turn FerroDeck into a [Roon Ready receiver with RAAT](https://roon.app/en/compatibility/audio). Such an endpoint requires a partner integration that has yet to be confirmed.

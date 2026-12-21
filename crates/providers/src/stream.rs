@@ -1,5 +1,5 @@
 //! Bounded read-ahead between HTTP and the decoder. The device reads only PCM.
-use super::{INVALID, Login, Session};
+use super::{INVALID, Login, Session, SubsonicAuth};
 use reqwest::{
     blocking::Response,
     header::{CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED},
@@ -69,8 +69,11 @@ impl Session {
             }
             Login::Audiobookshelf(account) => ("Audiobookshelf", &account.1),
             // OpenSubsonic ping omits the account ID for API key authentication.
-            Login::Navidrome(key) => ("Navidrome", key),
-            Login::Airsonic { username, .. } => ("Airsonic", username),
+            Login::Subsonic { service, auth } => match auth {
+                SubsonicAuth::Key(key) if *service == "OpenSubsonic" => ("OpenSubsonic-key", key),
+                SubsonicAuth::Key(key) => (service, key),
+                SubsonicAuth::Account { username, .. } => (service, username),
+            },
         };
         let mut hash = Context::new(&SHA256);
         hash.update(self.server.base.as_str().as_bytes());
@@ -87,7 +90,7 @@ impl Session {
         if transfer.cancelled() {
             return Err("Cancelled.".into());
         }
-        let response = self.media(id, false, 0)?;
+        let response = self.media(id, None, 0)?;
         let ranges = response.status() == 206;
         let length = if ranges {
             let total = content_range(&response)
@@ -173,7 +176,7 @@ fn pump(
                     first
                 } else {
                     session
-                        .media(&id, false, position)
+                        .media(&id, None, position)
                         .map_err(io::Error::other)?
                 };
                 let ranges = response.status() == 206;

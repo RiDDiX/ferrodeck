@@ -115,6 +115,7 @@
     <string name="connect_http">Connect via HTTP</string>
     <string name="remote_control">Remote control</string>
     <string name="server_address">Server address</string>
+    <string name="opensubsonic_hint">Requires formPost v1. Enter a username and password, or leave the username blank and enter an API key.</string>
     <string name="username">Username</string>
     <string name="api_key">API key or token</string>
     <string name="password">Password</string>
@@ -124,4 +125,9 @@
     <string name="disconnect_all">Disconnect all and delete keys</string>
     <string name="language">Language</string>
     <string name="system_language">System default</string>
+    <string name="browse_tracks">Browse tracks</string>
+    <string name="add_to_queue">Add to queue</string>
+    <string name="queued">Queued</string>
+    <string name="previous_page">Previous page</string>
+    <string name="next_page">Next page</string>
 </resources>

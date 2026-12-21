@@ -1,6 +1,7 @@
 package app.ferrodeck
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
@@ -9,7 +10,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -18,7 +21,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -242,6 +247,8 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
     var code by remember(provider) { mutableStateOf<String?>(null) }
     var notice by remember(provider) { mutableStateOf("") }
     var zones by remember { mutableStateOf(emptyList<Zone>()) }
+    var assistantConnected by remember { mutableStateOf(false) }
+    var selectedZone by remember { mutableStateOf<String?>(null) }
     val browser = remember { CustomTabsIntent.Builder().build() }
     val client = when (provider) {
         "Spotify" -> BuildConfig.FERRODECK_SPOTIFY_CLIENT_ID
@@ -249,9 +256,21 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
         else -> ""
     }
     suspend fun refreshZones() {
-        zones = withContext(Dispatchers.IO) { lib.zones() }
+        val (available, assistant) = withContext(Dispatchers.IO) { lib.zones() to lib.assistantConnected() }
+        zones = available
+        assistantConnected = assistant
+        if (!assistant || available.none { it.id == selectedZone }) selectedZone = null
     }
     LaunchedEffect(lib) { run { refreshZones() } }
+    fun send(zone: Zone, action: Transport) = run {
+        withContext(Dispatchers.IO) { lib.control(zone.id, action) }
+        refreshZones()
+    }
+    val selected = zones.firstOrNull { it.id == selectedZone }
+    if (selected != null && assistantConnected) {
+        AssistantTracks(lib, selected, run, busy, { selectedZone = null }, { send(selected, it) }, ::refreshZones)
+        return
+    }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         item {
             Box {
@@ -259,7 +278,7 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
                 DropdownMenu(expanded, { expanded = false }) {
                     for (name in listOf("Jellyfin", "Navidrome", "Airsonic", "Emby", "Plex",
                         "Audiobookshelf", "Volumio", "Roon Server", "Music Assistant",
-                        "Spotify", "TIDAL", "Apple Music", "Deezer")) {
+                        "Spotify", "TIDAL", "Apple Music", "Deezer", "OpenSubsonic")) {
                         DropdownMenuItem({ Text(name) }, { expanded = false; provider = name })
                     }
                 }
@@ -276,9 +295,10 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
                     }) { Text(stringResource(R.string.sign_in)) }
                 }
             } else {
-                val account = provider in listOf("Airsonic", "Emby", "Audiobookshelf")
+                val openSubsonic = provider == "OpenSubsonic"
+                val account = openSubsonic || provider in listOf("Airsonic", "Emby", "Audiobookshelf")
                 val assistant = provider == "Music Assistant"
-                val token = provider == "Navidrome" || assistant
+                val token = provider == "Navidrome" || assistant || (openSubsonic && user.isEmpty())
                 val http = assistant && server.trimStart().startsWith("http://", ignoreCase = true)
                 val scope = "$provider\n${server.trim()}"
                 val pin = code
@@ -300,10 +320,14 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
                     if (provider == "Roon Server") Text(stringResource(R.string.roon_hint))
                     if (provider == "Volumio") Text(stringResource(R.string.volumio_hint))
                     if (assistant) Text(stringResource(R.string.assistant_hint))
+                    if (openSubsonic) Text(stringResource(R.string.opensubsonic_hint))
                     if (provider != "Plex") OutlinedTextField(server, { server = it; secret = "" }, Modifier.fillMaxWidth(),
                         placeholder = { if (assistant) Text(stringResource(R.string.assistant_address)) },
                         singleLine = true, label = { Text(stringResource(R.string.server_address)) })
-                    if (account) OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    if (account) OutlinedTextField(user, {
+                        if (openSubsonic) secret = ""
+                        user = it
+                    }, Modifier.fillMaxWidth(), singleLine = true,
                         label = { Text(stringResource(R.string.username)) })
                     if (account || token) OutlinedTextField(secret, { secret = it }, Modifier.fillMaxWidth(), singleLine = true,
                         label = { Text(stringResource(when {
@@ -362,27 +386,104 @@ private fun Sources(player: PlayerService, lib: MusicLibrary, run: Run, busy: Bo
             Text(stringResource(R.string.remote_control), style = MaterialTheme.typography.titleMedium)
         }
         itemsIndexed(zones) { _, zone ->
-            fun send(action: Transport) = run {
-                withContext(Dispatchers.IO) { lib.control(zone.id, action) }
-                refreshZones()
-            }
-            Text(stringResource(R.string.zone_track, zone.name, zone.title, zone.artist))
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton({ send(Transport.PREVIOUS) }) { Text(stringResource(R.string.previous)) }
-                TextButton({ send(if (zone.playing) Transport.PAUSE else Transport.PLAY) }) {
-                    Text(stringResource(if (zone.playing) R.string.pause else R.string.play))
+            ZoneControls(zone) { send(zone, it) }
+            if (assistantConnected) {
+                OutlinedButton({ selectedZone = zone.id }, enabled = !busy) {
+                    Text(stringResource(R.string.browse_tracks))
                 }
-                TextButton({ send(Transport.NEXT) }) { Text(stringResource(R.string.next)) }
             }
-            zone.volume?.let { volume ->
-                Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton({ send(Transport.VOLUME_DOWN) }, Modifier.description(stringResource(R.string.volume_down))) {
-                        Text(stringResource(R.string.decrease))
+        }
+    }
+}
+
+@Composable
+private fun ZoneControls(zone: Zone, send: (Transport) -> Unit) {
+    Text(stringResource(R.string.zone_track, zone.name, zone.title, zone.artist))
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        TextButton({ send(Transport.PREVIOUS) }) { Text(stringResource(R.string.previous)) }
+        TextButton({ send(if (zone.playing) Transport.PAUSE else Transport.PLAY) }) {
+            Text(stringResource(if (zone.playing) R.string.pause else R.string.play))
+        }
+        TextButton({ send(Transport.NEXT) }) { Text(stringResource(R.string.next)) }
+    }
+    zone.volume?.let { volume ->
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            TextButton({ send(Transport.VOLUME_DOWN) }, Modifier.description(stringResource(R.string.volume_down))) {
+                Text(stringResource(R.string.decrease))
+            }
+            Text(stringResource(R.string.zone_volume, stringResource(R.string.volume), volume.toInt()))
+            TextButton({ send(Transport.VOLUME_UP) }, Modifier.description(stringResource(R.string.volume_up))) {
+                Text(stringResource(R.string.increase))
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssistantTracks(
+    lib: MusicLibrary, zone: Zone, run: Run, busy: Boolean, back: () -> Unit,
+    send: (Transport) -> Unit, refresh: suspend () -> Unit
+) {
+    var draft by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf("") }
+    var page by remember { mutableStateOf<RemotePage?>(null) }
+    var offset by remember { mutableStateOf(0u) }
+    var queued by remember { mutableStateOf<ULong?>(null) }
+    val scroll = rememberLazyListState()
+    val focus = LocalFocusManager.current
+    fun load(text: String, start: UInt) = run {
+        focus.clearFocus()
+        page = withContext(Dispatchers.IO) { lib.tracks(text, start) }
+        query = text
+        offset = start
+        queued = null
+        scroll.scrollToItem(0)
+    }
+    fun play(track: RemoteTrack, append: Boolean) = run {
+        queued = null
+        withContext(Dispatchers.IO) { lib.playTrack(zone.id, track.id, append) }
+        if (append) queued = track.id else refresh()
+    }
+    BackHandler(onBack = back)
+    LaunchedEffect(zone.id) { load("", 0u) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TextButton(back) { Text(stringResource(R.string.back)) }
+        Text(zone.name, style = MaterialTheme.typography.titleMedium)
+    }
+    LazyColumn(state = scroll) {
+        item {
+            ZoneControls(zone, send)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(draft, { draft = it }, Modifier.weight(1f), enabled = !busy, singleLine = true,
+                    label = { Text(stringResource(R.string.search_library)) },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { load(draft.trim(), 0u) }))
+                TextButton({ load(draft.trim(), 0u) }, enabled = !busy) { Text(stringResource(R.string.search)) }
+            }
+            if (query.isNotEmpty()) Text(stringResource(R.string.results_for, query))
+            if (page?.tracks?.isEmpty() == true) Text(stringResource(R.string.no_results))
+        }
+        itemsIndexed(page?.tracks.orEmpty()) { _, track ->
+            ListItem(
+                headlineContent = { Text(track.title) },
+                supportingContent = { Text(track.artist) },
+                trailingContent = {
+                    Column {
+                        TextButton({ play(track, false) }, enabled = !busy) { Text(stringResource(R.string.play)) }
+                        TextButton({ play(track, true) }, enabled = !busy) {
+                            Text(stringResource(if (queued == track.id) R.string.queued else R.string.add_to_queue))
+                        }
                     }
-                    Text(stringResource(R.string.zone_volume, stringResource(R.string.volume), volume.toInt()))
-                    TextButton({ send(Transport.VOLUME_UP) }, Modifier.description(stringResource(R.string.volume_up))) {
-                        Text(stringResource(R.string.increase))
-                    }
+                }
+            )
+        }
+        if (offset > 0u || page?.more == true) item {
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton({ load(query, offset - 50u) }, enabled = !busy && offset > 0u) {
+                    Text(stringResource(R.string.previous_page))
+                }
+                TextButton({ load(query, offset + 50u) }, enabled = !busy && page?.more == true) {
+                    Text(stringResource(R.string.next_page))
                 }
             }
         }

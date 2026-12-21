@@ -8,6 +8,13 @@ const JSON: &str = "application/json";
 pub(super) fn mock(
     responses: Vec<(&'static str, &str)>,
 ) -> (String, thread::JoinHandle<Vec<String>>) {
+    mock_with(responses, |_| {})
+}
+
+pub(super) fn mock_with(
+    responses: Vec<(&'static str, &str)>,
+    mut before_reply: impl FnMut(usize) + Send + 'static,
+) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/media", listener.local_addr().unwrap());
     let responses: Vec<_> = responses
@@ -34,6 +41,7 @@ pub(super) fn mock(
             let mut data = vec![0; length];
             reader.read_exact(&mut data).unwrap();
             header.push_str(&String::from_utf8(data).unwrap());
+            before_reply(requests.len());
             requests.push(header);
             let (status, size) = match mime {
                 "expired" => ("401 Unauthorized", body.len()),
@@ -68,7 +76,8 @@ pub(super) fn mock(
 
 #[test]
 fn registry_and_server_boundaries() {
-    assert_eq!(SERVICES.len(), 13);
+    assert_eq!(SERVICES.len(), 14);
+    assert_eq!(SERVICES.last().unwrap().name, "OpenSubsonic");
     assert!(
         SERVICES
             .iter()
@@ -104,6 +113,7 @@ fn jellyfin_authorization_and_direct_play() {
         ("image/jpeg", "art"),
         ("audio/flac", "fLaC"),
         ("audio/partial", "partial"),
+        ("image/jpeg", "thumb"),
         (JSON, ""),
     ]);
     let challenge = begin(&base).unwrap();
@@ -133,6 +143,7 @@ fn jellyfin_authorization_and_direct_play() {
     let stream = session.stream("abc", transfer.clone()).unwrap();
     assert!(io::read_to_string(stream).is_err());
     assert!(transfer.failed());
+    assert_eq!(session.thumbnail("456", 88).unwrap(), b"thumb");
     session.logout().unwrap();
     let requests = worker.join().unwrap();
     assert!(requests[0].starts_with("POST /media/QuickConnect/Initiate "));
@@ -146,7 +157,8 @@ fn jellyfin_authorization_and_direct_play() {
     }
     assert!(requests[5].starts_with("GET /media/Items/456/Images/Primary?"));
     assert!(requests[6].starts_with("GET /media/Audio/123/stream?static=true "));
-    assert!(requests[8].starts_with("POST /media/Sessions/Logout "));
+    assert!(requests[8].contains("maxWidth=88&maxHeight=88"));
+    assert!(requests[9].starts_with("POST /media/Sessions/Logout "));
 }
 
 const OK: &str = r#"{"subsonic-response":{"status":"ok"}}"#;
@@ -212,6 +224,88 @@ fn navidrome_key_only_and_http_200_errors() {
             assert!(!form.contains(field));
         }
     }
+}
+
+const EXTENSIONS: &str = r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[
+    {"name":"formPost","versions":[1,2]},{"name":"apiKeyAuthentication","versions":[1]}]}}"#;
+
+#[test]
+fn opensubsonic_requires_advertised_v1_before_sign_in() {
+    for (username, extension) in [
+        ("alice", r#"{"name":"formPost","versions":[2]}"#),
+        ("", r#"{"name":"apiKeyAuthentication","versions":[1]}"#),
+        ("", r#"{"name":"formPost","versions":[1]}"#),
+    ] {
+        let reply = format!(
+            r#"{{"subsonic-response":{{"status":"ok","openSubsonicExtensions":[{extension}]}}}}"#
+        );
+        let (base, worker) = mock(vec![(JSON, &reply)]);
+        let error = opensubsonic(&base, username, "fixture").err().unwrap();
+        assert!(error.contains("does not advertise"));
+        let requests = worker.join().unwrap();
+        assert_eq!(
+            requests[0].lines().next().unwrap(),
+            "GET /media/rest/getOpenSubsonicExtensions.view?v=1.15.0&c=FerroDeck&f=json HTTP/1.1"
+        );
+        assert!(!requests[0].contains("fixture"));
+        assert!(!requests[0].contains("alice"));
+    }
+}
+
+#[test]
+fn opensubsonic_uses_form_auth_for_search_art_and_streaming() {
+    let (base, worker) = mock(vec![
+        (JSON, EXTENSIONS),
+        (JSON, OK),
+        (
+            JSON,
+            r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[{"id":"7","name":"Music"}]}}}"#,
+        ),
+        (
+            JSON,
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"id":"42","title":"Test","coverArt":"art"}]}}}"#,
+        ),
+        ("image/jpeg", "art"),
+        ("audio/flac", "audio"),
+        (JSON, EXTENSIONS),
+        (JSON, OK),
+    ]);
+    let session = opensubsonic(&base, "alice", "fixture").unwrap();
+    let library = &session.libraries().unwrap()[0];
+    let (songs, _) = session
+        .browse(&library.id, "", &mut Cursor::default())
+        .unwrap();
+    let song = &songs[0];
+    assert_eq!(
+        session
+            .thumbnail(song.cover_id.as_deref().unwrap(), 88)
+            .unwrap(),
+        b"art"
+    );
+    let mut audio = Vec::new();
+    session
+        .stream(&song.id, Transfer::default())
+        .unwrap()
+        .read_to_end(&mut audio)
+        .unwrap();
+    assert_eq!(audio, b"audio");
+    let by_key = opensubsonic(&base, "", "alice").unwrap();
+    assert_ne!(session.cache_scope(), by_key.cache_scope());
+    let requests = worker.join().unwrap();
+    for request in &requests[1..6] {
+        assert!(request.starts_with("POST /media/rest/"));
+        assert!(!request.lines().next().unwrap().contains('?'));
+        assert!(request.contains("&u=alice&t="));
+        assert!(request.contains("&s="));
+        assert!(!request.contains("fixture"));
+        assert!(!request.contains("apiKey"));
+    }
+    assert!(requests[3].starts_with("POST /media/rest/search3.view "));
+    assert!(requests[3].contains("query=&musicFolderId=7"));
+    assert!(requests[4].ends_with("&id=art&size=88"));
+    assert!(requests[7].starts_with("POST /media/rest/ping.view "));
+    assert!(requests[7].ends_with("&apiKey=alice"));
+    assert!(!requests[7].contains("&u="));
 }
 
 #[test]

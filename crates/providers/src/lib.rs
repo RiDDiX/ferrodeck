@@ -17,7 +17,7 @@ mod tests;
 pub use bookshelf::{Book, Chapter, audiobookshelf};
 pub use ferrodeck_provider_core::{Service, Track};
 pub use plex::{PlexChallenge, begin_plex};
-pub use remote::{Remote, Transport, Zone};
+pub use remote::{REMOTE_PAGE, Remote, RemoteTrack, Transport, Zone};
 pub use roon::Roon;
 pub use services::SERVICES;
 pub use stream::{AudioStream, Transfer};
@@ -278,10 +278,20 @@ impl Challenge {
 
 enum Login {
     Plex(plex::Account),
-    MediaBrowser { headers: HeaderMap, user: String },
+    MediaBrowser {
+        headers: HeaderMap,
+        user: String,
+    },
     Audiobookshelf(bookshelf::Account),
-    Navidrome(String),
-    Airsonic { username: String, password: String },
+    Subsonic {
+        service: &'static str,
+        auth: SubsonicAuth,
+    },
+}
+
+enum SubsonicAuth {
+    Key(String),
+    Account { username: String, password: String },
 }
 
 #[derive(Clone)]
@@ -329,29 +339,78 @@ pub fn emby(server: &str, username: &str, password: &str) -> Result<Session, Str
 }
 
 pub fn navidrome(server: &str, api_key: &str) -> Result<Session, String> {
-    if api_key.trim().is_empty() {
-        return Err("API key required.".into());
-    }
-    connect(server, Login::Navidrome(api_key.trim().into()))
+    connect(server, "Navidrome", "", api_key)
 }
 
 pub fn airsonic(server: &str, username: &str, password: &str) -> Result<Session, String> {
-    if username.trim().is_empty() || password.is_empty() {
+    if username.trim().is_empty() {
         return Err("Username or password missing.".into());
     }
-    connect(
-        server,
-        Login::Airsonic {
-            username: username.into(),
-            password: password.into(),
-        },
-    )
+    connect(server, "Airsonic", username, password)
 }
 
-fn connect(server: &str, login: Login) -> Result<Session, String> {
+/// An empty username selects API key authentication.
+pub fn opensubsonic(server: &str, username: &str, secret: &str) -> Result<Session, String> {
+    connect(server, "OpenSubsonic", username, secret)
+}
+
+const SUBSONIC_PARAMS: [(&str, &str); 3] = [("v", "1.15.0"), ("c", "FerroDeck"), ("f", "json")];
+
+fn connect(
+    server: &str,
+    service: &'static str,
+    username: &str,
+    secret: &str,
+) -> Result<Session, String> {
+    let auth = if username.is_empty() {
+        if secret.trim().is_empty() {
+            return Err("API key required.".into());
+        }
+        SubsonicAuth::Key(secret.trim().into())
+    } else {
+        if username.trim().is_empty() || secret.is_empty() {
+            return Err("Username or password missing.".into());
+        }
+        SubsonicAuth::Account {
+            username: username.into(),
+            password: secret.into(),
+        }
+    };
+    let server = Server::new(server)?;
+    if service == "OpenSubsonic" {
+        // This endpoint is public. Discover form support before sending any credentials.
+        let data = json(
+            server
+                .client
+                .get(server.url("rest/getOpenSubsonicExtensions.view"))
+                .query(&SUBSONIC_PARAMS),
+        )?;
+        let response = &data["subsonic-response"];
+        let extensions = response["openSubsonicExtensions"]
+            .as_array()
+            .filter(|_| response["status"] == "ok")
+            .ok_or(INVALID)?;
+        let supports = |name: &str| {
+            extensions.iter().any(|entry| {
+                entry["name"] == name
+                    && entry["versions"]
+                        .as_array()
+                        .is_some_and(|versions| versions.iter().any(|v| v == 1))
+            })
+        };
+        if !supports("formPost") {
+            return Err("This server does not advertise OpenSubsonic formPost v1.".into());
+        }
+        if matches!(auth, SubsonicAuth::Key(_)) && !supports("apiKeyAuthentication") {
+            return Err(
+                "This server does not advertise API key support. Use a username and password."
+                    .into(),
+            );
+        }
+    }
     let session = Session {
-        server: Server::new(server)?,
-        login: Arc::new(login),
+        server,
+        login: Arc::new(Login::Subsonic { service, auth }),
     };
     session.subsonic_json("ping", &[])?;
     Ok(session)
@@ -359,11 +418,14 @@ fn connect(server: &str, login: Login) -> Result<Session, String> {
 
 impl Session {
     fn subsonic(&self, method: &str, args: &[(&str, &str)]) -> RequestBuilder {
-        let mut form = vec![("v", "1.15.0"), ("c", "FerroDeck"), ("f", "json")];
+        let mut form = SUBSONIC_PARAMS.to_vec();
         let (salt, token);
-        match &*self.login {
-            Login::Navidrome(key) => form.push(("apiKey", key)),
-            Login::Airsonic { username, password } => {
+        let Login::Subsonic { auth, .. } = &*self.login else {
+            unreachable!()
+        };
+        match auth {
+            SubsonicAuth::Key(key) => form.push(("apiKey", key)),
+            SubsonicAuth::Account { username, password } => {
                 // Subsonic requires MD5 and a new salt per request.
                 salt = Uuid::new_v4().simple().to_string();
                 let hash = Md5::new()
@@ -373,7 +435,6 @@ impl Session {
                 token = format!("{:032x}", u128::from_be_bytes(hash.into()));
                 form.extend([("u", username.as_str()), ("t", &token), ("s", &salt)]);
             }
-            _ => unreachable!(),
         }
         form.extend_from_slice(args);
         self.server
@@ -410,9 +471,7 @@ impl Session {
         let valid = match &*self.login {
             Login::Plex(_) => plex::media_key(id, false),
             Login::MediaBrowser { .. } => media_browser_id(id),
-            Login::Audiobookshelf(_) | Login::Navidrome(_) | Login::Airsonic { .. } => {
-                path_id(id).is_ok()
-            }
+            Login::Audiobookshelf(_) | Login::Subsonic { .. } => path_id(id).is_ok(),
         };
         valid.then(|| Track {
             id: id.into(),
@@ -420,7 +479,8 @@ impl Session {
         })
     }
 
-    fn media(&self, id: &str, cover: bool, start: u64) -> Result<Response, String> {
+    fn media(&self, id: &str, size: Option<u32>, start: u64) -> Result<Response, String> {
+        let cover = size.is_some();
         let request = match &*self.login {
             Login::Audiobookshelf(account) => account.media(&self.server, id, cover)?,
             Login::Plex(library) => library.media(&self.server, id, cover)?,
@@ -428,8 +488,8 @@ impl Session {
                 if !media_browser_id(id) {
                     return Err(INVALID.into());
                 }
-                let path = if cover {
-                    format!("Items/{id}/Images/Primary?maxWidth=512&maxHeight=512&format=Jpg")
+                let path = if let Some(size) = size {
+                    format!("Items/{id}/Images/Primary?maxWidth={size}&maxHeight={size}&format=Jpg")
                 } else {
                     format!("Audio/{id}/stream?static=true")
                 };
@@ -438,7 +498,9 @@ impl Session {
                     .get(self.server.url(&path))
                     .headers(headers.clone())
             }
-            _ if cover => self.subsonic("getCoverArt", &[("id", id), ("size", "512")]),
+            _ if let Some(size) = size => {
+                self.subsonic("getCoverArt", &[("id", id), ("size", &size.to_string())])
+            }
             _ => self.subsonic("stream", &[("id", id), ("format", "raw")]),
         };
         let request = if cover {
@@ -473,7 +535,11 @@ impl Session {
     }
 
     pub fn cover(&self, id: &str) -> Result<Vec<u8>, String> {
-        bytes(self.media(id, true, 0)?)
+        self.thumbnail(id, 512)
+    }
+
+    pub fn thumbnail(&self, id: &str, size: u32) -> Result<Vec<u8>, String> {
+        bytes(self.media(id, Some(size.clamp(1, 512)), 0)?)
     }
 
     /// Disconnect Plex and Subsonic locally, then drop every session clone.

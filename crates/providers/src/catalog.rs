@@ -159,9 +159,7 @@ impl Session {
                     cursor.advance(rows, &data["TotalRecordCount"])?,
                 ))
             }
-            Login::Navidrome(_) | Login::Airsonic { .. } => {
-                self.subsonic_catalog(library, view, parent, query, cursor)
-            }
+            Login::Subsonic { .. } => self.subsonic_catalog(library, view, parent, query, cursor),
             Login::Audiobookshelf(_) => Err(INVALID.into()),
         }
     }
@@ -179,7 +177,14 @@ impl Session {
         let mut more = false;
         match view {
             LibraryView::Artists
-                if query.is_empty() && matches!(&*self.login, Login::Airsonic { .. }) =>
+                if query.is_empty()
+                    && matches!(
+                        &*self.login,
+                        Login::Subsonic {
+                            service: "Airsonic",
+                            ..
+                        }
+                    ) =>
             {
                 // getArtists has no paging. Allow large libraries in one response.
                 let data =
@@ -281,7 +286,7 @@ impl Session {
                     })
                     .collect()
             }
-            Login::Navidrome(_) | Login::Airsonic { .. } => {
+            Login::Subsonic { .. } => {
                 let data = self.subsonic_json("getMusicFolders", &[])?;
                 optional_items(&data["musicFolders"]["musicFolder"])?
                     .iter()
@@ -318,8 +323,11 @@ impl Session {
                     cursor,
                 )
             }
-            Login::Airsonic { .. } if query.is_empty() => self.directory(id, cursor),
-            Login::Navidrome(_) | Login::Airsonic { .. } => {
+            Login::Subsonic {
+                service: "Airsonic",
+                ..
+            } if query.is_empty() => self.directory(id, cursor),
+            Login::Subsonic { .. } => {
                 let data = self.subsonic_json(
                     "search3",
                     &[

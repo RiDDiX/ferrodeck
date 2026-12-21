@@ -48,7 +48,8 @@ internal data class LibraryResults(
     val previous: LibraryResults? = null,
     val items: List<LibraryItem> = emptyList(),
     val tracks: List<MusicTrack> = emptyList(),
-    val hasMore: Boolean = false
+    val hasMore: Boolean = false,
+    val continuation: ULong? = null
 )
 
 internal class LibraryBrowser(
@@ -115,10 +116,14 @@ internal class LibraryBrowser(
     }
 
     private fun fetch(previous: LibraryResults, more: Boolean) = run {
-        val page = browse(previous, more)
-        currentCoroutineContext().ensureActive()
-        results = previous.copy(items = if (more) previous.items + page.items else page.items,
-            tracks = if (more) previous.tracks + page.tracks else page.tracks, hasMore = page.hasMore)
+        var current = if (more) previous else previous.copy(items = emptyList(), tracks = emptyList(), continuation = null)
+        do {
+            val page = browse(current, more)
+            currentCoroutineContext().ensureActive()
+            current = current.copy(items = current.items + page.items, tracks = current.tracks + page.tracks,
+                hasMore = page.hasMore, continuation = page.continuation)
+            results = current
+        } while (current.continuation != null)
     }
 
     private fun run(action: suspend () -> Unit) {
@@ -143,7 +148,8 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
             player.libraryRequest { if (force) refreshLibraries() else libraries() }
         }) { request, more ->
             player.libraryRequest {
-                catalog(request.selection, request.view, request.parent?.id.orEmpty(), request.query, more)
+                request.continuation?.let { continueCatalog(it) }
+                    ?: catalog(request.selection, request.view, request.parent?.id.orEmpty(), request.query, more)
             }
         }
     }
@@ -274,7 +280,7 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
                         headlineContent = { Text(track.title.ifBlank { stringResource(R.string.unknown_track) }) },
                         supportingContent = { Text(details) },
                         modifier = Modifier.clickable(role = Role.Button) {
-                            player.chooseTracks(results.tracks, index)
+                            player.chooseTracks(results.tracks, index, fromCatalog = true)
                             dismiss()
                         }
                     )

@@ -29,6 +29,11 @@ for invalid in ["", "-1", "0", "xyz", String(UInt64.max)] { precondition(Display
 var results = LibraryResults<Int, String>()
 let initial = results.request!
 precondition(initial.query.isEmpty && !initial.more)
+results.receive(initial, tracks: [1], hasMore: true, continuation: 7)
+let batch = results.request!
+precondition(batch.continuation == 7 && results.tracks == [1])
+results.receive(batch, tracks: [2], hasMore: false)
+precondition(results.request == nil && results.tracks == [1, 2])
 results.search("  Музыка \n")
 let search = results.request!
 precondition(search.query == "Музыка" && !search.more)

@@ -1,7 +1,7 @@
 //! Shared library discovery and paging for desktop and mobile.
-use crate::{Cursor, Library, Session, Track};
+use crate::{Cursor, Library, Session, Track, catalog::Page};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaLibrary {
@@ -35,6 +35,7 @@ pub struct Source {
     pub scope: String,
     libraries: Vec<Library>,
     pub tracks: BTreeMap<String, Track>,
+    queued: BTreeMap<String, Track>,
 }
 
 impl Source {
@@ -75,7 +76,12 @@ impl Source {
             session,
             libraries,
             tracks: BTreeMap::new(),
+            queued: BTreeMap::new(),
         })
+    }
+
+    pub fn track(&self, id: &str) -> Option<&Track> {
+        self.tracks.get(id).or_else(|| self.queued.get(id))
     }
 
     pub fn libraries(&self) -> impl Iterator<Item = MediaLibrary> + '_ {
@@ -92,20 +98,57 @@ impl Source {
 #[derive(Default)]
 pub struct Browser {
     sources: Vec<Source>,
+    playing_catalog: bool,
     search: Option<Search>,
     active: Arc<()>,
+    generation: u64,
+    pool: Arc<(Mutex<Pool>, Condvar)>,
 }
 
 pub type Hits = Vec<(String, Track)>;
 
+#[derive(Clone)]
+struct Job {
+    session: Session,
+    library: MediaLibrary,
+    index: u32,
+    cursor: Cursor,
+    turns: u8,
+}
+
+impl Job {
+    fn read(&mut self, view: LibraryView, parent: &str, query: &str) -> Result<Page, String> {
+        if view == LibraryView::Tracks && parent.is_empty() {
+            self.session
+                .browse(&self.library.id, query, &mut self.cursor)
+                .map(|(tracks, more)| (Vec::new(), tracks, more))
+        } else {
+            self.session
+                .catalog(&self.library.id, view, parent, query, &mut self.cursor)
+        }
+    }
+}
+
+// Obsolete requests keep their slot until their blocking HTTP call returns.
+#[derive(Default)]
+struct Pool {
+    busy: Vec<String>,
+    ready: VecDeque<(Job, Result<Page, String>)>,
+}
+
 pub struct Search {
     token: Weak<()>,
+    id: u64,
+    pool: Arc<(Mutex<Pool>, Condvar)>,
     selection: Option<MediaLibrary>,
     query: String,
     view: LibraryView,
     parent: String,
     pub items: Vec<LibraryItem>,
-    pending: VecDeque<(Session, MediaLibrary, u32, Cursor)>,
+    waiting: VecDeque<Job>,
+    running: usize,
+    received: usize,
+    pending: VecDeque<Job>,
 }
 
 impl Browser {
@@ -125,8 +168,35 @@ impl Browser {
             .ok_or_else(|| crate::INVALID.into())
     }
 
-    pub fn reset(&mut self) {
+    pub fn set_catalog_queue(&mut self, playing: bool) {
+        self.playing_catalog = playing;
+        for source in &mut self.sources {
+            source.queued.clear();
+        }
+    }
+
+    // Move the playing list only when leaving it, so Load more can still extend it.
+    fn clear_tracks(&mut self) {
+        for source in &mut self.sources {
+            if self.playing_catalog {
+                source.queued = std::mem::take(&mut source.tracks);
+            } else {
+                source.tracks.clear();
+            }
+        }
+        self.playing_catalog = false;
+    }
+
+    fn invalidate(&mut self) {
         self.active = Arc::default();
+        self.generation = self.generation.wrapping_add(1);
+        self.pool.0.lock().unwrap().ready.clear();
+        self.pool.1.notify_all();
+    }
+
+    pub fn reset(&mut self) {
+        self.clear_tracks();
+        self.invalidate();
         self.search = None;
     }
 
@@ -151,7 +221,7 @@ impl Browser {
 
     // Snapshot the sessions so the network never holds the playback lock.
     pub fn refresh(&mut self) -> impl FnOnce() -> Discovery + use<> {
-        self.active = Arc::default();
+        self.invalidate();
         let token = Arc::downgrade(&self.active);
         let sessions: Vec<_> = self.sources.iter().map(|s| s.session.clone()).collect();
         move || {
@@ -206,17 +276,24 @@ impl Browser {
             }
         }
         let pending = if more {
-            self.search
+            let mut pending = self
+                .search
                 .as_ref()
                 .filter(|s| {
-                    s.selection == selection
+                    !s.continuing()
+                        && !s.pending.is_empty()
+                        && s.selection == selection
                         && s.query == query
                         && s.view == view
                         && s.parent == parent
                 })
                 .ok_or(crate::INVALID)?
                 .pending
-                .clone()
+                .clone();
+            for job in &mut pending {
+                job.turns = 0;
+            }
+            pending
         } else {
             let mut pending = VecDeque::new();
             let libraries = self.sources.iter().flat_map(|source| {
@@ -228,31 +305,58 @@ impl Browser {
                 if (library.is_music || view == LibraryView::Tracks)
                     && selection.as_ref().is_none_or(|s| s == &library)
                 {
-                    pending.push_back((session.clone(), library, index as u32, Cursor::default()));
+                    pending.push_back(Job {
+                        session: session.clone(),
+                        library,
+                        index: index as u32,
+                        cursor: Cursor::default(),
+                        turns: 0,
+                    });
                 }
             }
             if selection.is_some() && pending.is_empty() {
                 return Err(crate::INVALID.into());
             }
+            self.search = None;
+            self.clear_tracks();
             pending
         };
-        self.active = Arc::default();
+        self.invalidate();
         Ok(Search {
             token: Arc::downgrade(&self.active),
+            id: self.generation,
+            pool: self.pool.clone(),
             selection,
             query: query.into(),
             view,
             parent: parent.into(),
             items: Vec::new(),
-            pending,
+            waiting: pending,
+            running: 0,
+            received: 0,
+            pending: VecDeque::new(),
         })
+    }
+
+    pub fn resume(&mut self, id: u64) -> Result<Search, String> {
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|s| s.id == id && s.is_active() && s.continuing())
+        {
+            let mut search = self.search.take().unwrap();
+            self.generation = self.generation.wrapping_add(1);
+            search.id = self.generation;
+            return Ok(search);
+        }
+        Err("Cancelled".into())
     }
 
     pub fn accept(&mut self, search: Search, hits: &Hits) -> Result<bool, String> {
         if !search.token.ptr_eq(&Arc::downgrade(&self.active)) {
             return Err("Cancelled".into());
         }
-        // Keep fetched IDs and artwork available to the active queue across searches.
+        // Only accept IDs supplied by the current search.
         for (scope, track) in hits {
             let source = self
                 .sources
@@ -261,7 +365,7 @@ impl Browser {
                 .ok_or(crate::INVALID)?;
             source.tracks.insert(track.id.clone(), track.clone());
         }
-        let more = !search.pending.is_empty();
+        let more = search.continuing() || !search.pending.is_empty();
         self.search = Some(search);
         Ok(more)
     }
@@ -277,66 +381,144 @@ impl Search {
         self.token.strong_count() > 0
     }
 
-    pub fn fetch(&mut self) -> Result<Hits, String> {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn continuing(&self) -> bool {
+        self.running > 0 || !self.waiting.is_empty()
+    }
+
+    fn next_page(&mut self) -> Result<(Job, Result<Page, String>), String> {
+        let (lock, wake) = &*self.pool;
+        let mut pool = lock.lock().unwrap();
+        loop {
+            if !self.is_active() {
+                return Err("Cancelled".into());
+            }
+            if let Some(page) = pool.ready.pop_front() {
+                self.running -= 1;
+                return Ok(page);
+            }
+            let Some(available) = self
+                .waiting
+                .iter()
+                .position(|j| pool.busy.len() < 3 && !pool.busy.contains(&j.library.provider))
+            else {
+                pool = wake.wait(pool).unwrap();
+                continue;
+            };
+            let mut job = self.waiting.remove(available).unwrap();
+            pool.busy.push(job.library.provider.clone());
+            // Folders on the same server share the caller's I/O thread.
+            if self.running == 0
+                && self
+                    .waiting
+                    .iter()
+                    .all(|other| other.library.provider == job.library.provider)
+            {
+                drop(pool);
+                let result = job.read(self.view, &self.parent, &self.query);
+                lock.lock()
+                    .unwrap()
+                    .busy
+                    .retain(|s| s != &job.library.provider);
+                wake.notify_all();
+                return Ok((job, result));
+            }
+            let shared = self.pool.clone();
+            let token = self.token.clone();
+            let (view, parent, query) = (self.view, self.parent.clone(), self.query.clone());
+            let worker = std::thread::Builder::new().spawn(move || {
+                let result = job.read(view, &parent, &query);
+                let mut pool = shared.0.lock().unwrap();
+                pool.busy.retain(|s| s != &job.library.provider);
+                if token.strong_count() > 0 {
+                    pool.ready.push_back((job, result));
+                }
+                shared.1.notify_all();
+            });
+            if let Err(error) = worker {
+                pool.busy.pop();
+                return Err(error.to_string());
+            }
+            self.running += 1;
+        }
+    }
+
+    // Return the first usable rows without holding them behind slower sources.
+    pub fn fetch_batch(&mut self) -> Result<(Hits, bool), String> {
+        if !self.is_active() {
+            return Err("Cancelled".into());
+        }
         let mut hits = vec![];
         let mut failure = None;
-        // Visit each selected library once per search page. Fill the page across small server pages.
-        for _ in 0..self.pending.len() {
-            let Some((session, library, index, mut cursor)) = self.pending.pop_front() else {
-                break;
-            };
-            loop {
-                if !self.is_active() {
-                    return Err("Cancelled".into());
-                }
-                let page = if self.view == LibraryView::Tracks && self.parent.is_empty() {
-                    session
-                        .browse(&library.id, &self.query, &mut cursor)
-                        .map(|(tracks, more)| (Vec::new(), tracks, more))
-                } else {
-                    session.catalog(
-                        &library.id,
-                        self.view,
-                        &self.parent,
-                        &self.query,
-                        &mut cursor,
-                    )
-                };
-                let (mut items, tracks, more) = match page {
-                    Ok(page) => page,
-                    // An unreachable server keeps its cursor, so Load more retries it.
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                        self.pending.push_back((session, library, index, cursor));
-                        break;
-                    }
-                };
-                if self.view != LibraryView::Tracks {
-                    if items.is_empty() && more {
-                        continue;
-                    }
-                    for item in &mut items {
-                        item.library_index = index;
-                    }
-                    self.items.extend(items);
-                } else {
-                    hits.extend(tracks.into_iter().map(|t| (library.provider.clone(), t)));
-                    if more && hits.len() < crate::LIMIT {
-                        continue;
-                    }
-                }
-                if more {
-                    self.pending.push_back((session, library, index, cursor));
-                }
-                break;
+        let mut progress = self.received > 0;
+        while self.continuing() {
+            let (mut job, result) = self.next_page()?;
+            if !self.is_active() {
+                return Err("Cancelled".into());
             }
-            if self.query.is_empty() && hits.len() >= crate::LIMIT {
+            let (mut items, tracks, more) = match result {
+                Ok(page) => page,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    self.pending.push_back(job);
+                    continue;
+                }
+            };
+            progress = true;
+            for item in &mut items {
+                item.library_index = job.index;
+            }
+            let count = tracks.len() + items.len();
+            self.received += count;
+            self.items.extend(items);
+            hits.extend(
+                tracks
+                    .into_iter()
+                    .map(|t| (job.library.provider.clone(), t)),
+            );
+            if more {
+                // Yield sparse scans (e.g. unmatched books) to Load more after four raw pages.
+                job.turns += 1;
+                let fill = if self.view == LibraryView::Tracks {
+                    self.received < crate::LIMIT
+                } else {
+                    count == 0
+                };
+                if fill && job.turns < 4 {
+                    self.waiting.push_back(job);
+                } else {
+                    self.pending.push_back(job);
+                }
+            }
+            if self.query.is_empty()
+                && self.view == LibraryView::Tracks
+                && self.received >= crate::LIMIT
+            {
+                self.waiting.append(&mut self.pending);
+                std::mem::swap(&mut self.waiting, &mut self.pending);
+            }
+            if count > 0 {
                 break;
             }
         }
-        match failure {
-            Some(error) if hits.is_empty() && self.items.is_empty() => Err(error),
-            _ => Ok(hits),
+        if !progress && let Some(error) = failure {
+            return Err(error);
+        }
+        Ok((hits, self.continuing()))
+    }
+
+    pub fn fetch(&mut self) -> Result<Hits, String> {
+        let mut hits = vec![];
+        loop {
+            let (batch, more) = self.fetch_batch()?;
+            hits.extend(batch);
+            if !more {
+                self.items.sort_by_key(|item| item.library_index);
+                return Ok(hits);
+            }
         }
     }
 }
@@ -362,6 +544,154 @@ mod tests {
     const OK: &str = r#"{"subsonic-response":{"status":"ok"}}"#;
     const FOLDERS: &str = r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[{"id":7,"name":"Music"}]}}}"#;
     const SONG: &str = r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"id":201,"title":"Gruß"}]}}}"#;
+
+    #[test]
+    fn fast_sources_finish_first_and_cancelled_requests_keep_their_slots() {
+        use std::{sync::mpsc, time::Duration};
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let mut browser = Browser::default();
+        let mut workers = vec![];
+        let mut releases = vec![];
+        let (started, requests) = mpsc::channel();
+        for i in 0..4 {
+            let started = started.clone();
+            let (release, wait) = mpsc::channel();
+            releases.push(release);
+            let mut replies = vec![(JSON, OK), (JSON, FOLDERS), (JSON, SONG)];
+            if i == 2 {
+                replies.push((JSON, SONG));
+            }
+            let (base, worker) = crate::tests::mock_with(replies, move |request| {
+                if request >= 2 {
+                    started.send(i).unwrap();
+                    wait.recv_timeout(TIMEOUT).unwrap();
+                }
+            });
+            browser
+                .add(Source::connect("Navidrome", navidrome(&base, "fixture").unwrap()).unwrap());
+            workers.push(worker);
+        }
+        let libs = browser.libraries();
+        let fetch = |mut search: Search| {
+            std::thread::spawn(move || {
+                let (hits, auto) = search.fetch_batch().unwrap();
+                assert!(auto);
+                (search, hits)
+            })
+        };
+        let first = fetch(browser.request(None, "song", false).unwrap());
+        let mut initial = [(); 3].map(|_| requests.recv_timeout(TIMEOUT).unwrap());
+        initial.sort();
+        assert_eq!(initial, [0, 1, 2]);
+        assert_eq!(browser.pool.0.lock().unwrap().busy.len(), 3);
+        releases[2].send(()).unwrap();
+        let (search, hits) = first.join().unwrap();
+        let id = search.id();
+        assert_eq!(hits[0].0, libs[2].provider);
+        assert!(browser.accept(search, &hits).unwrap());
+        assert!(browser.request(None, "song", true).is_err());
+        let second = fetch(browser.resume(id).unwrap());
+        assert_eq!(requests.recv_timeout(TIMEOUT).unwrap(), 3);
+        releases[3].send(()).unwrap();
+        let (search, hits) = second.join().unwrap();
+        let next = search.id();
+        assert_eq!(hits[0].0, libs[3].provider);
+        assert!(browser.accept(search, &hits).unwrap());
+        assert!(browser.resume(id).is_err());
+
+        // The two old requests are still in flight. Only one new source can run.
+        let fresh = fetch(browser.request(None, "new", false).unwrap());
+        assert!(browser.resume(next).is_err());
+        assert_eq!(requests.recv_timeout(TIMEOUT).unwrap(), 2);
+        assert_eq!(browser.pool.0.lock().unwrap().busy.len(), 3);
+        releases[2].send(()).unwrap();
+        let (mut search, hits) = fresh.join().unwrap();
+        browser.reset();
+        assert!(search.fetch_batch().is_err());
+        assert!(browser.accept(search, &hits).is_err());
+        for release in releases.iter().take(2) {
+            release.send(()).unwrap();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn sparse_books_yield_to_manual_paging_even_when_another_source_fails() {
+        let login = r#"{"user":{"accessToken":"fixture","refreshToken":"fixture"}}"#;
+        let libraries = r#"{"libraries":[{"id":"abc","mediaType":"book","name":"Books"}]}"#;
+        let pages: Vec<_> = (0..5)
+            .map(|i| {
+                json!({"results":[{
+            "id":i.to_string(),"media":{"numAudioFiles":1,"numTracks":1,
+            "metadata":{"title":format!("Book {i}")}}
+        }],"total":5})
+                .to_string()
+            })
+            .collect();
+        let mut replies = vec![(JSON, login), (JSON, libraries)];
+        replies.extend(pages.iter().map(|j| (JSON, j.as_str())));
+        let (base, books) = mock(replies);
+        let (other, retry) = mock(vec![
+            (JSON, OK),
+            (JSON, FOLDERS),
+            (JSON, "invalid"),
+            (JSON, OK),
+        ]);
+        let mut browser = Browser::default();
+        let session = crate::audiobookshelf(&base, "test", "fixture").unwrap();
+        browser.add(Source::connect("Audiobookshelf", session).unwrap());
+        browser.add(Source::connect("Navidrome", navidrome(&other, "fixture").unwrap()).unwrap());
+        let mut first = browser.request(None, "Book 4", false).unwrap();
+        let (hits, auto) = first.fetch_batch().unwrap();
+        assert!(hits.is_empty() && !auto);
+        let id = first.id();
+        assert!(browser.accept(first, &hits).unwrap());
+        assert!(browser.resume(id).is_err());
+        let mut next = browser.request(None, "Book 4", true).unwrap();
+        let hits = next.fetch().unwrap();
+        assert_eq!(hits[0].1.title, "Book 4");
+        assert!(!browser.accept(next, &hits).unwrap());
+        let calls = books.join().unwrap();
+        for (i, request) in calls[2..].iter().enumerate() {
+            assert!(request.contains(&format!("page={i} ")));
+        }
+        assert!(retry.join().unwrap()[3].contains("songOffset=0"));
+    }
+
+    #[test]
+    fn manual_paging_visits_unread_folders_before_resuming_full_ones() {
+        let folders = r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[{"id":7,"name":"Music"},{"id":8,"name":"Live"}]}}}"#;
+        let songs: Vec<_> = (1..=crate::LIMIT)
+            .map(|id| json!({"id":id,"title":"Track"}))
+            .collect();
+        let first =
+            json!({"subsonic-response":{"status":"ok","searchResult3":{"song":songs}}}).to_string();
+        let (base, worker) = mock(vec![
+            (JSON, OK),
+            (JSON, folders),
+            (JSON, &first),
+            (JSON, SONG),
+            (JSON, OK),
+        ]);
+        let mut browser = Browser::default();
+        browser.add(Source::connect("Navidrome", navidrome(&base, "fixture").unwrap()).unwrap());
+        let mut search = browser.request(None, "", false).unwrap();
+        let (hits, auto) = search.fetch_batch().unwrap();
+        assert_eq!(hits.len(), crate::LIMIT);
+        assert!(!auto);
+        assert!(browser.accept(search, &hits).unwrap());
+        let mut next = browser.request(None, "", true).unwrap();
+        let hits = next.fetch().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(!browser.accept(next, &hits).unwrap());
+        assert!(browser.request(None, "", true).is_err());
+        let calls = worker.join().unwrap();
+        assert!(calls[2].contains("musicFolderId=7"));
+        assert!(calls[3].contains("musicFolderId=8"));
+        assert!(calls[4].contains("musicFolderId=7") && calls[4].contains("songOffset=200"));
+    }
 
     #[test]
     fn connecting_and_refreshing_keep_working_servers_and_disconnect_all_of_them() {
@@ -660,6 +990,37 @@ mod tests {
                 assert!(calls[3].contains("query=Sun&musicFolderId=7&albumCount=200&albumOffset=0&artistCount=0&songCount=0"));
             }
         }
+    }
+
+    #[test]
+    fn only_the_playing_catalog_survives_new_searches() {
+        let (base, worker) = mock(vec![(JSON, OK), (JSON, FOLDERS)]);
+        let mut browser = Browser::default();
+        let source = Source::connect("Navidrome", navidrome(&base, "fixture").unwrap()).unwrap();
+        let scope = source.scope.clone();
+        browser.add(source);
+        for i in 0..100 {
+            let search = browser.request(None, &i.to_string(), false).unwrap();
+            let track = Track {
+                id: i.to_string(),
+                ..Track::default()
+            };
+            browser
+                .accept(search, &vec![(scope.clone(), track)])
+                .unwrap();
+            if i == 0 {
+                browser.set_catalog_queue(true);
+            }
+            let source = &browser.sources()[0];
+            assert!(source.track("0").is_some());
+            assert_eq!(source.tracks.len(), 1);
+        }
+        browser.reset();
+        assert!(browser.sources()[0].track("99").is_none());
+        assert!(browser.sources()[0].track("0").is_some());
+        browser.set_catalog_queue(false);
+        assert!(browser.sources()[0].track("0").is_none());
+        worker.join().unwrap();
     }
 
     #[test]

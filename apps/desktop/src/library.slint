@@ -32,6 +32,7 @@ export global LibraryPanel {
     callback enter(int, string, string);
     callback back();
     callback thumbnail(int, int, string);
+    callback scrolled();
 }
 
 export struct NowPlaying {
@@ -50,12 +51,12 @@ export component Library inherits Rectangle {
     in property <[string]> chapters;
     in-out property <int> chapter-index;
     callback chapter(int);
-    in property <[string]> titles;
+    in property <[ResultRow]> titles;
     in property <int> current;
     in property <bool> show-list;
     in property <bool> active;
     in property <string> source;
-    pure callback filter([string], string) -> [ResultRow];
+    pure callback filter([ResultRow], string) -> [ResultRow];
     in property <[string]> library-names;
     in property <int> library-index: -1;
     in property <bool> searching;
@@ -362,7 +363,7 @@ export component Library inherits Rectangle {
             y: queue.y; height: queue.height;
             private property <int> count: LibraryPanel.rows.length;
             changed count => { if count == 0 { self.content-y = 0px; } }
-            changed content-y => { settle.running = true; settle.restart(); }
+            changed content-y => { LibraryPanel.scrolled(); settle.running = true; settle.restart(); }
             for row[i] in LibraryPanel.rows : Rectangle {
                 height: 60px;
                 private property <string> row-subtitle: root.library-index == 0

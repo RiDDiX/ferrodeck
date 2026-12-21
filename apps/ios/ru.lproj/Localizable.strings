@@ -40,6 +40,12 @@
 "You can link your account. Playback is unavailable in this build." = "Вы можете связать аккаунт. В этой сборке воспроизведение недоступно.";
 "Sign in" = "Войти";
 "Partner access is not configured." = "Партнёрский доступ не настроен.";
+"Browse tracks" = "Обзор треков";
+"Add to queue" = "Добавить в очередь";
+"Queued" = "В очереди";
+"Previous page" = "Предыдущая страница";
+"Next page" = "Следующая страница";
+"Search" = "Поиск";
 "Remote control" = "Дистанционное управление";
 "Previous" = "Назад";
 "Next" = "Далее";
@@ -67,6 +73,7 @@
 "Profile token" = "Токен профиля";
 "HTTP sends your token unencrypted. Use only a trusted network." = "По HTTP токен передаётся без шифрования. Используйте только доверенную сеть.";
 "Connect via HTTP" = "Подключиться по HTTP";
+"Requires formPost v1. Enter a username and password, or leave the username blank and enter an API key." = "Требуется formPost v1. Введите имя пользователя и пароль или оставьте имя пользователя пустым и введите ключ API.";
 "Username" = "Имя пользователя";
 "API key or token" = "Ключ API или токен";
 "Password" = "Пароль";

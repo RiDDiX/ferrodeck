@@ -32,6 +32,7 @@ import uniffi.ferrodeck_ffi.Chapter
 import uniffi.ferrodeck_ffi.MusicLibrary
 import uniffi.ferrodeck_ffi.MusicTrack
 import uniffi.ferrodeck_ffi.Playback
+import uniffi.ferrodeck_ffi.PlaybackListener
 import uniffi.ferrodeck_ffi.PlaybackStatus
 
 class PlayerService : Service() {
@@ -45,7 +46,13 @@ class PlayerService : Service() {
     private var channelName: String? = null
     private lateinit var session: MediaSession
     private val manager by lazy { getSystemService(AudioManager::class.java)!! }
-    private val player = lazy { Playback() }
+    private val player = lazy {
+        Playback().apply {
+            setListener(object : PlaybackListener {
+                override fun finished() { worker.post(tick) }
+            })
+        }
+    }
     private val audio get() = player.value
     private var opened: Track? = null
     private val shelf = lazy { MusicLibrary(filesDir.path, cacheDir.path) }
@@ -64,7 +71,12 @@ class PlayerService : Service() {
         private set
     private var position = -1
     @Volatile private var closed = false
-    @Volatile internal var refreshMs = 1000L
+    @Volatile internal var refreshMs = 0L
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value > 0) worker.post(tick)
+        }
     internal var tags by mutableStateOf<Tags?>(null)
         private set
     internal var status by mutableStateOf<PlaybackStatus?>(null)
@@ -127,11 +139,11 @@ class PlayerService : Service() {
     }
 
     // System controls and both player views share this serial queue.
-    private fun command(action: () -> Unit) {
+    private fun command(poll: Boolean = false, action: () -> Unit) {
         worker.post {
-            if (closed) return@post
+            if (closed || (poll && status?.playing != true)) return@post
             try {
-                error = null
+                if (!poll) error = null
                 action()
             } catch (e: Exception) {
                 error = e.notice(R.string.playback_failed)
@@ -204,13 +216,15 @@ class PlayerService : Service() {
 
     internal fun choose(uris: List<Uri>) = command {
         if (uris.isNotEmpty()) {
+            if (shelf.isInitialized()) library.setCatalogQueue(false)
             chosen = uris.toSet()
             queue = uris.map { uri -> MusicTrack("", "", uri.toString(), "", "", "", null) }
             load(0)
         }
     }
-    internal fun chooseTracks(tracks: List<MusicTrack>, index: Int) = command {
+    internal fun chooseTracks(tracks: List<MusicTrack>, index: Int, fromCatalog: Boolean = false) = command {
         if (index in tracks.indices) {
+            library.setCatalogQueue(fromCatalog)
             queue = tracks
             load(index)
         }
@@ -294,9 +308,10 @@ class PlayerService : Service() {
             }
             val track = Track.open(this, uri)
             try {
-                val info = track.tags(localized(), uri)
                 check(!closed)
                 audio.open(track.path)
+                val info = runCatching { track.tags(localized(), uri) }
+                    .getOrElse { Tags(localized().getString(R.string.unknown_track)) }
                 opened = track
                 tags = info
                 current = item.copy(title = info.title, artist = info.artist, album = info.album,
@@ -331,24 +346,27 @@ class PlayerService : Service() {
     private fun saveProgress() {
         val item = current ?: return
         if (!item.provider.startsWith("Audiobookshelf-")) return
-        val state = status ?: return
-        val duration = state.durationSeconds ?: return
-        val position = if (state.finished && !state.interrupted && !state.deviceFailed) duration else state.positionSeconds
+        val progress = audio.bookProgress() ?: return
         network.launch {
-            runCatching { library.progress(item, position, duration) }
+            runCatching { progress.use { it.save() } }
                 .onFailure { error = Notice.Local(R.string.progress_failed) }
         }
     }
 
-    private val tick = Runnable { command { update(poll = true) } }
+    private val tick: Runnable = Runnable { command(poll = true) { update(poll = true) } }
 
     private fun update(poll: Boolean = false) {
         worker.removeCallbacks(tick)
+        val starting = status == null
         val current = audio.status()
         status = current
         if (current.interrupted) error = Notice.Local(R.string.stream_interrupted)
         else if (current.deviceFailed) error = Notice.Local(R.string.output_interrupted)
-        else if (poll && current.finished && hasNext) return load(position + 1)
+        else if ((poll || starting) && current.finished && hasNext) {
+            if (poll) return load(position + 1)
+            // A short file can finish during metadata extraction. Avoid recursive loads.
+            return command { if (status === current) load(position + 1) }
+        }
         if (!poll || !current.playing) {
             val controls = PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
                 (if (hasNext) PlaybackState.ACTION_SKIP_TO_NEXT else 0L) or
@@ -359,7 +377,10 @@ class PlayerService : Service() {
                 (current.positionSeconds * 1000).toLong(), if (current.playing) 1f else 0f
             ).build())
         }
-        if (current.playing) worker.postDelayed(tick, refreshMs) else {
+        if (current.playing) {
+            val delay = refreshMs
+            if (delay > 0) worker.postDelayed(tick, delay)
+        } else {
             saveProgress()
             finishPlayback()
         }

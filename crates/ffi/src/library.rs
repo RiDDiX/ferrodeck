@@ -4,7 +4,8 @@ use ferrodeck_cache::{Cache, Usage as CacheInfo};
 use ferrodeck_playlists::{Format, Library, Playlist as SavedList, Track as MusicTrack};
 use ferrodeck_providers::browser::{Browser, LibraryItem, LibraryView, MediaLibrary, Source};
 use ferrodeck_providers::{
-    self as providers, Book, Chapter, OAuth, Remote, Roon, Session, Track, Transport, Zone,
+    self as providers, Book, Chapter, OAuth, Remote, RemoteTrack, Roon, Session, Track, Transport,
+    Zone,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -58,6 +59,8 @@ pub struct CatalogPage {
     pub items: Vec<LibraryItem>,
     pub tracks: Vec<MusicTrack>,
     pub has_more: bool,
+    #[uniffi(default = None)]
+    pub continuation: Option<u64>,
 }
 
 #[uniffi::remote(Record)]
@@ -72,6 +75,19 @@ pub struct CacheInfo {
     pub covers: u64,
     pub limit: u64,
     pub automatic: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct RemoteTrack {
+    pub id: u64,
+    pub title: String,
+    pub artist: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct RemotePage {
+    pub tracks: Vec<RemoteTrack>,
+    pub more: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -166,7 +182,8 @@ impl MusicLibrary {
     }
 
     fn fetch(&self, mut search: providers::browser::Search) -> Result<CatalogPage> {
-        let hits = search.fetch()?;
+        let (hits, pending) = search.fetch_batch()?;
+        let continuation = pending.then(|| search.id());
         let items = std::mem::take(&mut search.items);
         let has_more = self.browser()?.accept(search, &hits)?;
         Ok(CatalogPage {
@@ -176,6 +193,7 @@ impl MusicLibrary {
                 .map(|(scope, track)| music_track(scope, track))
                 .collect(),
             has_more,
+            continuation,
         })
     }
 
@@ -189,7 +207,7 @@ impl MusicLibrary {
             .find(|s| s.scope == track.provider)
             .ok_or_else(missing)?;
         let session = &source.session;
-        if let Some(info) = source.tracks.get(&track.id) {
+        if let Some(info) = source.track(&track.id) {
             return Ok((session.clone(), info.clone()));
         }
         let info = session
@@ -335,7 +353,19 @@ impl MusicLibrary {
         let session = self.browser()?.session(&selection)?;
         Ok(self
             .cache
-            .cover(&selection.provider, &cover_id, || session.cover(&cover_id))?)
+            .thumbnail(&selection.provider, &cover_id, 160, || {
+                session.thumbnail(&cover_id, 160)
+            })?)
+    }
+
+    pub fn continue_catalog(&self, id: u64) -> Result<CatalogPage> {
+        let search = self.browser()?.resume(id)?;
+        self.fetch(search)
+    }
+
+    pub fn set_catalog_queue(&self, playing: bool) -> Result<()> {
+        self.browser()?.set_catalog_queue(playing);
+        Ok(())
     }
 
     pub fn cover(&self, track: MusicTrack) -> Result<Vec<u8>> {
@@ -351,11 +381,6 @@ impl MusicLibrary {
     pub fn book(&self, track: MusicTrack) -> Result<Option<Book>> {
         let (session, info) = self.find(&track)?;
         Ok(session.book(&info.id)?)
-    }
-
-    pub fn progress(&self, track: MusicTrack, seconds: f64, duration: f64) -> Result<()> {
-        let (session, info) = self.find(&track)?;
-        Ok(session.progress(&info.id, seconds, duration)?)
     }
 
     pub fn start_login(
@@ -408,6 +433,10 @@ impl MusicLibrary {
             "Navidrome" => ("Navidrome", providers::navidrome(&server, &secret)?),
             "Emby" => ("Emby", providers::emby(&server, &user, &secret)?),
             "Airsonic" => ("Airsonic", providers::airsonic(&server, &user, &secret)?),
+            "OpenSubsonic" => (
+                "OpenSubsonic",
+                providers::opensubsonic(&server, &user, &secret)?,
+            ),
             "Audiobookshelf" => (
                 "Audiobookshelf",
                 providers::audiobookshelf(&server, &user, &secret)?,
@@ -456,6 +485,35 @@ impl MusicLibrary {
                 Some(Device::Roon(roon)) => roon.zones()?,
             },
         )
+    }
+
+    pub fn assistant_connected(&self) -> Result<bool> {
+        Ok(matches!(
+            self.remote.lock().map_err(|_| Unavailable)?.as_ref(),
+            Some(Device::Http(remote, _)) if remote.is_assistant()
+        ))
+    }
+
+    pub fn tracks(&self, query: String, offset: u32) -> Result<RemotePage> {
+        let session = self.remote.lock().map_err(|_| Unavailable)?;
+        let Some(Device::Http(remote, _)) = session.as_ref() else {
+            return Err(Unavailable);
+        };
+        let tracks = remote.tracks(&query, offset)?;
+        Ok(RemotePage {
+            more: tracks.len() == providers::REMOTE_PAGE as usize,
+            tracks,
+        })
+    }
+
+    pub fn play_track(&self, id: String, track: u64, append: bool) -> Result<()> {
+        let mut session = self.remote.lock().map_err(|_| Unavailable)?;
+        let Some(Device::Http(remote, initial)) = session.as_mut() else {
+            return Err(Unavailable);
+        };
+        initial.take();
+        remote.play_track(&id, track, append)?;
+        Ok(())
     }
 
     pub fn control(&self, zone: String, action: Transport) -> Result<()> {

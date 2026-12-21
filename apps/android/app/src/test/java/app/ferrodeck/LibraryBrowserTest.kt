@@ -63,6 +63,28 @@ class LibraryBrowserTest {
     }
 
     @Test
+    fun visibleResultsDoNotWaitForOtherServersAndLateBatchesAreDiscarded() {
+        lateinit var pending: Continuation<CatalogPage>
+        val browser = LibraryBrowser(scope, { listOf(music, jazz) }) { request, _ ->
+            when {
+                request.continuation == 7uL -> suspendCoroutine { pending = it }
+                request.selection == jazz -> CatalogPage(emptyList(), listOf(second), false)
+                else -> CatalogPage(emptyList(), listOf(first), true, 7uL)
+            }
+        }
+        browser.search(null, "Track")
+        assertEquals(listOf(first), browser.results!!.tracks)
+        assertTrue(browser.loading)
+        pending.resume(CatalogPage(emptyList(), listOf(second), false))
+        assertEquals(listOf(first, second), browser.results!!.tracks)
+        assertFalse(browser.loading)
+        browser.search(null, "Track")
+        browser.search(jazz, "Two")
+        pending.resume(CatalogPage(emptyList(), listOf(first), false))
+        assertEquals(listOf(second), browser.results!!.tracks)
+    }
+
+    @Test
     fun onlyOneNextPageMayRunAndFailureLeavesItRetryable() {
         lateinit var pending: Continuation<CatalogPage>
         var requests = 0

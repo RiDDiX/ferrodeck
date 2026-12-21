@@ -79,4 +79,10 @@ pub static SERVICES: &[Service] = &[
         detail: "Audiobooks with chapters and saved positions. Single files require download permission.",
         url: None,
     },
+    Service {
+        name: "OpenSubsonic",
+        method: "Server account",
+        detail: "Requires formPost v1. Enter a username and password, or leave the username blank and enter an API key.",
+        url: None,
+    },
 ];

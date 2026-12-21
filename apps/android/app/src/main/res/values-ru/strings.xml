@@ -104,6 +104,7 @@
     <string name="connect_http">Подключиться по HTTP</string>
     <string name="remote_control">Дистанционное управление</string>
     <string name="server_address">Адрес сервера</string>
+    <string name="opensubsonic_hint">Требуется formPost v1. Введите имя пользователя и пароль или оставьте имя пользователя пустым и введите ключ API.</string>
     <string name="username">Имя пользователя</string>
     <string name="api_key">Ключ API или токен</string>
     <string name="password">Пароль</string>
@@ -113,4 +114,9 @@
     <string name="disconnect_all">Отключить все сервисы и удалить ключи</string>
     <string name="language">Язык</string>
     <string name="system_language">Как в системе</string>
+    <string name="browse_tracks">Обзор треков</string>
+    <string name="add_to_queue">Добавить в очередь</string>
+    <string name="queued">В очереди</string>
+    <string name="previous_page">Предыдущая страница</string>
+    <string name="next_page">Следующая страница</string>
 </resources>

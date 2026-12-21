@@ -1,6 +1,15 @@
 //! Remote control through individual user-initiated HTTP requests.
 use super::*;
 
+pub const REMOTE_PAGE: u32 = 50;
+
+#[derive(Clone, Debug)]
+pub struct RemoteTrack {
+    pub id: u64,
+    pub title: String,
+    pub artist: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Zone {
     pub id: String,
@@ -68,8 +77,16 @@ impl Remote {
         Ok(Self { server, device })
     }
 
-    fn assistant(&self, auth: &HeaderValue, command: &str, args: Value) -> RequestBuilder {
-        self.server
+    pub fn is_assistant(&self) -> bool {
+        matches!(self.device, Device::MusicAssistant(_))
+    }
+
+    fn assistant(&self, command: &str, args: Value) -> Result<RequestBuilder, String> {
+        let Device::MusicAssistant(auth) = &self.device else {
+            return Err("This action is unavailable for the zone.".into());
+        };
+        Ok(self
+            .server
             .client
             .post(self.server.url("api"))
             .header(AUTHORIZATION, auth)
@@ -77,7 +94,70 @@ impl Remote {
                 "message_id": Uuid::new_v4().simple().to_string(),
                 "command": command,
                 "args": args,
-            }))
+            })))
+    }
+
+    pub fn tracks(&self, query: &str, offset: u32) -> Result<Vec<RemoteTrack>, String> {
+        let tracks = json(self.assistant(
+            "music/tracks/library_items",
+            json!({"search":query.trim(), "limit":REMOTE_PAGE, "offset":offset}),
+        )?)?;
+        tracks
+            .as_array()
+            .filter(|items| items.len() <= REMOTE_PAGE as usize)
+            .ok_or(INVALID)?
+            .iter()
+            .map(|item| {
+                if item.get("provider").is_some_and(|p| p != "library")
+                    || item.get("media_type").is_some_and(|kind| kind != "track")
+                {
+                    return Err(INVALID.into());
+                }
+                let id = catalog::item_id(&item["item_id"])?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&id| id > 0)
+                    .ok_or(INVALID)?;
+                let artist = item["artists"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|artist| artist["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(RemoteTrack {
+                    id,
+                    title: required(&item["name"])?.into(),
+                    artist,
+                })
+            })
+            .collect()
+    }
+
+    fn zone(&self, id: &str) -> Result<Zone, String> {
+        self.zones()?
+            .into_iter()
+            .find(|zone| zone.id == id)
+            .ok_or_else(|| "Zone no longer available.".into())
+    }
+
+    pub fn play_track(&self, id: &str, track: u64, append: bool) -> Result<(), String> {
+        if !self.is_assistant() || track == 0 {
+            return Err("This action is unavailable for the zone.".into());
+        }
+        self.zone(id)?;
+        // A synced player can be listening to its leader's or group's queue.
+        let queue =
+            json(self.assistant("player_queues/get_active_queue", json!({"player_id":id}))?)?;
+        let queue_id = required(&queue["queue_id"]).map_err(|_| "Zone no longer available.")?;
+        self.execute(self.assistant(
+            "player_queues/play_media",
+            json!({
+                "queue_id":queue_id,
+                "media":format!("library://track/{track}"),
+                "option":if append { "add" } else { "play" },
+            }),
+        )?)
     }
 
     pub fn zones(&self) -> Result<Vec<Zone>, String> {
@@ -93,12 +173,9 @@ impl Remote {
                     volume: None,
                 }])
             }
-            Device::MusicAssistant(auth) => {
-                let players = json(self.assistant(
-                    auth,
-                    "players/all",
-                    json!({"return_unavailable": false}),
-                ))?;
+            Device::MusicAssistant(_) => {
+                let players =
+                    json(self.assistant("players/all", json!({"return_unavailable": false}))?)?;
                 players
                     .as_array()
                     .ok_or(INVALID)?
@@ -134,13 +211,7 @@ impl Remote {
     pub fn control(&self, id: &str, command: Transport) -> Result<(), String> {
         let volume = match self.device {
             Device::Volumio => None,
-            Device::MusicAssistant(_) => {
-                self.zones()?
-                    .into_iter()
-                    .find(|zone| zone.id == id)
-                    .ok_or("Zone no longer available.")?
-                    .volume
-            }
+            Device::MusicAssistant(_) => self.zone(id)?.volume,
         };
         let action = match command {
             Transport::Previous if matches!(self.device, Device::Volumio) => "prev",
@@ -158,15 +229,17 @@ impl Remote {
                 .client
                 .get(self.server.url("api/v1/commands/"))
                 .query(&[("cmd", action)]),
-            Device::MusicAssistant(auth) => self.assistant(
-                auth,
-                &format!("players/cmd/{action}"),
-                json!({"player_id":id}),
-            ),
+            Device::MusicAssistant(_) => {
+                self.assistant(&format!("players/cmd/{action}"), json!({"player_id":id}))?
+            }
             _ => return Err("Zone no longer available.".into()),
         };
+        self.execute(request)
+    }
+
+    fn execute(&self, request: RequestBuilder) -> Result<(), String> {
         let response = perform(request)?;
-        if matches!(self.device, Device::MusicAssistant(_)) && response.status() == 400 {
+        if self.is_assistant() && response.status() == 400 {
             let body = bytes(response)?;
             if serde_json::from_slice::<Value>(&body).is_ok_and(|error| error["error_code"] == 8) {
                 return Err("The queue is empty. Add music in Music Assistant.".into());
@@ -197,6 +270,94 @@ mod tests {
     use crate::tests::mock;
 
     const JSON: &str = "application/json";
+
+    #[test]
+    fn assistant_browses_a_page_and_targets_the_active_group_queue() {
+        const PLAYERS: &str = r#"[{"player_id":"bed","name":"Room","available":true}]"#;
+        const QUEUE: &str = r#"{"queue_id":"upstairs"}"#;
+        let (base, worker) = mock(vec![
+            (
+                JSON,
+                r#"[
+                {"item_id":"4294967297","provider":"library","media_type":"track","name":"One",
+                 "artists":[{"name":"Nord"},{"name":"Süd"}]},
+                {"item_id":2,"name":"Two"}
+            ]"#,
+            ),
+            (JSON, PLAYERS),
+            (JSON, QUEUE),
+            (JSON, "null"),
+            (JSON, PLAYERS),
+            (JSON, QUEUE),
+            (JSON, "null"),
+        ]);
+        let remote = Remote::connect("Music Assistant", &base, "sample").unwrap();
+        assert!(remote.is_assistant());
+        let tracks = remote.tracks(" Nord ", REMOTE_PAGE).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "One");
+        assert_eq!(tracks[0].artist, "Nord, Süd");
+        assert_eq!(tracks[1].artist, "");
+        remote.play_track("bed", tracks[0].id, false).unwrap();
+        remote.play_track("bed", tracks[1].id, true).unwrap();
+        let requests: Vec<Value> = worker
+            .join()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                assert!(request.starts_with("POST /media/api "));
+                assert!(request.contains("authorization: Bearer sample"));
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+            })
+            .collect();
+        assert_eq!(requests[0]["command"], "music/tracks/library_items");
+        assert_eq!(
+            requests[0]["args"],
+            json!({"search":"Nord","offset":50,"limit":50})
+        );
+        for (i, option, id) in [(1, "play", 4294967297_u64), (4, "add", 2)] {
+            assert_eq!(requests[i]["command"], "players/all");
+            assert_eq!(requests[i + 1]["command"], "player_queues/get_active_queue");
+            assert_eq!(requests[i + 1]["args"], json!({"player_id":"bed"}));
+            assert_eq!(requests[i + 2]["command"], "player_queues/play_media");
+            assert_eq!(
+                requests[i + 2]["args"],
+                json!({
+                    "queue_id":"upstairs","option":option,"media":format!("library://track/{id}")
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_rejects_non_library_tracks_and_unavailable_queues() {
+        let (base, worker) = mock(vec![
+            (
+                JSON,
+                r#"[{"item_id":"42","provider":"other","name":"One"}]"#,
+            ),
+            (JSON, r#"[{"item_id":"http://example","name":"Two"}]"#),
+            (JSON, r#"[{"player_id":"bed","available":false}]"#),
+            (
+                JSON,
+                r#"[{"player_id":"bed","name":"Room","available":true}]"#,
+            ),
+            (JSON, "null"),
+        ]);
+        let volumio = Remote::connect("Volumio", &base, "").unwrap();
+        assert!(!volumio.is_assistant());
+        assert!(volumio.tracks("", 0).is_err());
+        assert!(volumio.play_track("volumio", 42, true).is_err());
+        let remote = Remote::connect("Music Assistant", &base, "sample").unwrap();
+        assert!(remote.tracks("", 0).is_err());
+        assert!(remote.tracks("", 0).is_err());
+        assert!(remote.play_track("bed", 0, true).is_err());
+        assert!(remote.play_track("bed", 42, true).is_err());
+        assert!(remote.play_track("bed", 42, false).is_err());
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests.iter().all(|r| !r.contains("play_media")));
+    }
 
     #[test]
     fn remote_http_is_limited_to_explicit_private_addresses() {

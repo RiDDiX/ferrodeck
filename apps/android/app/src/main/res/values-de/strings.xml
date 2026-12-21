@@ -104,6 +104,7 @@
     <string name="connect_http">Über HTTP verbinden</string>
     <string name="remote_control">Fernsteuerung</string>
     <string name="server_address">Serveradresse</string>
+    <string name="opensubsonic_hint">Erfordert formPost v1. Benutzername und Passwort eingeben oder den Benutzernamen leer lassen und einen API-Key eingeben.</string>
     <string name="username">Benutzer</string>
     <string name="api_key">API-Key oder Token</string>
     <string name="password">Passwort</string>
@@ -113,4 +114,9 @@
     <string name="disconnect_all">Alle trennen und Schlüssel löschen</string>
     <string name="language">Sprache</string>
     <string name="system_language">Systemsprache</string>
+    <string name="browse_tracks">Titel durchsuchen</string>
+    <string name="add_to_queue">In die Warteschlange</string>
+    <string name="queued">Eingereiht</string>
+    <string name="previous_page">Vorherige Seite</string>
+    <string name="next_page">Nächste Seite</string>
 </resources>

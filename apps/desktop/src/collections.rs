@@ -105,7 +105,7 @@ pub fn bind(
     ui: &PlayerWindow,
     path: PathBuf,
     cache: Cache,
-    catalog: impl Fn() -> Vec<Track> + 'static,
+    catalog: impl Fn(usize) -> Option<Track> + 'static,
     play: impl Fn(&str, &[Track], usize) + 'static,
 ) {
     bind_cache(ui, cache);
@@ -142,10 +142,8 @@ pub fn bind(
                     next = -1;
                 }
                 Add => {
-                    let track = catalog()
-                        .into_iter()
-                        .nth(pos)
-                        .ok_or_else(|| io::Error::other("Track unavailable."))?;
+                    let track =
+                        catalog(pos).ok_or_else(|| io::Error::other("Track unavailable."))?;
                     library.add(index, track)?;
                 }
                 Remove => library.remove(index, pos)?,

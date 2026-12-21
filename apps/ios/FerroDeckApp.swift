@@ -11,7 +11,7 @@ struct FerroDeckApp: App {
         WindowGroup {
             PlayerScreen(player: player)
                 .preferredColorScheme(player.deck ? .dark : nil)
-                .task(id: player.playing ? player.index : -1) { await player.monitor() }
+                .task(id: player.playing && player.visible ? player.index : -1) { await player.monitor() }
                 .onAppear { player.installCommands() }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) {
                     if ($0.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue {

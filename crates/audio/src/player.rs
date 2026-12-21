@@ -16,6 +16,7 @@ use rtrb::{Consumer, RingBuffer};
 use crate::{EQ_HZ, band};
 
 type Stereo = [f32; 2];
+type OnFinished = Arc<dyn Fn() + Send + Sync>;
 trait Media: Read + Seek + Send + Sync {}
 impl<T: Read + Seek + Send + Sync> Media for T {}
 type Input = Decoder<BufReader<Box<dyn Media>>>;
@@ -151,6 +152,8 @@ struct Clock {
     rendered: AtomicU64,
     peaks: [AtomicU32; 2],
     stop: AtomicBool,
+    failed: AtomicBool,
+    finished: AtomicBool,
     #[cfg(target_os = "linux")]
     recovering: AtomicBool,
     paused: AtomicBool,
@@ -158,8 +161,29 @@ struct Clock {
     next: Mutex<Option<(u32, Input)>>,
 }
 
-#[cfg(target_os = "linux")]
 impl Clock {
+    // A seek or pause during drain keeps the same output device alive.
+    fn finish(&self, generation: u32) -> bool {
+        let _pending = self.next.lock().unwrap();
+        if self.generation.load(Relaxed) != generation
+            || self.paused.load(Relaxed)
+            || self.stop.load(Relaxed)
+        {
+            return false;
+        }
+        self.finished.store(true, Relaxed);
+        true
+    }
+
+    fn toggle(&self) -> Option<bool> {
+        let _pending = self.next.lock().unwrap();
+        if self.finished.load(Relaxed) || self.failed.load(Relaxed) {
+            return None;
+        }
+        Some(!self.paused.fetch_xor(true, Relaxed))
+    }
+
+    #[cfg(target_os = "linux")]
     // After an underrun ALSA can briefly report EIO while CPAL prepares the device.
     fn retry_backend(
         &self,
@@ -229,7 +253,7 @@ fn output<T: SizedSample + FromSample<f32>>(
                 error.kind(),
                 cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
             ) {
-                errors.stop.store(true, Relaxed);
+                errors.failed.store(true, Relaxed);
             }
         },
         None,
@@ -253,7 +277,12 @@ fn stereo(input: Input, rate: u32) -> impl Iterator<Item = f32> {
 }
 
 impl Playback {
-    fn start(input: Input, controls: Arc<Mutex<Settings>>, paused: bool) -> Result<Self, String> {
+    fn start(
+        input: Input,
+        controls: Arc<Mutex<Settings>>,
+        paused: bool,
+        on_finished: Option<OnFinished>,
+    ) -> Result<Self, String> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or("No output device")?;
@@ -289,10 +318,9 @@ impl Playback {
         let worker = thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
-                let _stream = stream;
                 let mut end = false;
                 let mut generation = 0;
-                while !state.stop.load(Relaxed) {
+                while !state.stop.load(Relaxed) && !state.failed.load(Relaxed) {
                     if state.paused.load(Relaxed) {
                         thread::park();
                         continue;
@@ -307,7 +335,7 @@ impl Playback {
                     if end && slots == capacity {
                         // Drain the final device buffer before closing the stream.
                         thread::park_timeout(Duration::from_millis(40));
-                        if state.generation.load(Relaxed) == generation {
+                        if state.finish(generation) {
                             break;
                         }
                         continue;
@@ -339,6 +367,12 @@ impl Playback {
                     }
                     thread::park_timeout(Duration::from_millis(10));
                 }
+                drop(stream);
+                if !state.stop.load(Relaxed)
+                    && let Some(notify) = on_finished
+                {
+                    notify();
+                }
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -365,6 +399,7 @@ pub struct Player {
     path: Option<PathBuf>,
     output: Option<Playback>,
     settings: Arc<Mutex<Settings>>,
+    on_finished: Option<OnFinished>,
     offset: f64,
     duration: Option<f64>,
     rate: u32,
@@ -377,6 +412,11 @@ fn decode(path: &Path, seconds: f64) -> Result<Prepared, String> {
 }
 
 impl Player {
+    /// Set before opening a track. The decoder worker may only enqueue a wakeup.
+    pub fn on_finished(&mut self, notify: impl Fn() + Send + Sync + 'static) {
+        self.on_finished = Some(Arc::new(notify));
+    }
+
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
         self.start(decode(path, 0.)?, false)?;
         self.path = Some(path.to_owned());
@@ -391,6 +431,7 @@ impl Player {
             prepared.input,
             self.settings.clone(),
             paused,
+            self.on_finished.clone(),
         )?);
         self.offset = prepared.position;
         self.duration = duration;
@@ -400,20 +441,27 @@ impl Player {
 
     fn play_at(&mut self, seconds: f64) -> Result<(), String> {
         let input = decode(self.path.as_ref().ok_or("No file")?, seconds)?.input;
-        if let Some(p) = &self.output
-            && !self.finished()
-        {
-            // Seeking invalidates buffered frames but keeps the device open.
-            let id = p.clock.generation.fetch_add(1, Relaxed).wrapping_add(1);
-            p.clock.rendered.store(0, Relaxed);
-            for peak in &p.clock.peaks {
-                peak.store(0, Relaxed);
+        if let Some(p) = &self.output {
+            let mut next = p.clock.next.lock().unwrap();
+            if !self.finished() {
+                // Seeking invalidates buffered frames but keeps the device open.
+                let id = p.clock.generation.fetch_add(1, Relaxed).wrapping_add(1);
+                p.clock.rendered.store(0, Relaxed);
+                for peak in &p.clock.peaks {
+                    peak.store(0, Relaxed);
+                }
+                *next = Some((id, input));
+                p.worker.as_ref().unwrap().thread().unpark();
+                self.offset = seconds;
+                return Ok(());
             }
-            *p.clock.next.lock().unwrap() = Some((id, input));
-            p.worker.as_ref().unwrap().thread().unpark();
-        } else {
-            self.output = Some(Playback::start(input, self.settings.clone(), false)?);
         }
+        self.output = Some(Playback::start(
+            input,
+            self.settings.clone(),
+            false,
+            self.on_finished.clone(),
+        )?);
         self.offset = seconds;
         Ok(())
     }
@@ -421,9 +469,8 @@ impl Player {
     pub fn toggle(&mut self) -> Result<(), String> {
         if let Some(p) = &self.output
             && let Some(stream) = p.stream.upgrade()
+            && let Some(pause) = p.clock.toggle()
         {
-            let pause = !p.clock.paused.load(Relaxed);
-            p.clock.paused.store(pause, Relaxed);
             let result = if pause { stream.pause() } else { stream.play() };
             if result.is_ok() {
                 p.worker.as_ref().unwrap().thread().unpark();
@@ -496,12 +543,16 @@ impl Player {
     pub fn device_failed(&self) -> bool {
         self.output
             .as_ref()
-            .is_some_and(|p| p.clock.stop.load(Relaxed))
+            .is_some_and(|p| p.clock.failed.load(Relaxed))
     }
 
     pub fn finished(&self) -> bool {
         match &self.output {
-            Some(p) => p.worker.as_ref().unwrap().is_finished(),
+            Some(p) => {
+                p.clock.finished.load(Relaxed)
+                    || p.clock.failed.load(Relaxed)
+                    || p.worker.as_ref().unwrap().is_finished()
+            }
             None => self.duration == Some(self.offset),
         }
     }
@@ -549,6 +600,26 @@ mod tests {
 
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn drain_respects_pause_seek_and_stop() {
+        let clock = Clock::default();
+        assert_eq!(clock.toggle(), Some(true));
+        assert!(!clock.finish(0));
+        assert_eq!(clock.toggle(), Some(false));
+        clock.generation.store(1, Relaxed);
+        assert!(!clock.finish(0));
+        assert!(!clock.finished.load(Relaxed));
+        assert!(clock.finish(1));
+        assert!(clock.finished.load(Relaxed));
+        assert_eq!(clock.toggle(), None);
+
+        let stopped = Clock::default();
+        stopped.stop.store(true, Relaxed);
+        assert!(!stopped.finish(0));
+        assert!(!stopped.finished.load(Relaxed));
+        assert!(!stopped.failed.load(Relaxed));
+    }
 
     #[test]
     fn vorbis_starts_after_empty_first_packet() {

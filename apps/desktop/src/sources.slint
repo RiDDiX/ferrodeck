@@ -28,7 +28,8 @@ export component Sources inherits Rectangle {
     private property <Source> service: services[max(0, selected)];
     private property <bool> remote: service.method == "Connect" || service.name == "Roon Server" || service.name == "Music Assistant" || service.name == "Volumio";
     private property <bool> pin: service.name == "Plex" || service.name == "Jellyfin";
-    private property <bool> direct: pin || service.name == "Navidrome" || service.name == "Airsonic" || service.name == "Emby" || service.name == "Audiobookshelf";
+    private property <bool> opensubsonic: service.name == "OpenSubsonic";
+    private property <bool> direct: pin || opensubsonic || service.name == "Navidrome" || service.name == "Airsonic" || service.name == "Emby" || service.name == "Audiobookshelf";
     if !root.narrow || root.selected < 0 : ListView {
         x: 0px;
         width: root.narrow ? parent.width : 320px;
@@ -69,7 +70,7 @@ export component Sources inherits Rectangle {
         LightEdge { inset: 8px; }
         border-radius: 8px;
         VerticalLayout {
-            alignment: start;
+            alignment: root.service.name == "Music Assistant" && RemotePanel.zones.length > 0 ? LayoutAlignment.stretch : LayoutAlignment.start;
             padding: 14px; spacing: 8px;
             HorizontalLayout {
                 height: 32px;
@@ -100,12 +101,14 @@ export component Sources inherits Rectangle {
                 user := LineEdit {
                     visible: !root.pin && root.service.name != "Navidrome";
                     height: self.visible ? 34px : 0px; placeholder-text: I18n.tr("Username"); accessible-label: I18n.tr("Username");
+                    edited => { if root.opensubsonic { secret.text = ""; } }
                 }
                 secret := LineEdit {
                     visible: !root.pin;
                     height: self.visible ? 34px : 0px;
                     input-type: password;
-                    placeholder-text: root.service.name == "Navidrome" ? I18n.tr("API key") : I18n.tr("Password");
+                    placeholder-text: root.service.name == "Navidrome" || (root.opensubsonic && user.text == "")
+                        ? I18n.tr("API key") : I18n.tr("Password");
                     accessible-label: self.placeholder-text;
                 }
                 Button {
