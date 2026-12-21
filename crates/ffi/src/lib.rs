@@ -69,6 +69,7 @@ struct Stream {
     session: Session,
     id: String,
     transfer: Transfer,
+    ranges: bool,
 }
 
 // Keep the exact playing session until the background save completes.
@@ -105,6 +106,7 @@ impl Stream {
             seconds,
             || {
                 let stream = self.session.stream(&self.id, transfer.clone())?;
+                self.ranges = stream.supports_ranges();
                 Ok((
                     stream.byte_len(),
                     stream.supports_ranges(),
@@ -123,6 +125,13 @@ impl Stream {
 struct Engine {
     stream: Option<Stream>,
     player: Player,
+}
+
+impl Engine {
+    // A lost device or connection leaves the track unfinished.
+    fn completed(&self) -> bool {
+        self.player.completed() && !self.stream.as_ref().is_some_and(|s| s.transfer.failed())
+    }
 }
 
 #[uniffi::export]
@@ -190,6 +199,7 @@ impl Playback {
             session,
             id: info.id,
             transfer: Transfer::default(),
+            ranges: true,
         };
         let input = stream.prepare(seconds)?;
         let mut state = self.lock()?;
@@ -200,11 +210,12 @@ impl Playback {
 
     pub fn play(&self) -> Result<(), PlaybackError> {
         let mut state = self.lock()?;
+        let completed = state.completed();
         let Engine { stream, player } = &mut *state;
         if let Some(stream) = stream
             && (player.finished() || player.output_rate().is_none())
         {
-            let seconds = if player.finished() {
+            let seconds = if completed || !stream.ranges {
                 0.
             } else {
                 player.position()
@@ -232,7 +243,7 @@ impl Playback {
         else {
             return Ok(None);
         };
-        let seconds = if player.finished() && !player.device_failed() && !stream.transfer.failed() {
+        let seconds = if state.completed() {
             duration
         } else {
             player.position().clamp(0., duration)

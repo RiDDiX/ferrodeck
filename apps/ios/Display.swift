@@ -81,6 +81,8 @@ struct LibraryResults<Track, Item> {
     mutating func fail(_ pending: Request, message: String) {
         guard pending == request else { return }
         error = message
+        // A failed batch cannot be continued. Offer a new search instead of the next page.
+        if pending.continuation != nil { hasMore = false }
         request = nil
     }
 }

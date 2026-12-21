@@ -85,6 +85,24 @@ class LibraryBrowserTest {
     }
 
     @Test
+    fun failedBatchStartsTheSearchAgain() {
+        var online = false
+        val browser = LibraryBrowser(scope, { listOf(music) }) { request, more ->
+            if (request.continuation != null) error("offline")
+            assertFalse(more)
+            if (online) CatalogPage(emptyList(), listOf(first, second), false)
+            else CatalogPage(emptyList(), listOf(first), true, 7uL)
+        }
+        browser.search(null, "Track")
+        assertNotNull(browser.error)
+        assertEquals(listOf(first), browser.results!!.tracks)
+        online = true
+        browser.more()
+        assertNull(browser.error)
+        assertEquals(listOf(first, second), browser.results!!.tracks)
+    }
+
+    @Test
     fun onlyOneNextPageMayRunAndFailureLeavesItRetryable() {
         lateinit var pending: Continuation<CatalogPage>
         var requests = 0

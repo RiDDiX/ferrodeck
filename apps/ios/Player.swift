@@ -425,7 +425,8 @@ final class Player {
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
             MPMediaItemPropertyAlbumTitle: track.album,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            // The stored status is stale while the app is in the background.
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: (try? audio.core.status())?.positionSeconds ?? position,
             MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
         ]
         if duration > 0 { values[MPMediaItemPropertyPlaybackDuration] = duration }

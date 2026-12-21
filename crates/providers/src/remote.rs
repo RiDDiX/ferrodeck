@@ -1,7 +1,7 @@
 //! Remote control through individual user-initiated HTTP requests.
 use super::*;
 
-pub const REMOTE_PAGE: u32 = 50;
+const PAGE: u32 = 50;
 
 #[derive(Clone, Debug)]
 pub struct RemoteTrack {
@@ -97,16 +97,20 @@ impl Remote {
             })))
     }
 
-    pub fn tracks(&self, query: &str, offset: u32) -> Result<Vec<RemoteTrack>, String> {
+    /// One page of tracks, and whether another page follows.
+    pub fn tracks(&self, query: &str, page: u32) -> Result<(Vec<RemoteTrack>, bool), String> {
+        let offset = page.checked_mul(PAGE).ok_or(INVALID)?;
         let tracks = json(self.assistant(
             "music/tracks/library_items",
-            json!({"search":query.trim(), "limit":REMOTE_PAGE, "offset":offset}),
+            json!({"search":query.trim(), "limit":PAGE + 1, "offset":offset}),
         )?)?;
-        tracks
+        let items = tracks
             .as_array()
-            .filter(|items| items.len() <= REMOTE_PAGE as usize)
-            .ok_or(INVALID)?
+            .filter(|items| items.len() <= PAGE as usize + 1)
+            .ok_or(INVALID)?;
+        let rows = items
             .iter()
+            .take(PAGE as usize)
             .map(|item| {
                 if item.get("provider").is_some_and(|p| p != "library")
                     || item.get("media_type").is_some_and(|kind| kind != "track")
@@ -131,7 +135,8 @@ impl Remote {
                     artist,
                 })
             })
-            .collect()
+            .collect::<Result<_, String>>()?;
+        Ok((rows, items.len() > PAGE as usize))
     }
 
     fn zone(&self, id: &str) -> Result<Zone, String> {
@@ -293,7 +298,8 @@ mod tests {
         ]);
         let remote = Remote::connect("Music Assistant", &base, "sample").unwrap();
         assert!(remote.is_assistant());
-        let tracks = remote.tracks(" Nord ", REMOTE_PAGE).unwrap();
+        let (tracks, more) = remote.tracks(" Nord ", 1).unwrap();
+        assert!(!more);
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].title, "One");
         assert_eq!(tracks[0].artist, "Nord, Süd");
@@ -313,7 +319,7 @@ mod tests {
         assert_eq!(requests[0]["command"], "music/tracks/library_items");
         assert_eq!(
             requests[0]["args"],
-            json!({"search":"Nord","offset":50,"limit":50})
+            json!({"search":"Nord","offset":50,"limit":51})
         );
         for (i, option, id) in [(1, "play", 4294967297_u64), (4, "add", 2)] {
             assert_eq!(requests[i]["command"], "players/all");
@@ -327,6 +333,25 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn assistant_offers_a_next_page_only_when_more_tracks_exist() {
+        let page = |len: u32| {
+            let items: Vec<_> = (1..=len)
+                .map(|id| json!({"item_id":id,"name":"One"}))
+                .collect();
+            Value::from(items).to_string()
+        };
+        let (full, extra) = (page(PAGE), page(PAGE + 1));
+        let (base, worker) = mock(vec![(JSON, &full), (JSON, &extra)]);
+        let remote = Remote::connect("Music Assistant", &base, "sample").unwrap();
+        for more in [false, true] {
+            let (tracks, next) = remote.tracks("", 0).unwrap();
+            assert_eq!((tracks.len(), next), (PAGE as usize, more));
+        }
+        assert!(remote.tracks("", u32::MAX).is_err());
+        worker.join().unwrap();
     }
 
     #[test]

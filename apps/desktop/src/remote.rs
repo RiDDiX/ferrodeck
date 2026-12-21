@@ -1,6 +1,6 @@
 //! Independent zone controller. Playback and EQ stay local.
 use crate::{PlayerWindow, RemoteAction, RemotePanel, RemoteRow, ZoneView};
-use ferrodeck_providers::{REMOTE_PAGE, Remote, RemoteTrack, Roon, Transport, Zone};
+use ferrodeck_providers::{Remote, RemoteTrack, Roon, Transport, Zone};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -21,7 +21,7 @@ enum Request {
 
 enum Reply {
     Zones(Vec<Zone>),
-    Tracks(String, u32, Vec<RemoteTrack>),
+    Tracks(String, u32, Vec<RemoteTrack>, bool),
 }
 
 struct Controller {
@@ -65,9 +65,8 @@ impl Target {
                 let Self::Http(target) = self else {
                     return Err("No zones available.".into());
                 };
-                let offset = page.checked_mul(REMOTE_PAGE).ok_or("No results")?;
-                let rows = target.tracks(&query, offset)?;
-                return Ok(Reply::Tracks(query, page, rows));
+                let (rows, more) = target.tracks(&query, page)?;
+                return Ok(Reply::Tracks(query, page, rows, more));
             }
             Request::Play(zone, track, append) => {
                 let Self::Http(target) = self else {
@@ -211,13 +210,13 @@ pub fn bind(ui: &PlayerWindow) {
                             }
                             panel.set_status(e.into());
                         }
-                        Ok(Reply::Tracks(query, page, tracks)) => {
+                        Ok(Reply::Tracks(query, page, tracks, more)) => {
                             panel.set_status(
                                 if tracks.is_empty() { "No results" } else { "" }.into(),
                             );
                             panel.set_query(query.into());
                             panel.set_page(page as i32);
-                            panel.set_more(tracks.len() == REMOTE_PAGE as usize);
+                            panel.set_more(more);
                             let rows = tracks
                                 .into_iter()
                                 .map(|track| RemoteRow {

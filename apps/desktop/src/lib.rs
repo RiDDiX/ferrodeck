@@ -376,7 +376,10 @@ pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
         &ui,
         data.join("playlists.json"),
         cache,
-        move |i| catalog.lock().unwrap().get(i).cloned(),
+        move |i| {
+            let track = catalog.lock().unwrap().get(i).cloned();
+            track.map(media::tagged)
+        },
         move |name, tracks, index| {
             let _ = sender.send(Command::Playlist(name.into(), tracks.to_vec(), index));
         },

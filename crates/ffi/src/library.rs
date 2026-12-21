@@ -310,12 +310,7 @@ impl MusicLibrary {
             .browser()?
             .sources()
             .iter()
-            .flat_map(|source| {
-                source
-                    .tracks
-                    .values()
-                    .map(|t| music_track(&source.scope, t))
-            })
+            .flat_map(|source| source.known().map(|t| music_track(&source.scope, t)))
             .collect();
         catalog.extend(local.into_iter().filter(|track| track.provider.is_empty()));
         Ok(self
@@ -494,16 +489,13 @@ impl MusicLibrary {
         ))
     }
 
-    pub fn tracks(&self, query: String, offset: u32) -> Result<RemotePage> {
+    pub fn tracks(&self, query: String, page: u32) -> Result<RemotePage> {
         let session = self.remote.lock().map_err(|_| Unavailable)?;
         let Some(Device::Http(remote, _)) = session.as_ref() else {
             return Err(Unavailable);
         };
-        let tracks = remote.tracks(&query, offset)?;
-        Ok(RemotePage {
-            more: tracks.len() == providers::REMOTE_PAGE as usize,
-            tracks,
-        })
+        let (tracks, more) = remote.tracks(&query, page)?;
+        Ok(RemotePage { tracks, more })
     }
 
     pub fn play_track(&self, id: String, track: u64, append: bool) -> Result<()> {

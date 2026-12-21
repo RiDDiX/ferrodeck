@@ -304,7 +304,7 @@ private struct AssistantTracks: View {
     @State var zone: Zone
     @State private var draft = ""
     @State private var query = ""
-    @State private var offset: UInt32 = 0
+    @State private var number: UInt32 = 0
     @State private var page: RemotePage?
     @State private var queued: UInt64?
     @State private var notice = ""
@@ -338,15 +338,15 @@ private struct AssistantTracks: View {
                         }.buttonStyle(.bordered)
                     }
                 }
-                if offset > 0 || page.more {
+                if number > 0 || page.more {
                     HStack {
-                        Button("Previous page") { load(query, offset - 50) }.disabled(offset == 0)
-                        Button("Next page") { load(query, offset + 50) }.disabled(!page.more)
+                        Button("Previous page") { load(query, number - 1) }.disabled(number == 0)
+                        Button("Next page") { load(query, number + 1) }.disabled(!page.more)
                     }.buttonStyle(.bordered)
                 }
             }
         }
-        .id(offset)
+        .id(number)
         .disabled(busy)
         .overlay { if busy { ProgressView() } }
         .alert(notice, isPresented: Binding(get: { !notice.isEmpty }, set: { if !$0 { notice = "" } })) {
@@ -358,11 +358,11 @@ private struct AssistantTracks: View {
 
     private func search() { load(draft.trimmingCharacters(in: .whitespacesAndNewlines), 0) }
 
-    private func load(_ text: String, _ start: UInt32) {
+    private func load(_ text: String, _ next: UInt32) {
         perform {
-            page = try await Task.detached { try library.tracks(query: text, offset: start) }.value
+            page = try await Task.detached { try library.tracks(query: text, page: next) }.value
             query = text
-            offset = start
+            number = next
             queued = nil
         }
     }

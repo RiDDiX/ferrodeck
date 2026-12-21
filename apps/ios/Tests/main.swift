@@ -34,6 +34,10 @@ let batch = results.request!
 precondition(batch.continuation == 7 && results.tracks == [1])
 results.receive(batch, tracks: [2], hasMore: false)
 precondition(results.request == nil && results.tracks == [1, 2])
+results.search("")
+results.receive(results.request!, tracks: [1], hasMore: true, continuation: 8)
+results.fail(results.request!, message: "Offline")
+precondition(results.error == "Offline" && results.tracks == [1] && !results.hasMore)
 results.search("  Музыка \n")
 let search = results.request!
 precondition(search.query == "Музыка" && !search.more)

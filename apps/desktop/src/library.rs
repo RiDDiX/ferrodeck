@@ -3,7 +3,7 @@ use ferrodeck_cache::Cache;
 use ferrodeck_providers::{Session, browser::LibraryItem};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         mpsc::{self, Sender},
@@ -153,12 +153,13 @@ pub fn thumbnails(ui: &PlayerWindow, sessions: Vec<(String, Session)>, cache: Ca
     let weak = ui.as_weak();
     thread::spawn(move || {
         let mut resident = VecDeque::new();
+        let mut failed = HashSet::new();
         for () in rx {
             while active.strong_count() > 0 {
                 let Some((index, library, id)) = pending.lock().unwrap().pop_front() else {
                     break;
                 };
-                if resident.contains(&index) {
+                if resident.contains(&index) || failed.contains(&index) {
                     continue;
                 }
                 let Some((scope, session)) = sessions.get(library) else {
@@ -167,12 +168,14 @@ pub fn thumbnails(ui: &PlayerWindow, sessions: Vec<(String, Session)>, cache: Ca
                 let Ok(bytes) = cache.thumbnail(scope, &id, THUMB_SIZE, || {
                     session.thumbnail(&id, THUMB_SIZE)
                 }) else {
+                    failed.insert(index);
                     continue;
                 };
                 if active.strong_count() == 0 {
                     break;
                 }
                 let Some(thumb) = media::decode_art(&bytes, THUMB_SIZE) else {
+                    failed.insert(index);
                     continue;
                 };
                 let evicted = retain_thumbnail(&mut resident, index);

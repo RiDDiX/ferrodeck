@@ -3,6 +3,9 @@ use crate::{Cursor, Library, Session, Track, catalog::Page};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
+// Browsed tracks to keep for matching imported playlists.
+const RETAINED: usize = 10_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaLibrary {
     pub provider: String,
@@ -82,6 +85,10 @@ impl Source {
 
     pub fn track(&self, id: &str) -> Option<&Track> {
         self.tracks.get(id).or_else(|| self.queued.get(id))
+    }
+
+    pub fn known(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.values().chain(self.queued.values())
     }
 
     pub fn libraries(&self) -> impl Iterator<Item = MediaLibrary> + '_ {
@@ -177,6 +184,9 @@ impl Browser {
 
     // Move the playing list only when leaving it, so Load more can still extend it.
     fn clear_tracks(&mut self) {
+        if self.sources.iter().map(|s| s.tracks.len()).sum::<usize>() <= RETAINED {
+            return;
+        }
         for source in &mut self.sources {
             if self.playing_catalog {
                 source.queued = std::mem::take(&mut source.tracks);
@@ -509,18 +519,6 @@ impl Search {
         }
         Ok((hits, self.continuing()))
     }
-
-    pub fn fetch(&mut self) -> Result<Hits, String> {
-        let mut hits = vec![];
-        loop {
-            let (batch, more) = self.fetch_batch()?;
-            hits.extend(batch);
-            if !more {
-                self.items.sort_by_key(|item| item.library_index);
-                return Ok(hits);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -537,6 +535,20 @@ mod tests {
             more: bool,
         ) -> Result<Search, String> {
             self.catalog(selection, LibraryView::Tracks, "", query, more)
+        }
+    }
+
+    impl Search {
+        fn fetch(&mut self) -> Result<Hits, String> {
+            let mut hits = vec![];
+            loop {
+                let (batch, more) = self.fetch_batch()?;
+                hits.extend(batch);
+                if !more {
+                    self.items.sort_by_key(|item| item.library_index);
+                    return Ok(hits);
+                }
+            }
         }
     }
 
@@ -993,30 +1005,43 @@ mod tests {
     }
 
     #[test]
-    fn only_the_playing_catalog_survives_new_searches() {
+    fn browsed_tracks_stay_until_the_limit_and_the_playing_catalog_survives_it() {
         let (base, worker) = mock(vec![(JSON, OK), (JSON, FOLDERS)]);
         let mut browser = Browser::default();
         let source = Source::connect("Navidrome", navidrome(&base, "fixture").unwrap()).unwrap();
         let scope = source.scope.clone();
         browser.add(source);
-        for i in 0..100 {
-            let search = browser.request(None, &i.to_string(), false).unwrap();
-            let track = Track {
-                id: i.to_string(),
-                ..Track::default()
-            };
-            browser
-                .accept(search, &vec![(scope.clone(), track)])
-                .unwrap();
-            if i == 0 {
-                browser.set_catalog_queue(true);
-            }
+        let show = |browser: &mut Browser, ids: std::ops::Range<usize>| {
+            let search = browser.request(None, "", false).unwrap();
+            let hits = ids
+                .map(|id| {
+                    let id = id.to_string();
+                    (
+                        scope.clone(),
+                        Track {
+                            id,
+                            ..Track::default()
+                        },
+                    )
+                })
+                .collect();
+            browser.accept(search, &hits).unwrap();
+        };
+        show(&mut browser, 0..1);
+        browser.set_catalog_queue(true);
+        show(&mut browser, 1..RETAINED);
+        show(&mut browser, RETAINED..RETAINED + 1);
+        assert_eq!(browser.sources()[0].tracks.len(), RETAINED + 1);
+        for i in 1..4 {
+            let start = i * 2 * RETAINED;
+            show(&mut browser, start..start + RETAINED + 1);
             let source = &browser.sources()[0];
+            assert_eq!(source.tracks.len(), RETAINED + 1);
             assert!(source.track("0").is_some());
-            assert_eq!(source.tracks.len(), 1);
+            assert!(source.known().any(|t| t.id == "0"));
         }
         browser.reset();
-        assert!(browser.sources()[0].track("99").is_none());
+        assert!(browser.sources()[0].tracks.is_empty());
         assert!(browser.sources()[0].track("0").is_some());
         browser.set_catalog_queue(false);
         assert!(browser.sources()[0].track("0").is_none());

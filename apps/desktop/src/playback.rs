@@ -332,17 +332,20 @@ impl Playback {
         Some((lib, track))
     }
 
+    // A lost device or connection leaves the track unfinished.
+    fn completed(&self) -> bool {
+        self.player.completed() && !self.transfer.as_ref().is_some_and(Transfer::failed)
+    }
+
     fn save_position(&mut self, force: bool) {
+        let completed = self.completed();
         let Some(reading) = &mut self.reading else {
             return;
         };
         let Some(duration) = self.player.duration().filter(|d| *d > 0.) else {
             return;
         };
-        let pos = if self.player.finished()
-            && !self.player.device_failed()
-            && !self.transfer.as_ref().is_some_and(Transfer::failed)
-        {
+        let pos = if completed {
             duration
         } else {
             self.player.position().min(duration)
@@ -752,14 +755,17 @@ impl Playback {
                 }
             }
             Command::Playlist(name, tracks, start) => {
-                let catalog: Vec<_> =
-                    self.files
-                        .iter()
-                        .cloned()
-                        .chain(self.browser.sources().iter().flat_map(|source| {
-                            source.tracks.values().map(|t| entry(&source.scope, t))
-                        }))
-                        .collect();
+                let catalog: Vec<_> = self
+                    .files
+                    .iter()
+                    .cloned()
+                    .chain(
+                        self.browser
+                            .sources()
+                            .iter()
+                            .flat_map(|source| source.known().map(|t| entry(&source.scope, t))),
+                    )
+                    .collect();
                 let mut selected = 0;
                 let mut resolved = vec![];
                 let len = tracks.len();
@@ -887,11 +893,11 @@ impl Playback {
                 if let Some(index) = self.queue.current()
                     && !self.active[index].provider.is_empty()
                 {
-                    if self.player.finished() {
+                    if self.completed() {
                         self.play(index);
                         return;
                     }
-                    if self.player.output_rate().is_none() {
+                    if self.player.finished() || self.player.output_rate().is_none() {
                         if self.player.sample_rate() != 0 {
                             self.stream(index, Some(self.player.position()), false);
                         } else if self.transfer.is_none() {

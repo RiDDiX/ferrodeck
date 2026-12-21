@@ -22,6 +22,16 @@ pub fn file_entry(path: &Path) -> Entry {
     }
 }
 
+/// Read the tags now if the background scan has not reached this file yet.
+pub fn tagged(entry: Entry) -> Entry {
+    let path = Path::new(&entry.path);
+    if entry == file_entry(path) {
+        local(path)
+    } else {
+        entry
+    }
+}
+
 pub fn local(path: &Path) -> Entry {
     // The queue needs neither embedded artwork nor decoded audio.
     let tags = lofty::probe::Probe::open(path).and_then(|probe| {
@@ -250,6 +260,23 @@ mod tests {
         let empty = Metadata::server(&Track::default(), "").view("Server");
         assert!(empty.tags.is_empty());
         assert_eq!(empty.format, "Stream");
+    }
+
+    #[test]
+    fn unscanned_files_are_tagged_before_saving_and_known_titles_stay() {
+        // One second of 8 kHz mono PCM.
+        let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(b"\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0");
+        wav.resize(wav.len() + 8000, 128);
+        let path =
+            std::env::temp_dir().join(format!("ferrodeck-tagged-{}.wav", std::process::id()));
+        std::fs::write(&path, wav).unwrap();
+        let mut entry = file_entry(&path);
+        let saved = tagged(entry.clone());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((entry.duration, saved.duration), (None, Some(1)));
+        entry.title = "Imported".into();
+        assert_eq!(tagged(entry.clone()), entry);
     }
 
     #[test]

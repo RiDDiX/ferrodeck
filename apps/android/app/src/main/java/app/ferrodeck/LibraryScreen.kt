@@ -427,15 +427,15 @@ private fun AssistantTracks(
     var draft by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
     var page by remember { mutableStateOf<RemotePage?>(null) }
-    var offset by remember { mutableStateOf(0u) }
+    var number by remember { mutableStateOf(0u) }
     var queued by remember { mutableStateOf<ULong?>(null) }
     val scroll = rememberLazyListState()
     val focus = LocalFocusManager.current
-    fun load(text: String, start: UInt) = run {
+    fun load(text: String, next: UInt) = run {
         focus.clearFocus()
-        page = withContext(Dispatchers.IO) { lib.tracks(text, start) }
+        page = withContext(Dispatchers.IO) { lib.tracks(text, next) }
         query = text
-        offset = start
+        number = next
         queued = null
         scroll.scrollToItem(0)
     }
@@ -477,12 +477,12 @@ private fun AssistantTracks(
                 }
             )
         }
-        if (offset > 0u || page?.more == true) item {
+        if (number > 0u || page?.more == true) item {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton({ load(query, offset - 50u) }, enabled = !busy && offset > 0u) {
+                TextButton({ load(query, number - 1u) }, enabled = !busy && number > 0u) {
                     Text(stringResource(R.string.previous_page))
                 }
-                TextButton({ load(query, offset + 50u) }, enabled = !busy && page?.more == true) {
+                TextButton({ load(query, number + 1u) }, enabled = !busy && page?.more == true) {
                     Text(stringResource(R.string.next_page))
                 }
             }

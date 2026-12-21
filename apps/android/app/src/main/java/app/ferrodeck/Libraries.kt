@@ -112,7 +112,9 @@ internal class LibraryBrowser(
 
     fun more() {
         val previous = results ?: return
-        if (previous.hasMore && !loading) fetch(previous, true)
+        if (!previous.hasMore || loading) return
+        // A failed batch cannot be continued.
+        if (previous.continuation != null) open(previous) else fetch(previous, true)
     }
 
     private fun fetch(previous: LibraryResults, more: Boolean) = run {

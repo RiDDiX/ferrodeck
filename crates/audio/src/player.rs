@@ -483,7 +483,11 @@ impl Player {
                 return Ok(());
             }
         }
-        self.play_at(if self.finished() { 0. } else { self.offset })
+        self.play_at(if self.completed() {
+            0.
+        } else {
+            self.position()
+        })
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
@@ -557,6 +561,11 @@ impl Player {
         }
     }
 
+    /// Played to the end, not cut short by a lost device.
+    pub fn completed(&self) -> bool {
+        self.finished() && !self.device_failed()
+    }
+
     /// Linear stereo peaks since the last read.
     pub fn peaks(&self) -> Stereo {
         if let Some(p) = &self.output
@@ -619,6 +628,29 @@ mod tests {
         assert!(!stopped.finish(0));
         assert!(!stopped.finished.load(Relaxed));
         assert!(!stopped.failed.load(Relaxed));
+    }
+
+    #[test]
+    fn lost_device_keeps_the_position() {
+        let clock = Arc::new(Clock::default());
+        let player = Player {
+            output: Some(Playback {
+                worker: Some(thread::spawn(|| ())),
+                stream: Weak::new(),
+                clock: clock.clone(),
+                rate: 48000,
+            }),
+            offset: 60.,
+            duration: Some(90.),
+            ..Player::default()
+        };
+        clock.rendered.store(48000, Relaxed);
+        clock.failed.store(true, Relaxed);
+        assert!(player.finished() && !player.completed());
+        assert_eq!(player.position(), 61.);
+        clock.failed.store(false, Relaxed);
+        clock.finished.store(true, Relaxed);
+        assert!(player.completed());
     }
 
     #[test]

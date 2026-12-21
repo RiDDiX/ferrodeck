@@ -214,17 +214,22 @@ class PlayerService : Service() {
         stopSelf()
     }
 
-    internal fun choose(uris: List<Uri>) = command {
-        if (uris.isNotEmpty()) {
-            if (shelf.isInitialized()) library.setCatalogQueue(false)
+    // Mark the list before queueing. A search started while the worker is busy may drop its tracks.
+    internal fun choose(uris: List<Uri>) {
+        if (closed || uris.isEmpty()) return
+        val marked = runCatching { if (shelf.isInitialized()) library.setCatalogQueue(false) }
+        command {
+            marked.getOrThrow()
             chosen = uris.toSet()
             queue = uris.map { uri -> MusicTrack("", "", uri.toString(), "", "", "", null) }
             load(0)
         }
     }
-    internal fun chooseTracks(tracks: List<MusicTrack>, index: Int, fromCatalog: Boolean = false) = command {
-        if (index in tracks.indices) {
-            library.setCatalogQueue(fromCatalog)
+    internal fun chooseTracks(tracks: List<MusicTrack>, index: Int, fromCatalog: Boolean = false) {
+        if (closed || index !in tracks.indices) return
+        val marked = runCatching { library.setCatalogQueue(fromCatalog) }
+        command {
+            marked.getOrThrow()
             queue = tracks
             load(index)
         }

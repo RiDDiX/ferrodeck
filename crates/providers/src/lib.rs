@@ -17,7 +17,7 @@ mod tests;
 pub use bookshelf::{Book, Chapter, audiobookshelf};
 pub use ferrodeck_provider_core::{Service, Track};
 pub use plex::{PlexChallenge, begin_plex};
-pub use remote::{REMOTE_PAGE, Remote, RemoteTrack, Transport, Zone};
+pub use remote::{Remote, RemoteTrack, Transport, Zone};
 pub use roon::Roon;
 pub use services::SERVICES;
 pub use stream::{AudioStream, Transfer};

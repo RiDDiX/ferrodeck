@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.compose.LifecycleStartEffect
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.ceil
@@ -125,8 +126,12 @@ private fun Player(service: PlayerService) {
     }
     val open = { picker.launch(arrayOf("audio/*")) }
     val focused = LocalWindowInfo.current.isWindowFocused
-    SideEffect { service.refreshMs = if (!focused) 0 else if (deck) 100 else 200 }
-    DisposableEffect(service) { onDispose { service.refreshMs = 0 } }
+    val interval = if (!focused) 1000L else if (deck) 100L else 200L
+    // Without focus the player may still be visible in split screen.
+    LifecycleStartEffect(service, interval) {
+        service.refreshMs = interval
+        onStopOrDispose { service.refreshMs = 0 }
+    }
     BackHandler(enabled = deck || equalizer) { if (equalizer) equalizer = false else deck = false }
     MaterialTheme(colorScheme = colors) {
         Surface(color = colors.background, contentColor = colors.onBackground) {
