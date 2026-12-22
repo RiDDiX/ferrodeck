@@ -1,4 +1,4 @@
-fn luminance(rgb: [u8; 3]) -> f32 {
+pub fn luminance(rgb: [u8; 3]) -> f32 {
     let [r, g, b] = rgb.map(|c| {
         let x = c as f32 / 255.;
         if x <= 0.04045 {

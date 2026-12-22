@@ -42,7 +42,7 @@ FerroDeck follows your system language. English, German and Russian are availabl
 
 | Platform | Change the language |
 | --- | --- |
-| Windows, macOS and Linux | Open **Settings and help → Language**. Choose **System** to follow your device again. |
+| Windows, macOS and Linux | Open **Settings → Language**. Choose **System** to follow your device again. |
 | Android | Tap **EN**, **DE** or **RU** on the player toolbar. |
 | iOS and iPadOS | Open **Library → Language** to go to the app’s settings. Choose your preferred language there. |
 
@@ -50,17 +50,47 @@ FerroDeck follows your system language. English, German and Russian are availabl
 
 ### Desktop controls
 
+The sidebar leads to the player, queue, playlists, equalizer, sources, connected libraries and settings. In windows narrower than 760 px it becomes a row of icons at the top. Click the track in the bottom bar to return to the player.
+
 - **Ctrl+O** opens the file picker. Your selection replaces the queue. Supported formats include FLAC, MP3, MP2, PCM-WAV, AIFF, CAF, Ogg Vorbis, mono or stereo Opus and M4A with AAC or ALAC. Matroska audio (MKA) can contain FLAC, AAC, MP3, Vorbis or Opus. Search the queue by title or artist.
 - **Ctrl+Shift+O** opens a folder, including a mounted NAS share. FerroDeck scans subfolders in the background, skips symbolic links and starts a sorted queue when the scan completes. **Esc** cancels the scan. Choose a smaller folder if the scan exceeds 10,000 files, 4 MiB of paths or 64 directory levels.
 - **Space** pauses or resumes playback. Click the progress bar to seek. Click the clock to switch between elapsed and remaining time. Shuffle and repeat apply to the list.
 - **Ctrl+D** switches between Full and Deck. Each mode remembers its window size during the session. Long lines scroll during playback with a 1.5 s pause at each end. Pausing playback also stops scrolling. Hover to pause a line. You can turn scrolling off in **Settings**.
 - **Ctrl+E** opens the 10-band EQ. Choose a preset or drag the sliders. Double-click a slider to reset it to 0 dB. The preamp ranges from −24 to +12 dB. Press **Esc** to return to the player.
-- FerroDeck reopens with your last queue, position, volume, EQ, shuffle and repeat settings. Press play to continue. If a second copy is running, only the first one saves these.
+- **Settings** picks the language and the [theme](#themes) and turns artwork colors, scrolling titles and the spectrum on or off.
+- FerroDeck reopens with your last queue, position, volume, EQ, shuffle, repeat and appearance settings. Press play to continue. If a second copy is running, only the first one saves these.
 - Under **Sources**, [connect a service](docs/PROVIDERS.md). The bottom bar and EQ control this device. Remote controls for Volumio, Roon, MPD and [Music Assistant](docs/PROVIDERS.md#music-assistant) appear under their respective sources.
+
+### Themes
+
+The desktop app includes eight themes under **Settings**: Dark, Light, Black, Forest, Plum, Ember, Paper and Mist. The compact Deck display stays dark in all of them.
+
+To make your own, save four colors in a JSON file and choose **Import**:
+
+```json
+{
+  "name": "Night Shift",
+  "base": "#0b1020",
+  "panel": "#141b30",
+  "text": "#f2f5ff",
+  "accent": "#ffb454"
+}
+```
+
+`base` is the window background and `panel` the color of the sidebar and cards. FerroDeck derives all other shades. It rejects colors that would be hard to read, so choose a clearly dark or clearly light background. A theme with an existing name replaces the earlier one.
+
+Imported files are stored in the `themes` folder. Delete a file and restart FerroDeck to remove its theme.
+
+| System | Folder |
+| --- | --- |
+| Windows, installed | `%LOCALAPPDATA%\FerroDeck\themes` |
+| Windows, portable | `FerroDeck-Data\themes` |
+| macOS | `~/Library/Application Support/FerroDeck/themes` |
+| Linux | `~/.local/share/ferrodeck/themes` |
 
 ### Artwork and spectrum
 
-The player picks an accent from the current cover and falls back to teal when no suitable color is available. Choose **Use fixed colors** in desktop Settings, the Android toolbar or the iOS queue menu to keep teal. **Show spectrum** enables a 24-band audio spectrum on the player. On desktop, use the bar icon beside the track details. Analysis is off by default and requires active playback in a visible player. Remote controls do not receive audio samples.
+The player picks an accent from the current cover and falls back to the theme color when no suitable color is available. To always use the theme color, turn off **Use artwork colors** in the desktop settings or choose **Use fixed colors** in the Android toolbar or the iOS queue menu. **Show spectrum** enables a 24-band audio spectrum on the player. On desktop, use the bar icon beside the track details. Analysis is off by default and requires active playback in a visible player. Remote controls do not receive audio samples.
 
 ### Server libraries
 
@@ -74,7 +104,7 @@ For a compatible server without its own entry, try **OpenSubsonic**. Open **Albu
 
 Search the current library or choose **All libraries** to search across connected servers. Choose **Tracks** (the default), **Artists** or **Albums** in the search menu, enter a name and press **Enter** or **Search**. Open an artist to see their albums or an album to see its tracks. **Back** returns to the search results. Results appear as each server responds. **Load more** continues the submitted search.
 
-- **Desktop** opens **Libraries** after sign-in. In a narrow window, open **List → Libraries**. To return from a local queue, choose **Show libraries** under the connected source.
+- **Desktop** lists libraries in the sidebar after sign-in. In a narrow window, choose the **Libraries** icon at the top. **Queue** returns to the playing queue.
 - **Android** lists libraries by service in the **Libraries** tab.
 - **iOS and iPadOS** list libraries under **Library → Sources**.
 
@@ -82,7 +112,7 @@ Search the current library or choose **All libraries** to search across connecte
 
 ### Personal playlists
 
-Select the star beside a track in the library, queue or player. On desktop you can also right-click a track. Choose an existing playlist or **New playlist** to create one with the song already in it. The playing track stays put. A filled star means the song belongs to a local list. **Add again** allows a duplicate, and **Undo** reverses the last addition while the picker is open.
+Select the star beside a track in the library, queue or player. On desktop it appears when you point at a row, and you can also right-click a track. Choose an existing playlist or **New playlist** to create one with the song already in it. The playing track stays put. A filled star means the song belongs to a local list. **Add again** allows a duplicate, and **Undo** reverses the last addition while the picker is open.
 
 For a playlist on the original server, choose **Server playlists** and confirm **Save to server**. This sends a change to that server. Local Undo applies only to local playlists. [Supported servers and permissions](docs/PROVIDERS.md#server-playlists) vary.
 
@@ -169,7 +199,7 @@ The title bar reports the actual content size in logical pixels and the scale. R
 
 - **F1** shows the EQ curve. “Flat” displays the zero line. “Contour” and “Presence” show the ten-band frequency response without the preamp, using 96 logarithmically spaced points from 20 Hz to 20 kHz. The curve follows the output device’s sample rate. The automated check uses “Contour” at 48 kHz.
 - **F2** shows five bands per group. The arrow switches groups. Below 640 logical pixels, the curve is hidden.
-- **F3 through F5** show the three Deck sizes. Click the sun or moon and check that the display stays dark. The two rows of segments in L and M remain unlit without an audio signal.
+- **F3 through F5** show the three Deck sizes. Choose the **Light** theme under **Settings** and check that the display stays dark. The two rows of segments in L and M remain unlit without an audio signal.
 - When the queue is empty, Play opens the file picker. The rightmost window button switches between Full and Deck. The settings button in Full shows keyboard shortcuts and the Slint version.
 
 **Automated check.** On each desktop runner, CI opens the window at both scales, switches views with F1 through F5 and checks window dimensions, the play icon and the EQ curve. Each runner stores its PNGs in the `rendering-<Runner>` artifact. Local runs in a graphical session write images to `target/rendering/`.
@@ -195,4 +225,4 @@ For an ad hoc IPA on registered devices, set all three Actions secrets in the re
 
 ## License
 
-FerroDeck is licensed under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option. The embedded B612 Mono fonts use the [SIL Open Font License 1.1](apps/desktop/fonts/OFL.txt).
+FerroDeck is licensed under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option. The embedded B612 Mono fonts use the [SIL Open Font License 1.1](apps/desktop/fonts/OFL.txt). The Opus decoder (libopus) uses the [BSD 3-Clause License](apps/desktop/fonts/OPUS.txt). Every package contains both texts.

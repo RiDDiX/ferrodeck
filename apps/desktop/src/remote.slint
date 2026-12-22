@@ -81,7 +81,7 @@ export component RemoteView inherits VerticalLayout {
                 label: I18n.tr("Previous zone"); icon: "M16 4 L8 12 L16 20";
                 clicked => { root.index = mod(root.index + RemotePanel.zones.length - 1, RemotePanel.zones.length); }
             }
-            Marquee { active: root.active && root.zone.playing; text: root.zone.name; color: Theme.accent; background: Theme.panel; font-weight: 600; }
+            Marquee { active: root.active && root.zone.playing; text: root.zone.name; color: Theme.accent; font-weight: 600; }
             if RemotePanel.zones.length > 1 : Action {
                 label: I18n.tr("Next zone"); icon: "M8 4 L16 12 L8 20";
                 clicked => { root.index = mod(root.index + 1, RemotePanel.zones.length); }
@@ -131,7 +131,7 @@ export component RemoteView inherits VerticalLayout {
                 }
             }
         }
-        if !root.browsing : Marquee { height: 22px; text: root.zone.track; active: root.active && root.zone.playing; color: Theme.text; background: Theme.panel; }
+        if !root.browsing : Marquee { height: 22px; text: root.zone.track; active: root.active && root.zone.playing; color: Theme.text; }
         if !root.browsing : HorizontalLayout {
             height: 32px; alignment: center; spacing: 10px;
             Action {
@@ -167,11 +167,11 @@ export component RemoteView inherits VerticalLayout {
     if RemotePanel.name != "" : HorizontalLayout {
         spacing: 4px;
         if RemotePanel.name == root.service && !RemotePanel.busy && !root.browsing : Button {
-            label: I18n.tr("Refresh"); selected: true; compact: true;
+            label: I18n.tr("Refresh"); outline: true; compact: true;
             clicked => { RemotePanel.send("", RemoteAction.refresh); }
         }
         if root.assistant && RemotePanel.name == root.service && !RemotePanel.busy && RemotePanel.zones.length > 0 : Button {
-            label: root.browsing ? I18n.tr("Back") : I18n.tr("Tracks"); selected: true; compact: true;
+            label: root.browsing ? I18n.tr("Back") : I18n.tr("Tracks"); outline: true; compact: true;
             clicked => {
                 root.browsing = !root.browsing;
                 if root.browsing { RemotePanel.search(RemotePanel.query, RemotePanel.page); }
@@ -179,7 +179,7 @@ export component RemoteView inherits VerticalLayout {
         }
         Button {
             label: RemotePanel.busy ? I18n.tr("Cancel") : RemotePanel.name == root.service ? I18n.tr("Disconnect") : I18n.arg("Disconnect %1", RemotePanel.name);
-            selected: true; compact: true;
+            outline: true; compact: true;
             clicked => { root.server = ""; root.index = 0; root.browsing = false; RemotePanel.disconnect(); }
         }
     }

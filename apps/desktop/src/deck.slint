@@ -1,4 +1,4 @@
-import { LightEdge, Theme, Mono, Artwork } from "controls.slint";
+import { Theme, Artwork } from "controls.slint";
 import { Marquee } from "marquee.slint";
 
 export component DeckDisplay inherits Rectangle {
@@ -15,11 +15,8 @@ export component DeckDisplay inherits Rectangle {
     private property <bool> small: self.width < 344px || self.height < 52px;
     private property <length> cover: large ? 52px : small ? 28px : 36px;
     private property <length> clock: max(digits.preferred-width, large ? 120px : small ? 60px : 88px);
-    background: @linear-gradient(180deg, #112026ee, #06090aef);
-    LightEdge { inset: 8px; }
+    background: Theme.display;
     border-radius: 8px;
-    border-color: Theme.line;
-    border-width: Theme.hair(1px);
     Artwork { x: 8px; width: root.cover; height: root.cover; cover: root.art; }
     VerticalLayout {
         x: root.cover + 20px;
@@ -45,7 +42,8 @@ export component DeckDisplay inherits Rectangle {
     Rectangle {
         x: parent.width - self.width - 8px;
         width: root.clock; height: root.cover;
-        digits := Mono {
+        digits := Text {
+            font-family: "B612 Mono"; vertical-alignment: center;
             y: 0px;
             height: root.small ? parent.height : root.large ? 32px : 24px;
             text: root.time;
@@ -64,7 +62,7 @@ export component DeckDisplay inherits Rectangle {
                 y: row * (self.height + 2px);
                 for i in (root.large ? 20 : 14) : Rectangle {
                     x: parent.width - (root.large ? 20 : 14) * 6px + i * 6px;
-                    width: 4px;
+                    width: 4px; border-radius: 1px;
                     background: (row == 0 ? root.left : root.right) * (root.large ? 20 : 14) > i
                         ? (i >= (root.large ? 18 : 12) ? #f0b94f : Theme.dark-accent) : Theme.segment;
                 }

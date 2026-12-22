@@ -3,13 +3,9 @@ use std::{io::Cursor, path::Path};
 use ferrodeck_playlists::Track as Entry;
 use ferrodeck_providers::Track;
 use image::{ImageReader, Limits, RgbaImage};
-use lofty::{
-    file::{AudioFile, FileType, TaggedFileExt},
-    tag::Accessor,
-};
 use slint::{Color, Image, SharedPixelBuffer};
 
-use crate::NowPlaying;
+use crate::{NowPlaying, tags};
 
 pub fn file_entry(path: &Path) -> Entry {
     Entry {
@@ -34,24 +30,14 @@ pub fn tagged(entry: Entry) -> Entry {
 
 pub fn local(path: &Path) -> Entry {
     // The queue needs neither embedded artwork nor decoded audio.
-    let tags = lofty::probe::Probe::open(path).and_then(|probe| {
-        probe
-            .options(lofty::config::ParseOptions::new().read_cover_art(false))
-            .read()
-    });
     let mut entry = file_entry(path);
-    if let Ok(file) = tags {
-        entry.duration = u32::try_from(file.properties().duration().as_secs())
-            .ok()
-            .filter(|&n| n > 0);
-        let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) else {
-            return entry;
-        };
-        if let Some(title) = tag.title().filter(|s| !s.trim().is_empty()) {
-            entry.title = title.into_owned();
+    if let Some(tags) = tags::read(path, false) {
+        entry.duration = tags.seconds.map(|s| s as u32).filter(|&n| n > 0);
+        if let Some(title) = tags.title.filter(|s| !s.trim().is_empty()) {
+            entry.title = title;
         }
-        entry.artist = tag.artist().unwrap_or_default().into_owned();
-        entry.album = tag.album().unwrap_or_default().into_owned();
+        entry.artist = tags.artist.unwrap_or_default();
+        entry.album = tags.album.unwrap_or_default();
     }
     entry
 }
@@ -73,6 +59,19 @@ impl NowPlaying {
     pub fn set_artwork(&mut self, image: RgbaImage) {
         [self.tint, self.light_accent, self.dark_accent] = palette(&image);
         self.cover = artwork(image);
+    }
+
+    /// Tracks of one album share the picture until their own arrives.
+    pub fn keep_cover(&mut self, last: &Self) {
+        if self.cover.size().width == 0
+            && !self.album.is_empty()
+            && (&self.album, &self.artist) == (&last.album, &last.artist)
+        {
+            self.cover = last.cover.clone();
+            self.tint = last.tint;
+            self.light_accent = last.light_accent;
+            self.dark_accent = last.dark_accent;
+        }
     }
 }
 
@@ -113,7 +112,7 @@ pub struct Metadata {
     art: Option<RgbaImage>,
 }
 
-fn tags(number: Option<u32>, year: Option<String>, genre: Option<String>) -> String {
+fn details(number: Option<u32>, year: Option<String>, genre: Option<String>) -> String {
     [number.map(|t| format!("#{t}")), year, genre]
         .into_iter()
         .flatten()
@@ -141,7 +140,7 @@ impl Metadata {
             title: track.title.clone(),
             artist: track.artist.clone(),
             album: track.album.clone(),
-            tags: tags(
+            tags: details(
                 track.number,
                 track.year.map(|y| y.to_string()),
                 track.genre.clone(),
@@ -169,46 +168,19 @@ impl Metadata {
     }
 
     pub fn read(path: &Path) -> Self {
-        let mut info = Self {
-            title: stem(path),
-            ..Self::default()
-        };
-        let Some(file) = std::fs::File::open(path)
-            .ok()
-            .and_then(|mut f| lofty::read_from(&mut f).ok())
-        else {
-            return info;
-        };
-        let props = file.properties();
-        info.codec = match file.file_type() {
-            FileType::Mpeg => "MP3".into(),
-            FileType::Mp4 => "M4A".into(),
-            other => format!("{other:?}").to_uppercase(),
-        };
-        info.bit_depth = props.bit_depth().map(u32::from);
-        info.sample_rate = props.sample_rate();
-        info.bitrate_kbps = props.audio_bitrate();
-        if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
-            if let Some(s) = tag.title().filter(|s| !s.trim().is_empty()) {
-                info.title = s.into_owned();
-            }
-            if let Some(s) = tag.artist() {
-                info.artist = s.into_owned();
-            }
-            if let Some(s) = tag.album() {
-                info.album = s.into_owned();
-            }
-            info.tags = tags(
-                tag.track(),
-                tag.date().map(|t| t.year.to_string()),
-                tag.genre().map(|s| s.into_owned()),
-            );
-            info.art = tag
-                .pictures()
-                .first()
-                .and_then(|p| decode_art(p.data(), 640));
+        let tags = tags::read(path, true).unwrap_or_default();
+        let title = tags.title.filter(|s| !s.trim().is_empty());
+        Self {
+            title: title.unwrap_or_else(|| stem(path)),
+            artist: tags.artist.unwrap_or_default(),
+            album: tags.album.unwrap_or_default(),
+            tags: details(tags.number, tags.year, tags.genre),
+            codec: tags.codec,
+            bit_depth: tags.bit_depth,
+            sample_rate: tags.sample_rate,
+            bitrate_kbps: tags.bitrate_kbps,
+            art: tags.picture.and_then(|data| decode_art(&data, 640)),
         }
-        info
     }
 
     pub fn view(self, source: &str) -> NowPlaying {
@@ -238,7 +210,33 @@ impl Metadata {
     }
 }
 
-pub fn artwork(img: RgbaImage) -> Image {
+/// The software renderer cannot clip to rounded corners, so the picture carries them.
+fn round_corners(img: &mut RgbaImage) {
+    let (w, h) = img.dimensions();
+    let radius = w.min(h) as f32 * 0.04;
+    let n = radius.ceil() as u32;
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = (radius - x as f32 - 0.5, radius - y as f32 - 0.5);
+            let cover = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
+            if dx <= 0. || dy <= 0. || cover == 1. {
+                continue;
+            }
+            for (x, y) in [
+                (x, y),
+                (w - 1 - x, y),
+                (x, h - 1 - y),
+                (w - 1 - x, h - 1 - y),
+            ] {
+                let alpha = &mut img.get_pixel_mut(x, y).0[3];
+                *alpha = (f32::from(*alpha) * cover) as u8;
+            }
+        }
+    }
+}
+
+pub fn artwork(mut img: RgbaImage) -> Image {
+    round_corners(&mut img);
     Image::from_rgba8(SharedPixelBuffer::clone_from_slice(
         img.as_raw(),
         img.width(),
@@ -256,6 +254,18 @@ mod tests {
         assert_eq!(palette(&pixels), [Color::default(); 3]);
         pixels.put_pixel(2, 2, image::Rgba([80, 120, 240, 255]));
         assert_eq!(palette(&pixels)[0], Color::from_rgb_u8(80, 120, 240));
+    }
+
+    #[test]
+    fn only_the_corners_of_a_cover_become_transparent() {
+        for (w, h) in [(1, 1), (3, 200), (200, 200)] {
+            let mut img = RgbaImage::from_pixel(w, h, image::Rgba([9, 9, 9, 255]));
+            round_corners(&mut img);
+            assert_eq!(img.get_pixel(w / 2, h / 2).0[3], 255);
+            let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
+            let alpha = corners.map(|(x, y)| img.get_pixel(x, y).0[3]);
+            assert!(alpha.iter().all(|a| *a == alpha[0] && (w < 200 || *a < 20)));
+        }
     }
 
     #[test]
@@ -299,5 +309,27 @@ mod tests {
     fn malformed_art_and_missing_tags_do_not_lose_title() {
         assert!(decode_art(b"not an image", 640).is_none());
         assert_eq!(Metadata::read(Path::new("Track 01.flac")).title, "Track 01");
+    }
+
+    #[test]
+    fn a_cover_stays_only_within_the_same_album() {
+        let named = |artist: &str, album: &str| NowPlaying {
+            artist: artist.into(),
+            album: album.into(),
+            ..Default::default()
+        };
+        let mut last = named("Artist", "Album");
+        last.set_artwork(RgbaImage::new(4, 4));
+        for (mut next, width) in [
+            (named("Artist", "Album"), 4),
+            (named("Other", "Album"), 0),
+            (named("Artist", "Next"), 0),
+        ] {
+            next.keep_cover(&last);
+            assert_eq!(next.cover.size().width, width);
+        }
+        let mut unnamed = named("", "");
+        unnamed.keep_cover(&unnamed.clone());
+        assert_eq!(unnamed.cover.size().width, 0);
     }
 }

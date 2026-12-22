@@ -1,12 +1,13 @@
 import { I18n } from "i18n.slint";
 import { ListView, LineEdit, ComboBox } from "std-widgets.slint";
-import { LightEdge, Theme, Action, Button, Artwork, Icon, Mono } from "controls.slint";
+import { Theme, Action, Button, Artwork, Icon, Small, Title, Bars } from "controls.slint";
 import { Marquee } from "marquee.slint";
 import { CollectionState } from "collections.slint";
 
 export struct ResultRow {
     original: int,
-    caption: string,
+    title: string,
+    detail: string,
 }
 
 export enum LibraryTab { none, artists, albums, tracks }
@@ -49,6 +50,42 @@ export struct NowPlaying {
     dark-accent: color,
 }
 
+export component LibraryList inherits ListView {
+    in property <[ResultRow]> names;
+    in property <int> selected: -1;
+    in property <bool> active;
+    callback choose(int);
+    for name[i] in root.names : Rectangle {
+        height: name.detail == "" ? 40px : 48px; border-radius: 8px;
+        private property <bool> current: root.selected == i;
+        background: current ? Theme.active : library-touch.has-hover ? Theme.hover : transparent;
+        border-width: keys.has-focus ? 2px : 0px; border-color: Theme.accent;
+        accessible-role: button;
+        accessible-label: library-caption.text + "  ·  " + name.detail;
+        accessible-action-default => { root.choose(i); }
+        library-touch := TouchArea { clicked => { root.choose(i); } mouse-cursor: pointer; }
+        VerticalLayout {
+            x: 12px; width: parent.width - 24px; alignment: center;
+            library-caption := Marquee {
+                height: 20px; text: i == 0 ? I18n.tr("All libraries") : name.title;
+                color: current ? Theme.accent : Theme.text;
+                active: root.active && (library-touch.has-hover || keys.has-focus);
+            }
+            if name.detail != "" : Text {
+                height: 16px; text: name.detail; font-size: 12px; color: Theme.dim;
+                vertical-alignment: center; overflow: elide;
+            }
+        }
+        keys := FocusScope {
+            width: 0px;
+            key-pressed(ev) => {
+                if ev.text == Key.Return || ev.text == Key.Space { root.choose(i); return accept; }
+                return reject;
+            }
+        }
+    }
+}
+
 component PlaylistStar inherits Action {
     in property <int> row-index: -1;
     in property <string> caption;
@@ -73,19 +110,20 @@ export component Library inherits Rectangle {
     in property <bool> active;
     in property <string> source;
     pure callback filter([ResultRow], string) -> [ResultRow];
-    in property <[string]> library-names;
+    in property <[ResultRow]> library-names;
     in property <int> library-index: -1;
     in property <bool> searching;
     in property <bool> has-more;
+    // The window lists the libraries beside its navigation.
+    in property <bool> sidebar;
     in property <string> search-term;
     private property <bool> remote: show-list && library-index >= 0;
     private property <bool> music: remote && LibraryPanel.tab != LibraryTab.none;
     private property <bool> tabs: music && library-index > 0;
     private property <bool> groups: music && LibraryPanel.tab != LibraryTab.tracks;
     private property <int> count: groups ? LibraryPanel.rows.length : rows.length;
-    private property <bool> wide: self.width >= 660px;
+    private property <bool> wide: self.width >= 640px;
     private property <bool> choosing;
-    private property <length> sidebar: wide && remote ? min(300px, self.width * 0.34) : 0px;
     private property <string> query;
     private property <[ResultRow]> rows: filter(titles, show-list && !remote ? query : "");
     init => { if remote { query = search-term; } }
@@ -101,81 +139,80 @@ export component Library inherits Rectangle {
     callback open;
     callback open-folder;
     callback sources;
-    private property <bool> split: !root.show-list && self.width >= 684px && self.titles.length > 0;
+    private property <bool> split: !root.show-list && self.width >= 684px && self.titles.length > 0 && (library-index < 0 || current >= 0);
     private property <bool> list: split || remote || (show-list && self.titles.length > 0);
-    private property <length> panel: split ? clamp(self.width * 0.43, 320px, 480px) : self.width - (sidebar > 0px ? sidebar + 12px : 0px);
+    private property <length> panel: split ? clamp(self.width * 0.45, 320px, 480px) : self.width;
     if root.split || !root.list : details := Rectangle {
         x: 0px;
         width: parent.width - (root.split ? root.panel + 24px : 0px);
-        background: Theme.glass;
-        border-radius: 8px;
-        LightEdge { inset: 8px; }
         private property <bool> empty: root.track.title == "";
         private property <bool> alternate: root.split && title.enabled && artist.enabled && tags.enabled;
         private property <bool> reading-tags;
         changed alternate => { reading-tags = false; }
-        private property <length> side: min(self.width - 24px, 420px, max(104px, self.height - (empty ? 156px : 146px) - (root.chapters.length > 0 ? 40px : 0px)));
+        private property <length> side: min(self.width, 460px, max(104px, self.height - (empty ? 130px : 128px) - (root.chapters.length > 0 ? 42px : 0px)));
         VerticalLayout {
-            width: root.split ? min(details.width, max(320px, details.side)) : details.width - 24px;
+            width: details.empty ? parent.width : min(details.width, max(300px, details.side));
             x: (details.width - self.width) / 2;
             alignment: center; spacing: 4px;
-            HorizontalLayout {
+            if !details.empty : HorizontalLayout {
                 alignment: center; height: details.side;
                 Artwork {
                     width: self.height; cover: root.track.cover;
                     if root.visualizing : Rectangle {
                         x: 0px; y: parent.height - self.height;
                         height: clamp(parent.height * 0.22, 32px, 72px);
+                        border-bottom-left-radius: parent.width * 0.04;
+                        border-bottom-right-radius: self.border-bottom-left-radius;
                         background: @linear-gradient(180deg, #06090a00, #06090aef);
                         for level[i] in root.spectrum : Rectangle {
-                            private property <length> cell: (parent.width - 16px) / root.spectrum.length;
-                            x: 8px + i * cell;
-                            width: cell * 0.72;
-                            height: max(1px, (parent.height - 8px) * level);
-                            y: parent.height - 5px - self.height;
+                            private property <length> cell: (parent.width - 32px) / root.spectrum.length;
+                            x: 16px + i * cell;
+                            width: cell * 0.6; border-radius: self.width / 2;
+                            height: max(self.width, (parent.height - 16px) * level);
+                            y: parent.height - 8px - self.height;
                             background: Theme.dark-accent;
                         }
                     }
                 }
             }
-            Rectangle { height: 6px; }
-            if details.empty : Text {
-                text: root.titles.length > 0 ? I18n.tr("Select a track") : I18n.tr("Your music");
-                color: Theme.text; font-size: 22px; font-weight: 600;
-                horizontal-alignment: center; height: 32px;
-            }
-            if details.empty : Text {
-                text: root.titles.length > 0 ? root.source : I18n.tr("Play music from this device or a server");
-                color: Theme.dim; font-size: 13px;
-                horizontal-alignment: center; height: 22px;
-            }
+            if !details.empty : Rectangle { height: 8px; }
             if details.empty : HorizontalLayout {
-                alignment: center; spacing: 8px; height: 36px;
-                Button { label: I18n.tr("Open files"); primary: true; clicked => { root.open(); } }
-                if details.width >= 420px : Button { label: I18n.tr("Open folder"); selected: true; clicked => { root.open-folder(); } }
-                if details.width < 420px : Action {
-                    label: I18n.tr("Open folder"); icon: "M3 19 H21 V7 H11 L9 4 H3 Z M12 10 V16 M9 13 H15";
-                    clicked => { root.open-folder(); }
-                }
-                Button { label: I18n.tr("Sources"); selected: true; clicked => { root.sources(); } }
+                alignment: center; height: 72px;
+                Bars { width: 60px; height: 60px; }
+            }
+            if details.empty : Title {
+                text: root.titles.length > 0 && root.library-index < 0 ? I18n.tr("Select a track") : I18n.tr("Your music");
+                horizontal-alignment: center; height: 36px;
+            }
+            if details.empty : Text {
+                text: root.titles.length > 0 && root.library-index < 0 ? root.source : I18n.tr("Play music from this device or a server");
+                color: Theme.dim; font-size: 14px;
+                horizontal-alignment: center; height: 24px;
+            }
+            if details.empty : Rectangle { height: 8px; }
+            if details.empty : HorizontalLayout {
+                alignment: center; spacing: 8px; height: 32px;
+                Button { label: I18n.tr("Open files"); primary: true; compact: details.width < 420px; clicked => { root.open(); } }
+                Button { label: I18n.tr("Open folder"); outline: true; compact: details.width < 420px; clicked => { root.open-folder(); } }
+                Button { label: I18n.tr("Sources"); outline: true; compact: details.width < 420px; clicked => { root.sources(); } }
             }
             title := Marquee {
                 visible: !details.empty;
                 height: self.visible ? 30px : 0px; text: root.track.title; active: root.active;
-                font-size: 22px; font-weight: 600; color: Theme.text; background: Theme.panel;
+                font-size: 22px; font-weight: 600; color: Theme.text;
                 changed text => { details.reading-tags = false; }
             }
             artist := Marquee {
                 visible: !details.empty;
                 height: self.visible ? 21px : 0px; text: root.track.artist + (root.track.artist != "" && root.track.album != "" ? "  ·  " : "") + root.track.album;
-                active: root.active; color: Theme.dim; background: Theme.panel;
+                active: root.active; color: Theme.dim;
                 paused: details.alternate && details.reading-tags;
                 completed => { if details.alternate { details.reading-tags = true; } }
             }
             tags := Marquee {
                 visible: !details.empty && root.track.tags != "";
                 height: self.visible ? 18px : 0px; text: root.track.tags; active: root.active;
-                font-size: 12px; color: Theme.dim; background: Theme.panel;
+                font-size: 12px; color: Theme.dim;
                 paused: details.alternate && !details.reading-tags;
                 completed => { details.reading-tags = false; }
             }
@@ -187,9 +224,9 @@ export component Library inherits Rectangle {
             }
             if !details.empty : HorizontalLayout {
                 height: 32px; spacing: 4px;
-                Mono {
-                    text: root.split ? root.track.format : I18n.tr(root.track.source) + "\n" + root.track.format;
-                    color: Theme.accent; horizontal-alignment: left;
+                Small {
+                    text: I18n.tr(root.track.source) + "  " + root.track.format;
+                    horizontal-alignment: left;
                     wrap: word-wrap; horizontal-stretch: 1;
                 }
                 PlaylistStar { caption: root.track.title; }
@@ -202,86 +239,56 @@ export component Library inherits Rectangle {
             }
         }
     }
-    if root.remote && (root.wide || root.choosing) : Rectangle {
-        width: root.wide ? root.sidebar : parent.width;
-        x: 0px; background: Theme.glass; border-radius: 8px;
-        LightEdge { inset: 8px; }
-        Text {
-            x: 14px; y: 0px; height: 48px; vertical-alignment: center;
-            text: I18n.tr("Libraries"); color: Theme.text; font-size: 16px; font-weight: 600;
-        }
+    if root.remote && root.choosing : Rectangle {
+        Title { x: 0px; y: 0px; height: 40px; text: I18n.tr("Libraries"); }
         Action {
-            x: parent.width - 44px; y: 8px; label: I18n.tr("Refresh");
+            x: parent.width - 32px; y: 4px; label: I18n.tr("Refresh");
             icon: "M20 5 V11 H14 M20 11 A8 8 0 1 0 19 16";
             clicked => { if !root.searching { LibraryPanel.refresh-libraries(root.query, LibraryPanel.search-tab); } }
         }
-        ListView {
+        LibraryList {
             y: 48px; height: parent.height - self.y;
-            for name[i] in root.library-names : Rectangle {
-                height: 46px;
-                private property <bool> selected: root.library-index == i;
-                background: selected || library-touch.has-hover ? Theme.hover : transparent;
-                border-width: keys.has-focus ? 2px : 0px; border-color: Theme.accent;
-                accessible-role: button;
-                accessible-label: library-caption.text;
-                accessible-action-default => { choose(); }
-                function choose() {
-                    root.choosing = false;
-                    LibraryPanel.search(i, root.query, LibraryPanel.search-tab);
-                }
-                if selected : Rectangle { x: 0px; width: 3px; background: Theme.accent; }
-                library-caption := Marquee {
-                    x: 14px; width: parent.width - 26px;
-                    text: i == 0 ? I18n.tr("All libraries") : name;
-                    color: parent.selected ? Theme.accent : Theme.text;
-                    active: root.active && (parent.selected || library-touch.has-hover || keys.has-focus);
-                    background: parent.selected || library-touch.has-hover ? Theme.hover : Theme.panel;
-                }
-                library-touch := TouchArea { clicked => { parent.choose(); } mouse-cursor: pointer; }
-                keys := FocusScope {
-                    width: 0px;
-                    key-pressed(ev) => {
-                        if ev.text == Key.Return || ev.text == Key.Space { parent.choose(); return accept; }
-                        return reject;
-                    }
-                }
+            names: root.library-names; selected: root.library-index; active: root.active;
+            choose(i) => {
+                root.choosing = false;
+                LibraryPanel.search(i, root.query, LibraryPanel.search-tab);
             }
         }
     }
-    if root.list && !(root.remote && !root.wide && root.choosing) : Rectangle {
+    if root.list && !(root.remote && root.choosing) : Rectangle {
+        private property <length> pad: root.split ? 12px : 0px;
+        private property <bool> inline: root.panel >= 700px;
+        private property <length> tools: root.remote && !inline ? 40px : 0px;
         x: parent.width - self.width; width: root.panel;
-        background: Theme.glass; border-radius: 8px;
-        LightEdge { inset: 8px; }
+        background: root.split ? Theme.panel : transparent; border-radius: 12px;
         HorizontalLayout {
-            y: 0px; height: 48px; padding-left: 16px; padding-right: 16px; spacing: 8px;
-            if root.remote && !root.wide : Button {
-                y: 8px; label: I18n.tr("Libraries"); selected: true;
+            y: parent.pad / 3; height: 40px; padding-left: root.split ? 16px : 0px; padding-right: self.padding-left; spacing: 8px;
+            if root.remote && !root.sidebar : Action {
+                y: 4px; label: I18n.tr("Libraries"); icon: "M4 6 H20 M4 12 H20 M4 18 H20";
                 clicked => { root.choosing = true; }
             }
             if root.music && LibraryPanel.parent-title != "" : Action {
-                y: 8px; label: I18n.tr("Back"); icon: "M14 5 L7 12 L14 19";
+                y: 4px; label: I18n.tr("Back"); icon: "M14 5 L7 12 L14 19";
                 clicked => { root.query = ""; LibraryPanel.back(); }
             }
             heading := Marquee {
                 text: root.music && LibraryPanel.parent-title != "" ? LibraryPanel.parent-title : root.source;
-                active: root.active; color: Theme.text; background: Theme.panel;
-                font-size: 15px; font-weight: 600; horizontal-stretch: 1;
+                active: root.active; color: Theme.text; background: root.split ? Theme.panel : Theme.base;
+                font-size: root.split ? 16px : 22px; font-weight: 600; horizontal-stretch: 1;
             }
+            Small { width: max(30px, self.preferred-width); text: "\{root.count}" + (root.has-more && root.library-index >= 0 ? "+" : ""); horizontal-alignment: right; }
             if root.show-list && !root.remote : LineEdit {
-                y: 8px; height: 32px; width: min(320px, parent.width * 0.36);
+                y: 4px; height: 32px; width: min(280px, parent.width * 0.45);
                 text <=> root.query;
                 placeholder-text: I18n.tr("Search"); accessible-label: I18n.tr("Search this list");
             }
-            if root.show-list && root.width < 536px && !root.remote : Action {
-                y: 8px; label: I18n.tr("Open folder"); icon: "M3 19 H21 V7 H11 L9 4 H3 Z M12 10 V16 M9 13 H15";
-                clicked => { root.open-folder(); }
-            }
-            Mono { width: max(30px, self.preferred-width); text: "\{root.count}" + (root.has-more && root.library-index >= 0 ? "+" : ""); horizontal-alignment: right; }
+            if root.remote && parent.inline : Rectangle { width: 372px; }
         }
         if root.remote : HorizontalLayout {
-            y: 48px; height: 36px; padding-left: 12px; padding-right: 12px; spacing: 6px;
+            x: parent.width - self.width; width: parent.inline ? 372px : parent.width;
+            y: parent.inline ? 4px : 44px; height: 32px; spacing: 6px;
             if root.music : ComboBox {
-                width: 144px;
+                width: 112px;
                 accessible-label: I18n.tr("Search for");
                 model: [I18n.tr("Tracks"), I18n.tr("Artists"), I18n.tr("Albums")];
                 current-index <=> LibraryPanel.search-type;
@@ -290,31 +297,30 @@ export component Library inherits Rectangle {
                 min-width: 48px;
                 horizontal-stretch: 1;
                 text <=> root.query;
-                placeholder-text: root.panel < 510px ? I18n.tr("Search") : self.accessible-label;
+                placeholder-text: self.accessible-label;
                 accessible-label: root.library-index == 0 ? I18n.tr("Search all libraries") : I18n.tr("Search library");
                 accepted(value) => { root.submit(); }
                 edited(value) => { if value == "" && root.search-term != "" { LibraryPanel.search(root.library-index, "", LibraryTab.none); } }
             }
-            if root.panel >= 410px : Button { label: I18n.tr("Search"); primary: true; clicked => { root.submit(); } }
-            if root.panel < 410px : Action {
-                label: I18n.tr("Search"); primary: true;
+            Action {
+                label: I18n.tr("Search"); primary: true; size: 16px;
                 icon: "M16 16 L22 22 M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10";
                 clicked => { root.submit(); }
             }
         }
         if root.tabs : HorizontalLayout {
-            y: 92px; height: 32px; padding-left: 12px; padding-right: 12px; spacing: 4px;
+            y: 48px + parent.tools; height: 32px; spacing: 4px; alignment: start;
             for tab[i] in [LibraryTab.artists, LibraryTab.albums, LibraryTab.tracks] : Button {
                 label: [I18n.tr("Artists"), I18n.tr("Albums"), I18n.tr("Tracks")][i];
-                compact: !root.wide; selected: LibraryPanel.tab == tab;
+                selected: LibraryPanel.tab == tab;
                 clicked => { root.query = ""; LibraryPanel.switch-tab(tab); }
             }
         }
         if root.remote && (root.has-more || root.searching) : HorizontalLayout {
             y: parent.height - 42px; height: 36px; alignment: center;
-            if root.searching : Mono { text: I18n.tr("Loading…"); color: Theme.dim; }
+            if root.searching : Small { text: I18n.tr("Loading…"); color: Theme.dim; }
             if !root.searching : Button {
-                label: I18n.tr("Load more"); selected: true;
+                label: I18n.tr("Load more"); outline: true;
                 clicked => { LibraryPanel.more(); }
             }
         }
@@ -328,8 +334,9 @@ export component Library inherits Rectangle {
             triggered => { self.running = false; }
         }
         queue := ListView {
-            y: root.tabs ? 132px : root.remote ? 92px : 48px;
-            height: max(1px, parent.height - self.y - (root.remote && (root.has-more || root.searching) ? 48px : 0px));
+            x: parent.pad / 2; width: parent.width - parent.pad;
+            y: (root.tabs ? 88px : 48px) + parent.tools;
+            height: max(1px, parent.height - self.y - parent.pad / 2 - (root.remote && (root.has-more || root.searching) ? 48px : 0px));
             visible: !root.groups;
 
             // Only visible rows with overflowing text compete for a slot.
@@ -375,7 +382,9 @@ export component Library inherits Rectangle {
                 settle.restart();
             }
             for row[i] in queue.items : Rectangle {
-                height: 44px;
+                height: 52px;
+                private property <bool> current: row.original == root.current;
+                private property <bool> hovered: touch.has-hover || star.hovered;
                 private property <bool> eligible: caption.enabled && !settle.running
                     && !touch.has-hover && !touch.pressed && !focus.has-focus
                     && self.y + queue.content-y < queue.visible-height
@@ -385,19 +394,28 @@ export component Library inherits Rectangle {
                 changed ticket => {
                     if eligible { queue.offer(i); } else { queue.release(i); }
                 }
-                background: row.original == root.current || touch.has-hover ? Theme.hover : transparent;
                 accessible-role: button;
-                accessible-label: row.caption;
+                accessible-label: row.title + "  ·  " + row.detail;
                 accessible-action-default => { root.select(row.original); }
-                if root.current == row.original : Rectangle { x: 0px; width: 3px; background: Theme.accent; }
-                Mono { x: 4px; width: 38px; text: "\{row.original + 1}"; color: root.current == row.original ? Theme.accent : Theme.dim; }
-                caption := Marquee {
-                    x: 44px; width: parent.width - 88px;
-                    background: row.original == root.current || touch.has-hover ? Theme.hover : Theme.panel; color: row.original == root.current ? Theme.accent : Theme.text;
-                    text: row.caption;
-                    active: root.active;
-                    paused: !parent.eligible || (queue.first != i && queue.second != i);
-                    completed => { queue.release(i); }
+                Rectangle {
+                    x: 0px; y: 1px; width: parent.width - 12px; height: parent.height - 2px; border-radius: 8px;
+                    background: parent.current ? Theme.active : parent.hovered ? Theme.hover : transparent;
+                    border-width: focus.has-focus ? 2px : 0px; border-color: Theme.accent;
+                }
+                Small { x: 4px; width: 38px; text: "\{row.original + 1}"; color: parent.current ? Theme.accent : Theme.dim; }
+                VerticalLayout {
+                    x: 48px; width: parent.width - 104px; alignment: center;
+                    caption := Marquee {
+                        height: 20px; text: row.title; font-weight: 500;
+                        color: current ? Theme.accent : Theme.text;
+                        active: root.active;
+                        paused: !eligible || (queue.first != i && queue.second != i);
+                        completed => { queue.release(i); }
+                    }
+                    if row.detail != "" : Text {
+                        height: 18px; text: row.detail; font-size: 12px; color: Theme.dim;
+                        vertical-alignment: center; overflow: elide;
+                    }
                 }
                 touch := TouchArea {
                     mouse-cursor: pointer;
@@ -416,21 +434,22 @@ export component Library inherits Rectangle {
                         return reject;
                     }
                 }
-                if focus.has-focus : Rectangle { border-width: 2px; border-color: Theme.accent; }
-                PlaylistStar {
-                    x: parent.width - 36px; row-index: row.original; caption: row.caption;
+                star := PlaylistStar {
+                    x: parent.width - 50px; row-index: row.original; caption: row.title;
+                    // Quiet until needed. It stays reachable by keyboard and screen reader.
+                    opacity: self.solid || self.focused || parent.hovered || parent.current || focus.has-focus ? 1 : 0;
                 }
             }
         }
         if root.groups : ListView {
-            y: queue.y; height: queue.height;
+            x: queue.x; width: queue.width; y: queue.y; height: queue.height;
             private property <int> count: LibraryPanel.rows.length;
             changed count => { if count == 0 { self.content-y = 0px; } }
             changed content-y => { LibraryPanel.scrolled(); settle.running = true; settle.restart(); }
             for row[i] in LibraryPanel.rows : Rectangle {
-                height: 60px;
+                height: 64px; border-radius: 8px;
                 private property <string> row-subtitle: root.library-index == 0
-                    ? (row.subtitle == "" ? "" : row.subtitle + "  ·  ") + root.library-names[row.library-index]
+                    ? (row.subtitle == "" ? "" : row.subtitle + "  ·  ") + root.library-names[row.library-index].title
                     : row.subtitle;
                 background: group-touch.has-hover ? Theme.hover : transparent;
                 border-color: Theme.accent; border-width: group-keys.has-focus ? 2px : 0px;
@@ -444,9 +463,9 @@ export component Library inherits Rectangle {
                 private property <string> art: !settle.running && row.cover.width == 0 ? row.cover-id : "";
                 init => { if art != "" { LibraryPanel.thumbnail(i, row.library-index, art); } }
                 changed art => { if art != "" { LibraryPanel.thumbnail(i, row.library-index, art); } }
-                Artwork { x: 14px; width: 44px; height: 44px; cover: row.cover; }
+                Artwork { x: 8px; width: 48px; height: 48px; cover: row.cover; }
                 VerticalLayout {
-                    x: 70px; width: parent.width - 106px; alignment: center; spacing: 2px;
+                    x: 70px; width: parent.width - 106px; alignment: center;
                     Text {
                         text: row.title; color: Theme.text; font-size: 14px; font-weight: 600;
                         overflow: elide; height: 20px; vertical-alignment: center;

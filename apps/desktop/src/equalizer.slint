@@ -1,5 +1,5 @@
 import { I18n } from "i18n.slint";
-import { Theme, Mono, Action } from "controls.slint";
+import { Theme, Small, Action } from "controls.slint";
 
 export struct Profile {
     name: string,
@@ -11,7 +11,7 @@ export struct Profile {
 component Graph inherits Rectangle {
     in property <string> curve;
     height: 96px;
-    for label[i] in ["+12", "0", "−12"] : Mono {
+    for label[i] in ["+12", "0", "−12"] : Small {
         x: 0px; y: i * 40px;
         width: 28px; height: 16px;
         text: label;
@@ -93,7 +93,7 @@ component Fader inherits Rectangle {
         border-color: Theme.accent;
         border-radius: 4px;
     }
-    Mono {
+    Small {
         accessible-role: none;
         x: root.horizontal ? parent.width - 40px : 0px;
         y: 0px;
@@ -117,9 +117,9 @@ component Fader inherits Rectangle {
         y: root.horizontal ? (parent.height - 4px) / 2 : 28px;
         height: root.horizontal ? 4px : parent.height - 56px;
         width: root.horizontal ? parent.width - 104px : 4px;
-        background: Theme.rail;
+        background: Theme.rail; border-radius: 2px;
         Rectangle {
-            background: Theme.accent;
+            background: Theme.accent; border-radius: 2px;
             x: root.horizontal ? (1 - max(root.pos, root.zero)) * parent.width : 0px;
             y: root.horizontal ? 0px : min(root.pos, root.zero) * parent.height;
             height: root.horizontal ? 4px : abs(root.pos - root.zero) * parent.height;
@@ -127,14 +127,12 @@ component Fader inherits Rectangle {
         }
         Rectangle {
             background: Theme.text;
-            width: root.horizontal ? 12px : 20px;
-            height: root.horizontal ? 20px : 12px;
-            x: root.horizontal ? (1 - root.pos) * parent.width - 6px : -8px;
-            y: root.horizontal ? -8px : root.pos * parent.height - 6px;
-            border-radius: 4px;
+            width: 16px; height: 16px; border-radius: 8px;
+            x: root.horizontal ? (1 - root.pos) * parent.width - 8px : -6px;
+            y: root.horizontal ? -6px : root.pos * parent.height - 8px;
         }
     }
-    Mono {
+    Small {
         accessible-role: none;
         text: root.label;
         x: 0px; y: parent.height - self.height;
@@ -174,7 +172,7 @@ export component Equalizer inherits Rectangle {
     callback adjust(int, float);
     private property <int> focused: -2;
     private property <bool> upper;
-    private property <length> column: compact ? self.width / 5 : 48px;
+    private property <length> column: compact ? self.width / 5 : (self.width - 64px) / 10;
     private property <int> offset: compact && upper ? 5 : 0;
     if !compact : Graph { y: 0px; curve: root.profile.curve; }
     if compact : HorizontalLayout {
@@ -197,7 +195,7 @@ export component Equalizer inherits Rectangle {
         horizontal: self.preamp && root.compact;
         x: self.preamp ? 0px : parent.width - (root.compact ? 6 - i : 11 - i) * root.column;
         y: root.compact ? (self.preamp ? 0px : 92px) : 116px;
-        width: self.horizontal ? parent.width : root.column;
+        width: self.horizontal ? parent.width : self.preamp ? 56px : root.column;
         height: self.horizontal ? 36px : parent.height - self.y;
         gain: self.preamp ? root.profile.preamp : root.profile.bands[band];
         label: self.preamp ? I18n.tr("Pre") : ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"][band];

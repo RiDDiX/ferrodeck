@@ -22,7 +22,7 @@ trap 'cleanup || exit 1' EXIT
 app="$work/root/FerroDeck.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$mount"
 ln -s /Applications "$work/root/Applications"
-cp apps/desktop/fonts/OFL.txt apps/desktop/FerroDeck.icns "$app/Contents/Resources/"
+cp apps/desktop/fonts/{OFL,OPUS}.txt apps/desktop/FerroDeck.icns "$app/Contents/Resources/"
 printf '%s\n' "$tag" "${GITHUB_SHA:-$(git rev-parse HEAD)}" > "$app/Contents/Resources/BUILD"
 plist="$app/Contents/Info.plist"
 plutil -create xml1 "$plist"

@@ -176,17 +176,9 @@ impl Session {
         let mut tracks = Vec::new();
         let mut more = false;
         match view {
-            LibraryView::Artists
-                if query.is_empty()
-                    && matches!(
-                        &*self.login,
-                        Login::Subsonic {
-                            service: "Airsonic",
-                            ..
-                        }
-                    ) =>
-            {
-                // getArtists has no paging. Allow large libraries in one response.
+            LibraryView::Artists if query.is_empty() => {
+                // An empty search3 is unsorted. getArtists has no paging, so allow large
+                // libraries in one response.
                 let data =
                     self.subsonic_limited("getArtists", &[("musicFolderId", library)], 8 << 20)?;
                 for index in optional_items(&data["artists"]["index"])? {

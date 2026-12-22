@@ -4,22 +4,35 @@ import { Collections, CollectionState, PlaylistPicker } from "collections.slint"
 export { CollectionState, CollectionAction } from "collections.slint";
 export { RemotePanel, RemoteAction, RemoteRow, ZoneView } from "remote.slint";
 export { PlexLogin, AccountLogin } from "sources.slint";
+export { Theme, Scheme } from "controls.slint";
 export { LibraryPanel, LibraryTab, LibraryRow } from "library.slint";
 export { TextDirection } from "marquee.slint";
 import "../fonts/B612Mono-Regular.ttf";
 import "../fonts/B612Mono-Bold.ttf";
-import { AboutSlint, ComboBox, Palette } from "std-widgets.slint";
-import { LightEdge, Theme, Action, Button, Mono, Rail } from "controls.slint";
+import { AboutSlint, ComboBox, Palette, ScrollView } from "std-widgets.slint";
+import { Theme, Scheme, Action, Artwork, Bars, Button, Small, NavItem, Rail, Swatch, Switch, Title } from "controls.slint";
 import { Profile, Equalizer } from "equalizer.slint";
 import { DeckDisplay } from "deck.slint";
-import { NowPlaying, Library, ResultRow } from "library.slint";
+import { NowPlaying, Library, LibraryList, LibraryPanel, LibraryTab, ResultRow } from "library.slint";
 import { Source, Sources } from "sources.slint";
 import { Marquee, MarqueeTime } from "marquee.slint";
+
+component Group inherits Rectangle {
+    background: Theme.panel; border-radius: 12px;
+    VerticalLayout { padding: 8px; padding-left: 16px; padding-right: 16px; @children }
+}
+
+component Setting inherits HorizontalLayout {
+    in property <string> label;
+    height: 56px; spacing: 4px;
+    Text { text: root.label; color: Theme.text; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+    @children
+}
 
 export component PlayerWindow inherits Window {
     in property <Profile> profile;
     in property <NowPlaying> track;
-    in property <[string]> library-names;
+    in property <[ResultRow]> library-names;
     in property <int> library-index: -1;
     in property <bool> searching;
     in property <bool> has-more;
@@ -38,13 +51,16 @@ export component PlayerWindow inherits Window {
     in property <float> left;
     in property <float> right;
     in property <[float]> spectrum;
-    private property <bool> show-spectrum;
+    in-out property <bool> show-spectrum;
+    // Theme, colors, scrolling and spectrum are kept for the next launch.
+    callback save-look;
+    changed show-spectrum => { save-look(); }
     private property <bool> analyzing: show-spectrum && !deck && page == 0 && visible-window && message == "" && !CollectionState.picking;
     callback spectrum-changed(bool);
     changed analyzing => { spectrum-changed(analyzing); }
     changed track => {
-        Theme.light-accent = track.light-accent.alpha > 0 ? track.light-accent : #00695e;
-        Theme.cover-accent = track.dark-accent.alpha > 0 ? track.dark-accent : #62d2c1;
+        Theme.light-accent = track.light-accent;
+        Theme.cover-accent = track.dark-accent;
     }
     in-out property <float> volume: 0.75;
     in-out property <bool> repeat;
@@ -70,6 +86,7 @@ export component PlayerWindow inherits Window {
     in property <bool> scanning-folder;
     callback files([string]);
     callback restore-queue;
+    callback show-queue;
     pure callback filter([ResultRow], string) -> [ResultRow];
     pure callback captions([ResultRow]) -> [string];
     callback refresh-eq;
@@ -89,7 +106,11 @@ export component PlayerWindow inherits Window {
     callback deck-changed(bool);
     private property <bool> running: self.visible-window && self.motion;
     private property <bool> compact: self.width < 640px;
+    private property <bool> wide: self.width >= 760px && !deck;
     private property <bool> eq: page == 2 && !deck;
+    private property <length> side: wide ? 208px : 0px;
+    private property <length> top: wide ? 0px : 48px;
+    private property <length> bar: deck ? 60px : 84px;
     private property <bool> show-remaining;
     private property <physical-length> pixel: 1px;
     private property <string> dimensions: "\{round(root.width / 1px)} x \{round(root.height / 1px)} / \{round(pixel / 1phx * 100)} %";
@@ -106,12 +127,13 @@ export component PlayerWindow inherits Window {
     preferred-width: deck ? 480px : 960px;
     preferred-height: deck ? 144px : 640px;
     background: Theme.base;
-    Rectangle {
+    if root.page == 0 && !root.deck : Rectangle {
         private property <color> tint: Theme.artwork && root.track.tint.alpha > 0 ? root.track.tint : Theme.accent;
-        background: @linear-gradient(130deg, tint.with-alpha(Theme.light ? 0.12 : 0.24), tint.with-alpha(0) 84%);
+        x: root.side; width: parent.width - self.x;
+        background: @linear-gradient(160deg, tint.with-alpha(Theme.light ? 0.16 : 0.26), tint.with-alpha(0) 78%);
     }
     forward-focus: shortcuts;
-    init => { Palette.color-scheme = ColorScheme.dark; }
+    init => { Palette.color-scheme = Theme.light ? ColorScheme.light : ColorScheme.dark; }
 
     Timer {
         running: root.running && MarqueeTime.requested;
@@ -141,6 +163,16 @@ export component PlayerWindow inherits Window {
         shortcuts.focus();
     }
     changed page => { shortcuts.focus(); }
+    changed motion => { save-look(); }
+    function open-queue() {
+        if library-index >= 0 { show-queue(); }
+        navigate(1);
+    }
+    // Standard input fields only know light and dark.
+    private property <Scheme> scheme: Theme.scheme;
+    changed scheme => { Palette.color-scheme = scheme.light ? ColorScheme.light : ColorScheme.dark; save-look(); }
+    private property <bool> artwork: Theme.artwork;
+    changed artwork => { save-look(); }
     changed deck => { deck-changed(deck); }
 
     shortcuts := FocusScope {
@@ -164,55 +196,78 @@ export component PlayerWindow inherits Window {
             else { return reject; }
             return accept;
         }
-        if !root.deck && !root.eq : Rectangle {
-            y: 0px; height: 56px;
-            background: Theme.glass;
-            LightEdge { }
+        if !root.deck : Rectangle {
+            x: 0px; y: 0px;
+            width: root.wide ? root.side : parent.width;
+            height: root.wide ? parent.height - root.bar : root.top;
+            background: Theme.panel;
+            if root.wide : HorizontalLayout {
+                x: 22px; y: 0px; height: 60px; width: parent.width - 34px; spacing: 10px;
+                Rectangle { width: 22px; Bars { width: 22px; height: 22px; } }
+                Text { text: "FerroDeck"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; }
+            }
+            for item[i] in [
+                { page: 0, label: I18n.tr("Player"), icon: "M12 2 A10 10 0 1 1 12 22 A10 10 0 1 1 12 2 M10 8 L16 12 L10 16 Z" },
+                { page: 1, label: I18n.tr("Queue"), icon: "M4 6 H20 M4 12 H20 M4 18 H13" },
+                { page: 5, label: I18n.tr("Playlists"), icon: "M2 5 H14 M2 10 H11 M2 15 H9 M18 17 V5 L22 8 M18 17 A3 3 0 1 1 12 17 A3 3 0 1 1 18 17" },
+                { page: 2, label: I18n.tr("Equalizer"), icon: "M5 3 V6 M5 10 V21 M12 3 V14 M12 18 V21 M19 3 V4 M19 8 V21 M3 6 H7 V10 H3 Z M10 14 H14 V18 H10 Z M17 4 H21 V8 H17 Z" },
+                { page: 3, label: I18n.tr("Sources"), icon: "M4 4 H20 V10 H4 Z M4 14 H20 V20 H4 Z M8 7 H8.1 M8 17 H8.1" },
+            ] : NavItem {
+                wide: root.wide; label: item.label; icon: item.icon;
+                x: root.wide ? 12px : 8px + i * 44px;
+                y: root.wide ? 60px + i * 42px : 4px;
+                selected: root.page == item.page && (item.page != 1 || root.library-index < 0);
+                clicked => { if item.page == 1 { root.open-queue(); } else { root.navigate(item.page); } }
+            }
+            if !root.wide && root.library-names.length > 0 : NavItem {
+                x: 8px + 5 * 44px; y: 4px; label: I18n.tr("Libraries");
+                icon: "M4 4 V20 M9 4 V20 M13 4.5 L18.5 19.5";
+                selected: root.page == 1 && root.library-index >= 0;
+                clicked => {
+                    if root.library-index < 0 { LibraryPanel.search(0, "", LibraryTab.none); }
+                    root.navigate(1);
+                }
+            }
+            if root.wide && root.library-names.length > 0 : Text {
+                x: 22px; y: 282px; height: 28px; text: I18n.tr("Libraries");
+                color: Theme.dim; font-size: 12px; font-weight: 600; vertical-alignment: center;
+            }
+            if root.wide && root.library-names.length > 0 : Action {
+                x: parent.width - 44px; y: 280px; size: 16px; label: I18n.tr("Refresh"); ink: Theme.dim;
+                icon: "M20 5 V11 H14 M20 11 A8 8 0 1 0 19 16";
+                clicked => { if !root.searching { LibraryPanel.refresh-libraries(root.search-term, LibraryPanel.search-tab); root.navigate(1); } }
+            }
+            if root.wide && root.library-names.length > 0 : LibraryList {
+                x: 12px; y: 312px; width: parent.width - 24px; height: max(0px, parent.height - self.y - 52px);
+                names: root.library-names; active: root.running;
+                selected: root.page == 1 ? root.library-index : -1;
+                choose(i) => { LibraryPanel.search(i, "", LibraryTab.none); root.navigate(1); }
+            }
             HorizontalLayout {
-                padding-left: root.margin; padding-right: root.margin; spacing: 4px;
-                if root.width >= 740px : HorizontalLayout {
-                    width: 146px; spacing: 8px;
-                    Rectangle {
-                        width: 25px;
-                        for i in 5 : Rectangle {
-                            width: 3px; x: i * 5px;
-                            height: [10px, 18px, 24px, 14px, 6px][i];
-                            background: Theme.accent;
-                        }
-                    }
-                    Text { text: "FerroDeck"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; }
-                }
-                for name[i] in [I18n.tr("Player"), root.compact ? I18n.tr("List") : root.library-index >= 0 ? I18n.tr("Libraries") : I18n.tr("Queue"), "EQ", I18n.tr("Sources")] : Button {
-                    y: 12px; compact: root.compact; label: name; selected: root.page == i;
-                    clicked => { root.navigate(i); }
-                }
-                if root.width >= 480px : Button {
-                    y: 12px; compact: root.compact; label: I18n.tr("Playlists"); selected: root.page == 5;
-                    clicked => { root.navigate(5); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                if root.width >= 480px : Action {
-                    y: 12px; label: I18n.tr("Open files"); icon: "M5 3 H14 L19 8 V21 H5 Z M14 3 V8 H19 M12 11 V17 M9 14 H15";
+                x: root.wide ? 12px : parent.width - self.width - 8px;
+                y: root.wide ? parent.height - 46px : 4px;
+                width: root.wide ? parent.width - 24px : self.preferred-width;
+                height: 40px; spacing: 4px;
+                if root.wide || root.width >= 420px : NavItem {
+                    label: I18n.tr("Open files"); icon: "M5 3 H14 L19 8 V21 H5 Z M14 3 V8 H19 M12 11 V17 M9 14 H15";
                     clicked => { root.open(); }
                 }
-                if root.width >= 560px : Action {
-                    y: 12px; label: I18n.tr("Open folder"); icon: "M3 19 H21 V7 H11 L9 4 H3 Z M12 10 V16 M9 13 H15";
+                if root.wide || root.width >= 420px : NavItem {
+                    label: I18n.tr("Open folder"); icon: "M3 19 H21 V7 H11 L9 4 H3 Z M12 10 V16 M9 13 H15";
                     clicked => { root.open-folder(); }
                 }
-                if root.width < 480px : Action {
-                    y: 12px; label: I18n.tr("Playlists"); icon: "M2 5 H14 M2 10 H11 M2 15 H9 M18 17 V5 L22 8 M18 17 A3 3 0 1 1 12 17 A3 3 0 1 1 18 17";
-                    clicked => { root.navigate(5); }
-                }
-                Action {
-                    y: 12px; label: I18n.tr("Settings and help"); icon: "M3 5 H9 M13 5 H21 M3 12 H14 M18 12 H21 M3 19 H6 M10 19 H21 M9 3 H13 V7 H9 Z M14 10 H18 V14 H14 Z M6 17 H10 V21 H6 Z";
+                if root.wide : Rectangle { horizontal-stretch: 1; }
+                NavItem {
+                    label: I18n.tr("Settings"); selected: root.page == 4 || root.page == 6;
+                    icon: "M10.0 4.7 L10.3 1.8 L13.7 1.8 L14.0 4.7 L15.7 5.4 L17.9 3.6 L20.4 6.1 L18.6 8.3 L19.3 10.0 L22.2 10.3 L22.2 13.7 L19.3 14.0 L18.6 15.7 L20.4 17.9 L17.9 20.4 L15.7 18.6 L14.0 19.3 L13.7 22.2 L10.3 22.2 L10.0 19.3 L8.3 18.6 L6.1 20.4 L3.6 17.9 L5.4 15.7 L4.7 14.0 L1.8 13.7 L1.8 10.3 L4.7 10.0 L5.4 8.3 L3.6 6.1 L6.1 3.6 L8.3 5.4 Z M12 8.8 A3.2 3.2 0 1 1 12 15.2 A3.2 3.2 0 1 1 12 8.8";
                     clicked => { root.navigate(root.page == 4 ? 0 : 4); }
                 }
             }
         }
-        if !root.deck && !root.eq : Rectangle {
-            x: root.margin; y: 56px + root.margin;
-            width: parent.width - 2 * self.x;
-            height: parent.height - self.y - 88px - root.margin;
+        if !root.deck : Rectangle {
+            x: root.side + root.margin; y: root.top + root.margin;
+            width: parent.width - self.x - root.margin;
+            height: parent.height - self.y - root.bar - root.margin;
             if root.page < 2 : Library {
                 track: root.track;
                 show-spectrum <=> root.show-spectrum;
@@ -225,6 +280,7 @@ export component PlayerWindow inherits Window {
                 titles: root.titles;
                 library-names: root.library-names;
                 library-index: root.library-index;
+                sidebar: root.wide;
                 has-more: root.has-more;
                 searching: root.searching;
                 search-term: root.search-term;
@@ -232,7 +288,8 @@ export component PlayerWindow inherits Window {
                 show-list: root.page == 1;
                 active: root.running && root.playing && root.message == "";
                 source: root.library-index == 0 ? I18n.tr("All libraries") : root.queue-name == "" ? I18n.tr("Queue") : root.queue-name;
-                select(i) => { root.select(i); root.navigate(0); }
+                // The bar at the bottom names the track in wide windows, so the list can stay open.
+                select(i) => { root.select(i); if !root.wide { root.navigate(0); } }
                 sources => { root.navigate(3); }
                 open => { root.open(); }
                 open-folder => { root.open-folder(); }
@@ -256,65 +313,85 @@ export component PlayerWindow inherits Window {
                 current: root.current;
                 titles: root.captions(root.titles);
             }
-            if root.page == 4 : VerticalLayout {
-                alignment: center; spacing: 6px;
-                Text { text: "FerroDeck"; color: Theme.text; font-size: 22px; font-weight: 600; horizontal-alignment: center; }
-                Text {
-                    text: I18n.tr("Ctrl+O   Open files\nCtrl+D   Player / Deck     ·     Ctrl+E   EQ\nF1 – F2   EQ    ·    F3 – F5   Deck\nEsc   Back to player");
-                    color: Theme.dim; font-size: 13px; horizontal-alignment: center;
+            if root.page == 4 : ScrollView {
+                VerticalLayout {
+                    alignment: start; spacing: 12px; padding-right: 12px;
+                    Title { text: I18n.tr("Settings"); height: 40px; }
+                    Group {
+                        Setting {
+                            label: I18n.tr("Language");
+                            ComboBox {
+                                y: 12px; height: 32px; width: 150px;
+                                accessible-label: I18n.tr("Language");
+                                model: [I18n.tr("System"), "English", "Deutsch", "Русский"];
+                                current-index: I18n.selection;
+                                selected(value) => { I18n.choose(self.current-index); }
+                            }
+                        }
+                        Setting {
+                            label: I18n.tr("Theme");
+                            Button { y: 12px; label: I18n.tr("Import"); outline: true; clicked => { Theme.import(); } }
+                        }
+                        grid := Rectangle {
+                            private property <int> columns: max(2, floor(self.width / 124px));
+                            private property <length> cell: (self.width + 12px) / columns;
+                            height: ceil(Theme.schemes.length / columns) * 96px;
+                            for scheme[i] in Theme.schemes : Swatch {
+                                x: mod(i, grid.columns) * grid.cell; y: floor(i / grid.columns) * 96px;
+                                width: grid.cell - 12px;
+                                scheme: scheme; label: I18n.tr(scheme.name);
+                                selected: Theme.scheme.name == scheme.name;
+                                clicked => { Theme.scheme = scheme; }
+                            }
+                        }
+                        HorizontalLayout { height: 48px; Switch { y: 8px; trailing: true; label: I18n.tr("Use artwork colors"); checked <=> Theme.artwork; } }
+                        HorizontalLayout { height: 48px; Switch { y: 8px; trailing: true; label: I18n.tr("Scroll long titles"); checked <=> root.motion; } }
+                        HorizontalLayout { height: 48px; Switch { y: 8px; trailing: true; label: I18n.tr("Show spectrum"); checked <=> root.show-spectrum; } }
+                    }
+                    Group {
+                        Setting {
+                            label: I18n.tr("Offline cache");
+                            Button { y: 12px; label: I18n.tr("Open"); outline: true; clicked => { root.navigate(6); } }
+                        }
+                    }
+                    Group {
+                        for row in [
+                            { keys: "Ctrl+O", label: I18n.tr("Open files") },
+                            { keys: "Ctrl+Shift+O", label: I18n.tr("Open folder") },
+                            { keys: "Ctrl+D", label: "Full / Deck" },
+                            { keys: "Ctrl+E", label: I18n.tr("Equalizer") },
+                            { keys: "Ctrl+P", label: I18n.tr("Playlists") },
+                            { keys: "Space", label: I18n.tr("Play") + " / " + I18n.tr("Pause") },
+                            { keys: "Esc", label: I18n.tr("Back to player") },
+                        ] : HorizontalLayout {
+                            height: 32px;
+                            Text { text: row.label; color: Theme.dim; font-size: 13px; vertical-alignment: center; }
+                            Small { text: row.keys; horizontal-alignment: TextHorizontalAlignment.right; }
+                        }
+                    }
+                    HorizontalLayout { alignment: center; AboutSlint { height: 94px; } }
                 }
+            }
+            if root.eq : Rectangle {
                 HorizontalLayout {
-                    alignment: center;
-                    Button { label: I18n.tr("Offline cache"); primary: true; clicked => { root.navigate(6); } }
-                    Button { label: root.motion ? I18n.tr("Scrolling on") : I18n.tr("Scrolling off"); selected: root.motion; clicked => { root.motion = !root.motion; } }
-                }
-                HorizontalLayout {
-                    alignment: center;
-                    Button {
-                        label: Theme.artwork ? I18n.tr("Use fixed colors") : I18n.tr("Use artwork colors");
-                        clicked => { Theme.artwork = !Theme.artwork; }
+                    y: 0px; height: 40px; spacing: 4px;
+                    if !root.compact : Title { text: I18n.tr("Equalizer"); }
+                    Rectangle { horizontal-stretch: 1; }
+                    for name[i] in ["Flat", "Contour", "Presence"] : Button {
+                        y: 4px; compact: root.compact; label: I18n.tr(name); selected: root.profile.name == name; clicked => { root.preset(i); }
+                    }
+                    Rectangle { width: 8px; }
+                    Switch {
+                        y: 4px; max-width: self.min-width; label: root.bypass ? I18n.tr("Off") : I18n.tr("On"); checked: !root.bypass;
+                        toggled(on) => { root.bypass = !on; root.set-bypass(root.bypass); }
                     }
                 }
-                HorizontalLayout {
-                    alignment: center; spacing: 10px;
-                    Text { text: I18n.tr("Language"); color: Theme.text; vertical-alignment: center; }
-                    ComboBox {
-                        width: 155px;
-                        accessible-label: I18n.tr("Language");
-                        model: [I18n.tr("System"), "English", "Deutsch", "Русский"];
-                        current-index: I18n.selection;
-                        selected(value) => { I18n.choose(self.current-index); }
-                    }
+                Equalizer {
+                    y: 48px; height: parent.height - self.y;
+                    opacity: root.bypass ? 0.5 : 1;
+                    compact: root.compact; profile: root.profile; sample-rate: root.rate;
+                    adjust(band, gain) => { root.adjust(band, gain); }
                 }
-                AboutSlint { height: 94px; }
-            }
-        }
-        if root.eq : Rectangle {
-            width: root.compact ? parent.width : 616px;
-            height: root.compact ? parent.height : min(580px, parent.height - 60px);
-            background: Theme.glass;
-            LightEdge { }
-            border-radius: root.compact ? 0px : 8px;
-            HorizontalLayout {
-                y: 0px; height: 60px; padding-left: 12px; padding-right: 12px; spacing: 4px;
-                Action {
-                    y: 14px; label: I18n.tr("Back to player"); icon: "M14 5 L7 12 L14 19";
-                    clicked => { root.navigate(0); }
-                }
-                Text { text: root.compact ? "EQ" : I18n.tr("Equalizer"); color: Theme.text; font-size: 17px; font-weight: 600; vertical-alignment: center; }
-                Rectangle { horizontal-stretch: 1; }
-                Button {
-                    y: 14px; label: root.bypass ? I18n.tr("Off") : I18n.tr("On"); selected: !root.bypass;
-                    clicked => { root.bypass = !root.bypass; root.set-bypass(root.bypass); }
-                }
-                Button { y: 14px; compact: root.compact; label: I18n.tr("Flat"); selected: root.profile.name == "Flat"; clicked => { root.preset(0); } }
-                Button { y: 14px; compact: root.compact; label: I18n.tr("Contour"); selected: root.profile.name == "Contour"; clicked => { root.preset(1); } }
-                Button { y: 14px; compact: root.compact; label: I18n.tr("Presence"); selected: root.profile.name == "Presence"; clicked => { root.preset(2); } }
-            }
-            Equalizer {
-                y: 60px; height: parent.height - 140px; width: parent.width - 48px;
-                compact: root.compact; profile: root.profile; sample-rate: root.rate;
-                adjust(band, gain) => { root.adjust(band, gain); }
             }
         }
         if root.deck : DeckDisplay {
@@ -329,17 +406,38 @@ export component PlayerWindow inherits Window {
             toggle-time => { root.show-remaining = !root.show-remaining; }
         }
         Rectangle {
-            height: root.deck || root.eq ? 60px : 88px;
-            width: root.eq && !root.compact ? 616px : parent.width;
-            y: root.eq && !root.compact ? (parent.height + min(580px, parent.height - 60px)) / 2 - self.height : parent.height - self.height;
-            background: Theme.glass;
-            LightEdge { }
-            if !root.deck && !root.eq : HorizontalLayout {
-                y: 4px; height: 28px;
-                padding-left: 10px; padding-right: 10px; spacing: 8px;
-                Mono { width: 62px; text: root.time; TouchArea { clicked => { root.show-remaining = !root.show-remaining; } } }
+            y: parent.height - self.height; height: root.bar;
+            background: Theme.panel;
+            private property <length> middle: root.wide ? min(540px, self.width * 0.46) : self.width;
+            if root.wide : Rectangle {
+                x: 12px; width: (parent.width - parent.middle) / 2 - 24px;
+                border-radius: 8px; height: 60px;
+                background: now.has-hover ? Theme.hover : transparent;
+                accessible-role: button;
+                accessible-label: I18n.tr("Back to player");
+                accessible-action-default => { root.navigate(0); }
+                Artwork { x: 6px; width: 48px; height: 48px; cover: root.track.cover; }
+                VerticalLayout {
+                    x: 66px; width: parent.width - 72px; alignment: center;
+                    Marquee {
+                        height: 20px; text: root.track.title == "" ? "FerroDeck" : root.track.title;
+                        active: root.running && root.playing && root.message == "";
+                        color: Theme.text; font-weight: 600;
+                    }
+                    Text {
+                        height: 18px; text: root.track.title == "" ? I18n.tr("This device") : root.track.artist;
+                        visible: self.text != ""; color: Theme.dim; font-size: 12px; overflow: elide; vertical-alignment: center;
+                    }
+                }
+                now := TouchArea { mouse-cursor: pointer; clicked => { root.navigate(0); } }
+            }
+            if !root.deck : HorizontalLayout {
+                x: (parent.width - self.width) / 2; width: parent.middle;
+                y: root.wide ? 50px : 6px; height: 28px; spacing: 6px;
+                padding-left: root.wide ? 0px : 8px; padding-right: self.padding-left;
+                Small { width: 56px; text: root.time; TouchArea { clicked => { root.show-remaining = !root.show-remaining; } } }
                 Rail { label: I18n.tr("Position"); horizontal-stretch: 1; value: root.progress; enabled: root.seekable; change(v) => { root.seek(v); } }
-                Mono { width: 62px; text: root.total; }
+                Small { width: 56px; text: root.total; }
             }
             if root.deck : Rail {
                 y: -8px; width: parent.width - 16px;
@@ -347,92 +445,85 @@ export component PlayerWindow inherits Window {
                 change(v) => { root.seek(v); }
             }
             HorizontalLayout {
-                y: parent.height - (root.deck ? 40px : root.eq ? 46px : 48px);
-                height: 32px; spacing: 4px;
-                padding-left: root.deck ? 8px : 12px;
-                padding-right: self.padding-left;
-                if !root.deck : Rectangle {
-                    width: parent.width / 2 - 68px;
-                    if root.eq : Mono { x: 0px; horizontal-alignment: TextHorizontalAlignment.left; text: I18n.tr(root.profile.name); }
-                    if !root.eq && !root.compact : Marquee {
-                        text: root.track.title == "" ? I18n.tr("This device") : root.page == 0 ?
-                            I18n.tr(root.track.source) + "  ·  " + (root.playing ? I18n.tr("Playing") : I18n.tr("Paused")) : root.track.title;
-                        active: root.running && root.playing && root.message == "";
-                        color: Theme.text; background: Theme.panel; font-weight: 600;
-                        x: 0px; width: parent.width - 78px;
-                    }
-                    if !root.eq : HorizontalLayout {
-                        width: 60px; x: parent.width - self.width - 4px; spacing: 4px;
-                        Action {
-                            label: root.shuffled ? I18n.tr("Shuffle off") : I18n.tr("Shuffle on");
-                            icon: "M3 6 H6 C11 6 13 18 18 18 H21 M17 14 L21 18 L17 22 M3 18 H6 C11 18 13 6 18 6 H21 M17 2 L21 6 L17 10";
-                            ink: root.shuffled ? Theme.accent : Theme.dim;
-                            clicked => { root.shuffled = !root.shuffled; root.mode(root.shuffled, root.repeat); }
-                        }
-                        Action {
-                            label: root.repeat ? I18n.tr("Repeat off") : I18n.tr("Repeat queue");
-                            icon: "M4 13 V9 Q4 6 7 6 H20 M16 2 L20 6 L16 10 M20 11 V15 Q20 18 17 18 H4 M8 14 L4 18 L8 22";
-                            ink: root.repeat ? Theme.accent : Theme.dim;
-                            clicked => { root.repeat = !root.repeat; root.mode(root.shuffled, root.repeat); }
-                        }
-                    }
+                x: root.deck ? 8px : root.wide || parent.width >= 560px ? (parent.width - self.width) / 2 : 12px;
+                y: root.deck ? 18px : root.wide ? 8px : 40px;
+                height: 36px; width: self.preferred-width; spacing: 6px;
+                if !root.deck : Action {
+                    y: 2px; label: root.shuffled ? I18n.tr("Shuffle off") : I18n.tr("Shuffle on"); size: 18px;
+                    icon: "M3 6 H6 C11 6 13 18 18 18 H21 M17 14 L21 18 L17 22 M3 18 H6 C11 18 13 6 18 6 H21 M17 2 L21 6 L17 10";
+                    ink: root.shuffled ? Theme.accent : Theme.dim;
+                    clicked => { root.shuffled = !root.shuffled; root.mode(root.shuffled, root.repeat); }
                 }
                 Action {
-                    label: I18n.tr("Previous track"); solid: true;
+                    y: 2px; label: I18n.tr("Previous track"); solid: true;
                     icon: "M4 4 H7 V20 H4 Z M20 4 V20 L8 12 Z";
                     clicked => { root.skip(-1); }
                 }
                 Action {
+                    width: 36px; height: 36px; border-radius: 18px;
                     label: root.playing ? I18n.tr("Pause") : I18n.tr("Play");
-                    primary: true; solid: true; size: 24px;
+                    primary: true; solid: true;
                     icon: root.playing ? "M5 4 H10 V20 H5 Z M14 4 H19 V20 H14 Z" : "M6 3 L21 12 L6 21 Z";
                     clicked => { root.toggle(); }
                 }
                 Action {
-                    label: I18n.tr("Next track"); solid: true;
+                    y: 2px; label: I18n.tr("Next track"); solid: true;
                     icon: "M17 4 H20 V20 H17 Z M4 4 L16 12 L4 20 Z";
                     clicked => { root.skip(1); }
                 }
-                Rectangle { horizontal-stretch: 1; }
-                if parent.width >= 480px : Action {
-                    label: root.volume == 0 ? I18n.tr("Unmute") : I18n.tr("Mute");
+                if !root.deck : Action {
+                    y: 2px; label: root.repeat ? I18n.tr("Repeat off") : I18n.tr("Repeat queue"); size: 18px;
+                    icon: "M4 13 V9 Q4 6 7 6 H20 M16 2 L20 6 L16 10 M20 11 V15 Q20 18 17 18 H4 M8 14 L4 18 L8 22";
+                    ink: root.repeat ? Theme.accent : Theme.dim;
+                    clicked => { root.repeat = !root.repeat; root.mode(root.shuffled, root.repeat); }
+                }
+            }
+            HorizontalLayout {
+                x: parent.width - self.width - (root.wide ? 20px : 10px);
+                y: root.deck ? 20px : root.wide ? 26px : 42px;
+                height: 32px; width: self.preferred-width; spacing: 6px;
+                if root.width >= 420px : Action {
+                    label: root.volume == 0 ? I18n.tr("Unmute") : I18n.tr("Mute"); ink: Theme.dim;
                     icon: root.volume == 0 ? "M3 9 H7 L13 4 V20 L7 15 H3 Z M16 9 L22 15 M16 15 L22 9" :
                         "M3 9 H7 L13 4 V20 L7 15 H3 Z M16 8 Q20 12 16 16 M19 5 Q26 12 19 19";
                     clicked => { root.volume = root.volume == 0 ? 0.75 : 0; root.set-volume(root.volume); }
                 }
                 Rail {
-                    width: parent.width < 480px ? 43px : parent.width < 600px ? 62px : 92px;
+                    y: 2px; width: root.width < 420px ? 48px : root.width < 600px ? 64px : 96px;
                     value: root.volume; label: I18n.tr("Volume");
                     change(v) => { root.volume = v; root.set-volume(v); }
                 }
                 if root.deck : Action {
-                    label: I18n.tr("Playlists"); icon: "M2 5 H14 M2 10 H11 M2 15 H9 M18 17 V5 L22 8 M18 17 A3 3 0 1 1 12 17 A3 3 0 1 1 18 17";
+                    label: I18n.tr("Playlists"); icon: "M2 5 H14 M2 10 H11 M2 15 H9 M18 17 V5 L22 8 M18 17 A3 3 0 1 1 12 17 A3 3 0 1 1 18 17"; ink: Theme.dim;
                     clicked => { root.navigate(5); }
                 }
                 if root.deck : Action {
-                    label: I18n.tr("Equalizer"); icon: "M5 3 V6 M5 10 V21 M12 3 V14 M12 18 V21 M19 3 V4 M19 8 V21 M3 6 H7 V10 H3 Z M10 14 H14 V18 H10 Z M17 4 H21 V8 H17 Z";
+                    label: I18n.tr("Equalizer"); icon: "M5 3 V6 M5 10 V21 M12 3 V14 M12 18 V21 M19 3 V4 M19 8 V21 M3 6 H7 V10 H3 Z M10 14 H14 V18 H10 Z M17 4 H21 V8 H17 Z"; ink: Theme.dim;
                     clicked => { root.navigate(2); }
                 }
-                if !root.deck || parent.width >= 340px : Action {
-                    label: Theme.light ? I18n.tr("Dark theme") : I18n.tr("Light theme"); size: 16px;
-                    icon: Theme.light ? "M21 14 A9 9 0 0 1 10 3 A9.5 9.5 0 1 0 21 14 Z"
-                        : "M12 7 A5 5 0 1 1 12 17 A5 5 0 1 1 12 7 M12 1 V4 M12 20 V23 M1 12 H4 M20 12 H23 M4 4 L6 6 M18 18 L20 20 M4 20 L6 18 M18 6 L20 4";
-                    clicked => { Theme.light = !Theme.light; Palette.color-scheme = Theme.light ? ColorScheme.light : ColorScheme.dark; }
-                }
                 Action {
-                    label: root.deck ? "Full" : "Deck";
+                    label: root.deck ? "Full" : "Deck"; ink: Theme.dim;
                     icon: root.deck ? "M3 9 V3 H9 M15 3 H21 V9 M21 15 V21 H15 M9 21 H3 V15" : "M2 5 H22 V19 H2 Z M5 10 H19 M5 14 H10";
                     clicked => { root.switch-mode(); }
                 }
             }
         }
         if root.message != "" || root.scanning-folder : Rectangle {
-            y: root.deck ? 8px : parent.height - 144px; width: min(parent.width - 16px, 660px);
-            height: root.deck ? 36px : 52px;
-            background: Theme.hover; border-color: Theme.accent; border-width: 1px; border-radius: 6px;
-            Marquee { x: 8px; width: parent.width - 48px; text: root.scanning-folder ? I18n.tr("Scanning folder…") : I18n.tr(root.message); active: root.running; color: Theme.text; background: Theme.hover; }
+            x: root.side + (parent.width - root.side - self.width) / 2;
+            y: root.deck ? 8px : parent.height - root.bar - 56px;
+            width: min(parent.width - root.side - 16px, note.preferred-width + 72px);
+            height: root.deck ? 36px : 44px;
+            background: Theme.hover; border-color: Theme.line; border-width: 1px; border-radius: 10px;
+            private property <string> shown: root.message;
+            changed shown => { hide.restart(); }
+            hide := Timer {
+                interval: 8s; running: root.message != "" && !root.scanning-folder && root.visible-window;
+                triggered => { root.message = ""; }
+            }
+            note := Text { visible: false; text: caption.text; font-size: 14px; }
+            caption := Marquee { x: 16px; width: parent.width - 60px; text: root.scanning-folder ? I18n.tr("Scanning folder…") : I18n.tr(root.message); active: root.running; color: Theme.text; background: Theme.hover; }
             Action {
-                x: parent.width - 36px; label: root.scanning-folder ? I18n.tr("Cancel") : I18n.tr("Close");
+                x: parent.width - 38px; size: 16px; label: root.scanning-folder ? I18n.tr("Cancel") : I18n.tr("Close");
                 icon: "M6 6 L18 18 M18 6 L6 18";
                 clicked => { if root.scanning-folder { root.cancel-folder(); } else { root.message = ""; } }
             }

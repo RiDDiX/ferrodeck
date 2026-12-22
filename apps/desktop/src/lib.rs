@@ -26,6 +26,8 @@ mod media;
 mod playback;
 mod remote;
 mod state;
+mod tags;
+mod themes;
 use playback::Command;
 
 slint::include_modules!();
@@ -318,7 +320,11 @@ fn filter(titles: ModelRc<ResultRow>, term: slint::SharedString) -> ModelRc<Resu
     if query.is_empty() {
         return titles;
     }
-    ModelRc::new(titles.filter(move |row| row.caption.to_lowercase().contains(&query)))
+    ModelRc::new(titles.filter(move |row| {
+        [&row.title, &row.detail]
+            .iter()
+            .any(|s| s.to_lowercase().contains(&query))
+    }))
 }
 
 #[test]
@@ -333,7 +339,8 @@ fn search_keeps_queue_indices() {
             .enumerate()
             .map(|(i, title)| ResultRow {
                 original: i as i32,
-                caption: title.into(),
+                title: title.into(),
+                ..Default::default()
             }),
     );
     assert_eq!(all.row_count(), 3);
@@ -343,7 +350,8 @@ fn search_keeps_queue_indices() {
         0,
         ResultRow {
             original: 0,
-            caption: "Überall".into(),
+            detail: "Überall".into(),
+            ..Default::default()
         },
     );
     assert_eq!(result.row_count(), 2);
@@ -414,7 +422,15 @@ pub fn create_ui_in(
 ) -> Result<PlayerWindow, slint::PlatformError> {
     let ui = PlayerWindow::new()?;
     ui.on_filter(filter);
-    ui.on_captions(|rows| ModelRc::new(rows.map(|row| row.caption)));
+    ui.on_captions(|rows| {
+        ModelRc::new(rows.map(|row| {
+            if row.detail.is_empty() {
+                row.title
+            } else {
+                format!("{}  ·  {}", row.title, row.detail).into()
+            }
+        }))
+    });
     i18n::bind(&ui, data.join("language"));
     let cache = ferrodeck_cache::Cache::open(cache_dir).unwrap_or_else(|_| {
         ui.set_message("Cache unavailable or already in use.".into());
@@ -427,6 +443,10 @@ pub fn create_ui_in(
     ui.set_shuffled(saved.shuffled);
     ui.set_repeat(saved.repeat);
     ui.set_bypass(saved.bypass);
+    ui.set_motion(saved.motion);
+    ui.set_show_spectrum(saved.spectrum);
+    themes::bind(&ui, data.join("themes"), &saved.theme);
+    ui.global::<Theme>().set_artwork(saved.artwork);
     let tx = playback::start(&ui, cache.clone(), catalog.clone(), store.clone());
     let _ = tx.send(Command::Mode(saved.shuffled, saved.repeat));
     collections::bind(&ui, data.join("playlists.json"), cache, catalog, tx.clone());
@@ -536,10 +556,31 @@ pub fn create_ui_in(
         }
     });
     ui.on_mode({
-        let tx = tx.clone();
+        let (tx, store) = (tx.clone(), store.clone());
         move |shuffled, repeat| {
             store.edit(|s| (s.shuffled, s.repeat) = (shuffled, repeat));
             let _ = tx.send(Command::Mode(shuffled, repeat));
+        }
+    });
+    ui.on_save_look({
+        let tx = tx.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let theme = ui.global::<Theme>();
+            store.edit(|s| {
+                s.theme = theme.get_scheme().name.into();
+                s.artwork = theme.get_artwork();
+                s.motion = ui.get_motion();
+                s.spectrum = ui.get_show_spectrum();
+            });
+            let _ = tx.send(Command::Settings);
+        }
+    });
+    ui.on_show_queue({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Command::Queue);
         }
     });
     ui.on_restore_queue({

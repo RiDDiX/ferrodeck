@@ -1,0 +1,10 @@
+[
+  { "name": "Dark", "base": "#0f1318", "panel": "#171c23", "text": "#f1f4f5", "accent": "#62d2c1" },
+  { "name": "Light", "base": "#f5f6f8", "panel": "#ffffff", "text": "#14191c", "accent": "#00695e" },
+  { "name": "Black", "base": "#000000", "panel": "#0c0d0f", "text": "#f2f3f5", "accent": "#7cc4ff" },
+  { "name": "Forest", "base": "#0d1410", "panel": "#152019", "text": "#eef5f0", "accent": "#8fd694" },
+  { "name": "Plum", "base": "#140f19", "panel": "#1f1828", "text": "#f4eff7", "accent": "#d6a6f5" },
+  { "name": "Ember", "base": "#17110e", "panel": "#231a15", "text": "#f8f0ea", "accent": "#f5ad74" },
+  { "name": "Paper", "base": "#f3eee4", "panel": "#fffaf1", "text": "#2b2117", "accent": "#8a4210" },
+  { "name": "Mist", "base": "#e9eff5", "panel": "#fbfdff", "text": "#17212b", "accent": "#1a5a9c" }
+]

@@ -4,7 +4,7 @@
 
 The Linux screenshots show the same FLAC track playing. Switching modes with **Ctrl+D** preserves the queue.
 
-![Playback with cover art, track details and seven tracks in the queue](full.png)
+![Playback with cover art, track details, the queue and the navigation sidebar](full.png)
 
 ![Compact Deck with elapsed time, progress and levels for both channels](deck.png)
 
@@ -15,25 +15,33 @@ We measured the Linux release build with the Russian interface on Debian 13 unde
 | Full (640 × 480) | 27.97 and 27.93 MiB | 0 ms in both runs |
 | Deck (480 × 144) | 25.55 and 27.23 MiB | 10 ms (0.017%) and 0 ms |
 
-The [ARM64 package running under QEMU](linux-arm64.png) shows the smaller Deck at 125% scaling.
+At 960 × 640 the current layout used 29.4 MiB and 4 ms of CPU time over 30 idle seconds. Version 0.1.10, measured alongside it, used 29.6 MiB and 4 ms.
+
+The [ARM64 package running under QEMU](linux-arm64.png) shows the smaller Deck of an earlier version at 125% scaling.
+
+## Themes
+
+The settings page shows a preview of every theme. The last one was added from a JSON file. Artwork colors are off here, so the accent comes from the selected theme.
+
+![Settings with previews of the eight included themes and an imported one](themes.png)
 
 ## Server libraries
 
-The desktop screenshots use local Jellyfin test fixtures. Select a library to browse albums with cover art, look up an artist or open the track list.
+The desktop screenshots use local Navidrome and Jellyfin test servers. Select a library in the sidebar to browse albums with cover art, look up an artist or open the track list.
 
 ![Music library showing album covers and the Artists, Albums and Tracks tabs](library-albums.png)
 
-In the larger test collection, the first page shows 200 tracks. Searching for “Melody 233” finds the track without loading the next page first.
+**All libraries** combines every connected server. The line below each title names the server.
 
-![All libraries selected with Albums, Live Sessions and Archive in the sidebar](libraries.png)
+![All libraries selected with two connected servers in the sidebar](libraries.png)
 
-![A search for Melody 233 across all three libraries](library-search.png)
+![A search for “tide” finds the track on both servers](library-search.png)
 
 Separate tests with Jellyfin 12.4.0 and Navidrome 0.65.0 used two libraries containing 235 and 3 FLAC files. Both servers returned track 233 in the larger library, excluded it from the other library and streamed the original bytes. Searches by artist and album returned all 238 tracks.
 
 ## Language selection
 
-The Linux player switched between German and Russian without restarting. On the next launch, it retained Russian even with a German system locale. The main playback screenshots above use English. The examples below include earlier builds with German controls.
+The Linux player switched between German and Russian without restarting. On the next launch, it retained Russian even with a German system locale. The main playback screenshots above use English.
 
 | German in Settings | Russian with the menu open |
 |---|---|
@@ -53,7 +61,7 @@ The English player resumed a sample book at 22.5 seconds. Selecting its last cha
 
 ## Windows
 
-The screenshots show the x64 installer and the installed app running under Wine. Setup installs for the current user. The [ARM64 rendering test at 150%](windows-arm64.png) comes from a CI run on Windows 11 ARM64.
+These captures show the layout before the sidebar was added. They include the x64 installer and the installed app running under Wine. Setup installs for the current user. The [ARM64 rendering test at 150%](windows-arm64.png) comes from a CI run on Windows 11 ARM64.
 
 ![Windows installer destination folder](windows-setup.png)
 
@@ -67,7 +75,7 @@ The Windows player retained the selected language after restart. We checked the 
 
 ## macOS
 
-The native rendering tests in CI show the “Contour” preset in the smallest wide window. These screenshots come from the Slint example. DMG verification is separate.
+The native rendering tests in CI show the “Contour” preset in the smallest wide window. These screenshots come from the Slint example of an earlier version. DMG verification is separate.
 
 | Apple Silicon at 125% | Intel at 150% |
 |---|---|

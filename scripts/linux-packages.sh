@@ -28,7 +28,8 @@ mkdir -p "$root/usr/share/applications" "$root/usr/share/doc/ferrodeck"
 {
     printf 'FerroDeck is licensed under the MIT License or the Apache License 2.0, at your option.\n'
     printf 'The embedded B612 Mono fonts are licensed under the SIL Open Font License 1.1.\n'
-    for license in LICENSE-MIT LICENSE-APACHE apps/desktop/fonts/OFL.txt; do
+    printf 'The Opus decoder (libopus) is licensed under the BSD 3-Clause License.\n'
+    for license in LICENSE-MIT LICENSE-APACHE apps/desktop/fonts/{OFL,OPUS}.txt; do
         printf '\n%s\n\n' '----------------------------------------------------------------------'
         cat "$license"
     done
@@ -71,7 +72,7 @@ Name: ferrodeck
 Version: $version
 Release: 1
 Summary: $summary
-License: (MIT OR Apache-2.0) AND OFL-1.1
+License: (MIT OR Apache-2.0) AND OFL-1.1 AND BSD-3-Clause
 URL: $url
 Requires: libX11.so.6()(64bit)
 Requires: libXcursor.so.1()(64bit)
@@ -114,6 +115,7 @@ size = $size
 arch = $cpu
 license = MIT OR Apache-2.0
 license = OFL-1.1
+license = BSD-3-Clause
 depend = glibc
 depend = gcc-libs
 depend = alsa-lib

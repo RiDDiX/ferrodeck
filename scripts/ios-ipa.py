@@ -31,7 +31,7 @@ with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as ipa:
             ipa.write(path, prefix + str(path.relative_to(app)))
 
 with zipfile.ZipFile(output) as ipa:
-    for name in ["Info.plist", "OFL.txt", *info["UIAppFonts"]]:
+    for name in ["Info.plist", "OFL.txt", "OPUS.txt", *info["UIAppFonts"]]:
         if not ipa.getinfo(prefix + name).file_size:
             sys.exit(f"Empty resource: {name}")
     if not (ipa.getinfo(prefix + "FerroDeck").external_attr >> 16 & 0o111) or ipa.testzip():

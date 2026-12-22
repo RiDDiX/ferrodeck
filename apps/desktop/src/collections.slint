@@ -1,6 +1,6 @@
 import { I18n } from "i18n.slint";
-import { LineEdit, ListView, ComboBox, CheckBox } from "std-widgets.slint";
-import { Theme, LightEdge, Button, Action, Icon, Mono } from "controls.slint";
+import { LineEdit, ListView, ComboBox } from "std-widgets.slint";
+import { Theme, Button, Action, Icon, Small, Switch, Title } from "controls.slint";
 
 export enum CollectionAction {
     select, create-list, rename, delete-list, add, remove, reorder, play, import-file, export-file
@@ -98,7 +98,7 @@ export component PlaylistPicker inherits FocusScope {
             Text { text: CollectionState.song; color: Theme.dim; height: 20px; font-size: 14px; overflow: elide; }
             if CollectionState.loading : Hint { text: I18n.tr("Loading…"); height: 26px; }
             if root.choosing && !root.server && CollectionState.service != "" : Button {
-                label: I18n.tr("Server playlists") + "  ·  " + CollectionState.service; selected: true;
+                label: I18n.tr("Server playlists") + "  ·  " + CollectionState.service; outline: true;
                 clicked => { root.server = true; close.focus(); CollectionState.load-server(); }
             }
             if root.choosing && root.names.length > 0 : ListView {
@@ -138,7 +138,7 @@ export component PlaylistPicker inherits FocusScope {
             Rectangle { vertical-stretch: 1; max-height: 34px; }
             HorizontalLayout {
                 height: 32px; spacing: 6px; alignment: end;
-                if root.added && !root.server : Button { label: I18n.tr("Undo"); selected: true; clicked => { CollectionState.save(0, ""); } }
+                if root.added && !root.server : Button { label: I18n.tr("Undo"); outline: true; clicked => { CollectionState.save(0, ""); } }
                 close := Button { label: root.added ? I18n.tr("Done") : I18n.tr("Cancel"); primary: root.added; clicked => { CollectionState.dismiss-picker(); } }
                 if root.choosing : Button {
                     label: I18n.tr("New playlist"); primary: true;
@@ -171,9 +171,9 @@ component CacheSettings inherits FocusScope {
     Timer { interval: 1s; running: root.active && !root.confirm; triggered => { CollectionState.refresh(); } }
     VerticalLayout {
         visible: !root.confirm;
-        width: min(460px, parent.width - 24px);
-        alignment: center; spacing: 8px;
-        Heading { height: 24px; text: I18n.tr("Offline and streaming cache"); }
+        x: 0px; width: min(460px, parent.width);
+        alignment: start; spacing: 12px;
+        Title { height: 40px; text: I18n.tr("Offline and streaming cache"); }
         HorizontalLayout {
             height: 32px; spacing: 8px;
             limit := ComboBox {
@@ -187,19 +187,19 @@ component CacheSettings inherits FocusScope {
                 text: CollectionState.custom; accessible-label: I18n.tr("Custom size in MB");
             }
         }
-        automatic := CheckBox {
-            text: I18n.tr("Cache tracks as you listen"); font-size: 13px;
+        automatic := Switch {
+            label: I18n.tr("Cache tracks as you listen");
             checked: CollectionState.automatic;
             enabled: limit.current-index != 0;
         }
-        Rectangle { height: 4px; background: Theme.rail;
-            Rectangle { x: 0px; width: CollectionState.used * parent.width; background: Theme.accent; }
+        Rectangle { height: 4px; border-radius: 2px; background: Theme.rail;
+            Rectangle { x: 0px; border-radius: 2px; width: CollectionState.used * parent.width; background: Theme.accent; }
         }
-        Mono { height: 18px; text: CollectionState.usage; color: Theme.text; }
-        Mono { height: 16px; text: CollectionState.details; }
+        Small { height: 18px; text: CollectionState.usage; color: Theme.text; horizontal-alignment: left; }
+        Small { height: 16px; text: CollectionState.details; horizontal-alignment: left; }
         HorizontalLayout {
             alignment: space-between; height: 32px;
-            Button { label: I18n.tr("Clear cache"); selected: true; clicked => { root.disable = false; root.confirm = true; } }
+            Button { label: I18n.tr("Clear cache"); outline: true; clicked => { root.disable = false; root.confirm = true; } }
             Button {
                 label: I18n.tr("Apply"); primary: true;
                 clicked => {
@@ -225,7 +225,7 @@ component CacheSettings inherits FocusScope {
             alignment: center; spacing: 8px;
             Button { label: I18n.tr("Cancel"); clicked => { root.confirm = false; } }
             Button {
-                label: root.disable ? I18n.tr("Disable") : I18n.tr("Clear cache"); selected: true;
+                label: root.disable ? I18n.tr("Disable") : I18n.tr("Clear cache"); outline: true;
                 clicked => {
                     if root.disable { CollectionState.configure(0, "", automatic.checked); }
                     else { CollectionState.clear(); }
@@ -276,9 +276,9 @@ component Playlists inherits FocusScope {
     }
 
     if root.dialog == Dialog.none : VerticalLayout {
-        padding: 12px; spacing: 8px;
+        spacing: 8px;
         HorizontalLayout {
-            height: 32px; spacing: 4px;
+            height: 40px; spacing: 4px; padding-top: 4px; padding-bottom: 4px;
             if !root.overview : Action {
                 label: root.adding ? I18n.tr("Back to playlist") : I18n.tr("All playlists");
                 icon: "M14 5 L7 12 L14 19";
@@ -287,9 +287,9 @@ component Playlists inherits FocusScope {
                     else { CollectionState.edit(CollectionAction.select, -1, 0, ""); }
                 }
             }
-            Heading { text: root.overview ? I18n.tr("My playlists") : root.adding ? (root.compact ? I18n.tr("Add tracks") : I18n.tr("Add from queue")) : root.name; }
+            Title { horizontal-stretch: 1; text: root.overview ? I18n.tr("My playlists") : root.adding ? (root.compact ? I18n.tr("Add tracks") : I18n.tr("Add from queue")) : root.name; }
             if root.overview : Button {
-                label: I18n.tr("Import"); selected: true;
+                label: I18n.tr("Import"); outline: true;
                 clicked => { CollectionState.edit(CollectionAction.import-file, 0, 0, ""); }
             }
             if root.overview : Button {
@@ -297,7 +297,7 @@ component Playlists inherits FocusScope {
                 clicked => { root.dialog = Dialog.create-list; }
             }
             if !root.overview && !root.adding : Button {
-                label: I18n.tr("Export"); selected: true;
+                label: I18n.tr("Export"); outline: true;
                 clicked => { root.dialog = Dialog.export-file; }
             }
             if !root.overview && !root.adding : Action {
@@ -309,7 +309,6 @@ component Playlists inherits FocusScope {
                 clicked => { root.dialog = Dialog.delete-list; }
             }
         }
-        Rectangle { height: 1phx; background: Theme.line; }
         if root.rows.length == 0 : Hint {
             vertical-stretch: 1;
             text: root.overview ? I18n.tr("Create a playlist or import an M3U8 or JSON file.")
@@ -323,14 +322,14 @@ component Playlists inherits FocusScope {
             changed overview => { self.content-y = 0px; }
             changed adding => { self.content-y = 0px; }
             for row[i] in root.rows : Rectangle {
-                height: 44px;
+                height: 48px; border-radius: 8px;
                 background: root.dragging == i || caption.has-hover ? Theme.hover : transparent;
                 if root.target == i && root.dragging != i : Rectangle {
                     y: root.dragging < i ? parent.height - 2px : 0px;
                     height: 2px; background: Theme.accent;
                 }
                 HorizontalLayout {
-                    spacing: 4px; padding-top: 6px; padding-bottom: 6px;
+                    spacing: 4px; padding: 8px; padding-top: 7px; padding-bottom: 7px;
                     if !root.adding : Rectangle {
                         width: 24px;
                         Icon {
@@ -341,7 +340,7 @@ component Playlists inherits FocusScope {
                             mouse-cursor: move;
                             moved => {
                                 if self.pressed {
-                                    root.target = clamp(i + round((self.mouse-y - self.pressed-y) / 44px), 0, root.rows.length - 1);
+                                    root.target = clamp(i + round((self.mouse-y - self.pressed-y) / 48px), 0, root.rows.length - 1);
                                 }
                             }
                             pointer-event(event) => {
@@ -397,12 +396,12 @@ component Playlists inherits FocusScope {
         }
         HorizontalLayout {
             height: 32px; spacing: 6px;
-            Mono {
+            Small {
                 text: root.overview ? I18n.arg("Playlists: %1", root.rows.length) : I18n.arg("Tracks: %1", CollectionState.tracks.length);
                 horizontal-alignment: left; horizontal-stretch: 1;
             }
             if !root.adding && !root.overview && root.current >= 0 : Button {
-                label: root.compact ? I18n.tr("+ Current") : I18n.tr("Add current track"); selected: true;
+                label: root.compact ? I18n.tr("+ Current") : I18n.tr("Add current track"); outline: true;
                 clicked => { CollectionState.edit(CollectionAction.add, root.current, 0, ""); }
             }
             if !root.overview && (root.adding || root.titles.length > 0) : Button {
@@ -433,11 +432,11 @@ component Playlists inherits FocusScope {
             alignment: center; spacing: 8px;
             Button { label: I18n.tr("Cancel"); clicked => { root.dialog = Dialog.none; } }
             if root.dialog == Dialog.export-file : Button {
-                label: "M3U8"; selected: true;
+                label: "M3U8"; outline: true;
                 clicked => { if CollectionState.edit(CollectionAction.export-file, 0, 0, "") { root.dialog = Dialog.none; } }
             }
             if root.dialog == Dialog.export-file : Button {
-                label: "JSON"; selected: true;
+                label: "JSON"; outline: true;
                 clicked => { if CollectionState.edit(CollectionAction.export-file, 1, 0, "") { root.dialog = Dialog.none; } }
             }
             if root.dialog != Dialog.export-file : Button {
@@ -453,9 +452,6 @@ export component Collections inherits Rectangle {
     in property <bool> active: true;
     in property <[string]> titles;
     in property <int> current;
-    background: Theme.glass;
-    border-radius: 10px;
-    LightEdge { inset: 10px; }
     if root.settings : CacheSettings { active: root.active; }
     if !root.settings && CollectionState.error != "" : Hint { text: I18n.tr("Playlists unavailable.") + " " + I18n.tr(CollectionState.error); }
     if !root.settings && CollectionState.error == "" : Playlists { titles: root.titles; current: root.current; }

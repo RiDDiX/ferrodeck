@@ -20,11 +20,11 @@ fn check_frame(ui: &PlayerWindow, width: u32, height: u32, scale: f32) {
     let px = |value: u32| (value as f32 * scale).round() as usize;
     let pixel = |x, y| frame.as_slice()[y * w as usize + x];
     let (x, y) = if width == 640 {
-        (320, 420)
+        (320, height - 26)
     } else if height == 480 {
-        (width / 2, height - 30)
+        (106, height - 26)
     } else {
-        (60, height - 24)
+        (64, height - 24)
     };
     let play = pixel(px(x), px(y));
     assert_eq!([play.r, play.g, play.b], [6, 33, 29], "Missing play icon");
@@ -37,9 +37,9 @@ fn check_frame(ui: &PlayerWindow, width: u32, height: u32, scale: f32) {
     }
     if width == 640 {
         // Every pixel column between the axes must contain the curve accent.
-        for x in px(74)..px(602) {
+        for x in px(50)..px(626) {
             assert!(
-                (px(98)..px(178)).any(|y| {
+                (px(116)..px(196)).any(|y| {
                     let p = pixel(x, y);
                     p.g.saturating_sub(p.r) > 58
                 }),
@@ -48,9 +48,9 @@ fn check_frame(ui: &PlayerWindow, width: u32, height: u32, scale: f32) {
         }
         ui.invoke_preset(0);
         let neutral = window.take_snapshot().unwrap();
-        for x in px(74)..px(602) {
+        for x in px(50)..px(626) {
             assert!(
-                (px(136)..=px(140)).any(|y| {
+                (px(154)..=px(158)).any(|y| {
                     let p = neutral.as_slice()[y * w as usize + x];
                     p.g.saturating_sub(p.r) > 58
                 }),

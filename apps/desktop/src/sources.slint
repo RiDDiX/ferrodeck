@@ -1,7 +1,7 @@
 import { I18n } from "i18n.slint";
 import { RemoteView, RemotePanel } from "remote.slint";
-import { CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
-import { LightEdge, Theme, Button, Mono } from "controls.slint";
+import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
+import { Theme, Button, Small, Switch, Title } from "controls.slint";
 
 export struct Source {
     name: string,
@@ -56,20 +56,23 @@ export component Sources inherits Rectangle {
     private property <bool> pin: plex || service.name == "Jellyfin";
     private property <bool> opensubsonic: service.name == "OpenSubsonic";
     private property <bool> direct: pin || service.name == "WebDAV" || opensubsonic || service.name == "Navidrome" || service.name == "Airsonic" || service.name == "Emby" || service.name == "Audiobookshelf";
+    if !root.narrow || root.selected < 0 : Title { x: 0px; y: 0px; height: 40px; text: I18n.tr("Sources"); }
     if !root.narrow || root.selected < 0 : ListView {
         x: 0px;
-        width: root.narrow ? parent.width : 320px;
+        y: 48px; height: parent.height - self.y;
+        width: root.narrow ? parent.width : 292px;
         for s[i] in root.services : Rectangle {
-            height: 44px;
-            background: i == (root.narrow ? root.selected : max(0, root.selected)) ? Theme.hover : tap.has-hover ? Theme.panel : Theme.base;
+            x: 0px; width: parent.width - 12px; height: 44px; border-radius: 8px;
+            private property <bool> current: i == (root.narrow ? root.selected : max(0, root.selected));
+            background: current ? Theme.active : tap.has-hover ? Theme.hover : transparent;
             accessible-role: button;
             accessible-label: s.name + ", " + I18n.tr(s.method);
             accessible-action-default => { root.selected = i; }
             HorizontalLayout {
                 padding-left: 12px; padding-right: 12px;
                 Text {
-                    text: s.name; font-size: 14px; font-weight: 600;
-                    color: i == (root.narrow ? root.selected : max(0, root.selected)) ? Theme.accent : Theme.text;
+                    text: s.name; font-size: 14px; font-weight: 500;
+                    color: current ? Theme.accent : Theme.text;
                     vertical-alignment: center;
                 }
                 Text {
@@ -86,18 +89,18 @@ export component Sources inherits Rectangle {
                     return reject;
                 }
             }
-            if focus.has-focus : Rectangle { border-width: 2px; border-color: Theme.accent; }
+            if focus.has-focus : Rectangle { border-radius: 8px; border-width: 2px; border-color: Theme.accent; }
         }
     }
     if !root.narrow || root.selected >= 0 : Rectangle {
-        x: root.narrow ? 0px : 336px;
+        x: root.narrow ? 0px : 304px;
+        y: root.narrow ? 0px : 48px; height: parent.height - self.y;
         width: parent.width - self.x;
-        background: Theme.glass;
-        LightEdge { inset: 8px; }
-        border-radius: 8px;
+        background: Theme.panel;
+        border-radius: 12px;
         VerticalLayout {
             alignment: root.service.name == "Music Assistant" && RemotePanel.zones.length > 0 ? LayoutAlignment.stretch : LayoutAlignment.start;
-            padding: 14px; spacing: 8px;
+            padding: 20px; spacing: 10px;
             HorizontalLayout {
                 height: 32px;
                 Text {
@@ -106,7 +109,7 @@ export component Sources inherits Rectangle {
                     color: Theme.text; vertical-alignment: center;
                 }
                 if root.narrow : Button {
-                    label: I18n.tr("All sources"); selected: true;
+                    label: I18n.tr("All sources"); outline: true;
                     clicked => { root.selected = -1; }
                 }
             }
@@ -119,12 +122,12 @@ export component Sources inherits Rectangle {
             if root.plex && (PlexLogin.saved || PlexLogin.status != "") && !root.online && !PlexLogin.busy && root.pending == "" : VerticalLayout {
                 spacing: 8px;
                 Button { label: I18n.tr("Retry saved sign-in"); primary: true; clicked => { PlexLogin.restore(); } }
-                if PlexLogin.saved : Button { label: I18n.tr("Forget saved sign-in"); clicked => { PlexLogin.forget(); } }
+                if PlexLogin.saved : Button { label: I18n.tr("Forget saved sign-in"); outline: true; clicked => { PlexLogin.forget(); } }
             }
             if root.service.offline && root.pending == "" : VerticalLayout {
                 spacing: 8px;
                 Button { label: I18n.tr("Retry saved sign-in"); primary: true; clicked => { AccountLogin.restore(max(0, root.selected)); } }
-                Button { label: I18n.tr("Forget saved sign-in"); clicked => { AccountLogin.forget(max(0, root.selected)); } }
+                Button { label: I18n.tr("Forget saved sign-in"); outline: true; clicked => { AccountLogin.forget(max(0, root.selected)); } }
             }
             if root.direct && (!root.online || root.adding) && root.pending == "" && !(root.plex && (PlexLogin.saved || PlexLogin.busy)) : VerticalLayout {
                 spacing: 8px;
@@ -147,12 +150,12 @@ export component Sources inherits Rectangle {
                         ? I18n.tr("API key") : I18n.tr("Password");
                     accessible-label: self.placeholder-text;
                 }
-                if root.plex && PlexLogin.enabled : CheckBox {
-                    text: I18n.tr("Remember Plex on this device");
+                if root.plex && PlexLogin.enabled : Switch {
+                    label: I18n.tr("Remember Plex on this device");
                     checked <=> PlexLogin.remember;
                 }
-                if !root.plex && AccountLogin.enabled : CheckBox {
-                    text: I18n.tr("Remember this sign-in on this device");
+                if !root.plex && AccountLogin.enabled : Switch {
+                    label: I18n.tr("Remember this sign-in on this device");
                     checked <=> AccountLogin.remember;
                 }
                 Button {
@@ -165,12 +168,12 @@ export component Sources inherits Rectangle {
                     }
                 }
             }
-            if root.pending == root.service.name && root.code != "" : Mono {
+            if root.pending == root.service.name && root.code != "" : Small {
                 height: 34px; text: root.code; font-size: 22px; color: Theme.accent;
             }
             if root.direct && !root.plex && root.online && root.pending == "" : Button {
                 label: root.adding ? I18n.tr("Cancel") : I18n.tr("Add another server");
-                selected: true;
+                outline: true;
                 clicked => { root.adding = !root.adding; }
             }
             if root.online && !root.adding && root.pending != root.service.name && root.service.accounts.length > 1 : ComboBox {
@@ -182,7 +185,7 @@ export component Sources inherits Rectangle {
             if root.online && !root.adding && root.pending != root.service.name : Button { label: I18n.tr("Show libraries"); primary: true; clicked => { root.browse(max(0,root.selected), root.scope); } }
             if root.direct && !root.adding && (root.online || root.pending == root.service.name) && !(root.plex && PlexLogin.busy) : Button {
                 label: root.pending != root.service.name ? I18n.arg("Disconnect %1", root.service.name) : I18n.tr("Cancel sign-in");
-                selected: true;
+                outline: true;
                 clicked => { root.disconnect(max(0,root.selected), root.scope); root.account = 0; }
             }
             if root.service.external || (root.service.name == "Plex" && root.pending == "Plex" && root.code != "") : Button {

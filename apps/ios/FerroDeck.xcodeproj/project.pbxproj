@@ -40,6 +40,7 @@
 		101000000000000000000005 = {isa = PBXBuildFile; fileRef = 102000000000000000000005; };
 		101000000000000000000006 = {isa = PBXBuildFile; fileRef = 102000000000000000000006; };
 		101000000000000000000007 = {isa = PBXBuildFile; fileRef = 102000000000000000000007; };
+		101000000000000000000017 = {isa = PBXBuildFile; fileRef = 102000000000000000000023; };
 		101000000000000000000008 = {isa = PBXBuildFile; fileRef = 102000000000000000000008; };
 		102000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FerroDeckApp.swift; sourceTree = "<group>"; };
 		102000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Player.swift; sourceTree = "<group>"; };
@@ -48,6 +49,7 @@
 		102000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = file; path = "../desktop/fonts/B612Mono-Regular.ttf"; sourceTree = "<group>"; };
 		102000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = file; path = "../desktop/fonts/B612Mono-Bold.ttf"; sourceTree = "<group>"; };
 		102000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = text; path = "../desktop/fonts/OFL.txt"; sourceTree = "<group>"; };
+		102000000000000000000023 = {isa = PBXFileReference; lastKnownFileType = text; path = "../desktop/fonts/OPUS.txt"; sourceTree = "<group>"; };
 		102000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Display.swift; sourceTree = "<group>"; };
 		102000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		102000000000000000000010 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = FerroDeck.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -61,7 +63,7 @@
 				102000000000000000000004, 102000000000000000000009,
 				109000000000000000000001, 109000000000000000000002,
 				102000000000000000000005, 102000000000000000000006,
-				102000000000000000000007, 102000000000000000000011, 102000000000000000000014, 103000000000000000000002,
+				102000000000000000000007, 102000000000000000000023, 102000000000000000000011, 102000000000000000000014, 103000000000000000000002,
 			);
 			sourceTree = "<group>";
 		};
@@ -105,7 +107,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				101000000000000000000005, 101000000000000000000006,
-				101000000000000000000007, 101000000000000000000014,
+				101000000000000000000007, 101000000000000000000017, 101000000000000000000014,
 				101000000000000000000015, 101000000000000000000016,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -5,9 +5,10 @@ fn main() {
         let res = out.join("ferrodeck.res");
         println!("cargo:rerun-if-changed=FerroDeck.ico");
         println!("cargo:rerun-if-changed=fonts/OFL.txt");
+        println!("cargo:rerun-if-changed=fonts/OPUS.txt");
         std::fs::write(
             &rc,
-            "1 ICON \"FerroDeck.ico\"\n2 RCDATA \"fonts/OFL.txt\"\n",
+            "1 ICON \"FerroDeck.ico\"\n2 RCDATA \"fonts/OFL.txt\"\n3 RCDATA \"fonts/OPUS.txt\"\n",
         )
         .unwrap();
         let status = std::process::Command::new("llvm-rc")

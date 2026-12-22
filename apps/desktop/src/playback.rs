@@ -23,6 +23,10 @@ use crate::{
 
 pub enum Command {
     Restore,
+    /// Show the playing queue again after browsing.
+    Queue,
+    /// Wakes the worker to write changed settings.
+    Settings,
     Files(Vec<PathBuf>),
     Folder(PathBuf),
     Scanned(Weak<()>, crate::folder::Scan),
@@ -99,21 +103,21 @@ fn entry(scope: &str, t: &Track) -> Entry {
 
 fn captions(start: usize, rows: &[Entry], library: i32) -> impl Iterator<Item = ResultRow> {
     rows.iter().enumerate().map(move |(offset, t)| {
-        let mut caption = t.title.clone();
         let service = t.provider.split('-').next().unwrap_or_default();
-        for field in [
+        let detail = [
             t.artist.as_str(),
-            if library >= 0 { &t.album } else { "" },
+            &t.album,
             if library == 0 { service } else { "" },
-        ] {
-            if !field.is_empty() {
-                caption.push_str("  ·  ");
-                caption.push_str(field);
-            }
-        }
+        ];
         ResultRow {
             original: (start + offset) as i32,
-            caption: caption.into(),
+            title: t.title.as_str().into(),
+            detail: detail
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ·  ")
+                .into(),
         }
     })
 }
@@ -152,10 +156,9 @@ fn added_pages_preserve_captions_and_catalog_indices() {
     update_rows(&rows, &catalog, 0, vec![track("First")], 0);
     update_rows(&rows, &catalog, 1, vec![track("Second")], 0);
     assert_eq!(rows.row_count(), 2);
-    assert_eq!(
-        rows.row_data(0).unwrap().caption,
-        "First  ·  Artist  ·  Album  ·  Plex"
-    );
+    let first = rows.row_data(0).unwrap();
+    assert_eq!(first.title, "First");
+    assert_eq!(first.detail, "Artist  ·  Album  ·  Plex");
     let second = rows.row_data(1).unwrap();
     assert_eq!(second.original, 1);
     assert_eq!(
@@ -178,10 +181,13 @@ fn file_tags_replace_only_the_scanned_rows() {
     let catalog = Mutex::new(files);
     update_rows(&rows, &catalog, 1, vec![tag], -1);
     assert_eq!(rows.row_count(), 2);
-    assert_eq!(rows.row_data(0).unwrap().caption, "one");
+    assert_eq!(rows.row_data(0).unwrap().title, "one");
     let second = rows.row_data(1).unwrap();
     assert_eq!(second.original, 1);
-    assert_eq!(second.caption, "Two  ·  Artist");
+    assert_eq!(
+        (second.title.as_str(), second.detail.as_str()),
+        ("Two", "Artist  ·  Album")
+    );
     assert_eq!(catalog.lock().unwrap()[1].title, "Two");
 }
 
@@ -285,6 +291,11 @@ struct Playback {
     transfer: Option<Transfer>,
     last_position: u64,
     monitoring: bool,
+}
+
+fn source(track: &Entry) -> &str {
+    let name = track.provider.split('-').next().unwrap_or_default();
+    if name.is_empty() { "Local" } else { name }
 }
 
 impl Playback {
@@ -529,7 +540,7 @@ impl Playback {
         }
     }
 
-    fn clear(&mut self) {
+    fn stop(&mut self) {
         self.save_position(true);
         self.reading = None;
         if let Some(transfer) = self.transfer.take() {
@@ -538,13 +549,33 @@ impl Playback {
         self.player.stop();
         self.monitoring = false;
         self.last_position = u64::MAX;
+    }
+
+    fn clear(&mut self) {
+        self.stop();
+        self.show_pending(Entry::default());
+        self.update(|ui| {
+            ui.set_track(Default::default());
+            ui.set_current(-1);
+        });
+    }
+
+    /// Show what the queue knows about a track until it has loaded.
+    fn show_pending(&self, track: Entry) {
         let catalog = self.catalog.clone();
         self.update(move |ui| {
             *catalog.playing.lock().unwrap() = None;
             ui.global::<CollectionState>().set_playing_saved(false);
-            ui.set_track(Default::default());
+            let mut view = crate::NowPlaying {
+                source: source(&track).into(),
+                title: track.title.into(),
+                artist: track.artist.into(),
+                album: track.album.into(),
+                ..Default::default()
+            };
+            view.keep_cover(&ui.get_track());
+            ui.set_track(view);
             ui.set_chapters(Default::default());
-            ui.set_current(-1);
             ui.set_total("–:––".into());
             ui.set_seekable(false);
             ui.set_message("".into());
@@ -556,7 +587,8 @@ impl Playback {
         if !self.active[index].provider.is_empty() {
             self.stream(index, None, false);
         } else {
-            self.clear();
+            self.stop();
+            self.update(|ui| ui.set_chapters(Default::default()));
             let path = Path::new(&self.active[index].path);
             let start = self.resume.as_ref().map_or(0., |r| r.seconds);
             let error = self.player.open(path, start).err();
@@ -578,7 +610,8 @@ impl Playback {
         let previous = seconds.and_then(|_| self.reading.as_ref().map(|r| r.book.clone()));
         // A restored track stays on screen until its source is back.
         if self.resume.is_none() || self.remote(index).is_some() {
-            self.clear();
+            self.stop();
+            self.show_pending(self.active[index].clone());
         }
         let Some((lib, track)) = self.remote(index) else {
             self.update(|ui| ui.set_message("Connect the source or match the track again.".into()));
@@ -596,7 +629,9 @@ impl Playback {
         let tx = self.tx.clone();
         self.update(move |ui| {
             ui.set_current(row);
-            ui.set_message("Loading track…".into());
+            let mut view = ui.get_track();
+            view.format = crate::tr(&ui, "Loading track…").into();
+            ui.set_track(view);
         });
         thread::spawn(move || {
             let result =
@@ -632,17 +667,14 @@ impl Playback {
             .current()
             .and_then(|i| self.active.get(i))
             .cloned();
-        let source = playing
-            .as_ref()
-            .and_then(|t| t.provider.split('-').next())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Local")
-            .to_owned();
+        let source = playing.as_ref().map_or("Local", source).to_owned();
         self.update(move |ui| {
             *catalog.playing.lock().unwrap() = playing;
             ui.global::<CollectionState>().invoke_refresh_saved(true);
             ui.set_current(index);
-            ui.set_track(meta.view(&source));
+            let mut view = meta.view(&source);
+            view.keep_cover(&ui.get_track());
+            ui.set_track(view);
             ui.set_total(
                 duration
                     .map(|d| clock(d.round() as u64))
@@ -719,6 +751,7 @@ impl Playback {
         let title = title.to_owned();
         let query = location.query().to_owned();
         self.location = location;
+        self.show_libraries();
         let cache = self.cache.clone();
         self.update(move |ui| {
             ui.set_searching(true);
@@ -739,14 +772,6 @@ impl Playback {
             if !sessions.is_empty() {
                 library::thumbnails(&ui, sessions, cache);
             }
-            let names: Vec<SharedString> = std::iter::once(SharedString::default())
-                .chain(
-                    libraries
-                        .into_iter()
-                        .map(|l| format!("{}  ·  {}", l.service, l.name).into()),
-                )
-                .collect();
-            ui.set_library_names(names.as_slice().into());
             ui.set_library_index(index);
             ui.set_search_term(query.into());
             ui.set_has_more(false);
@@ -765,6 +790,29 @@ impl Playback {
             if let Some(tx) = tx.upgrade() {
                 let _ = tx.send(Command::Results(Box::new(search), result, append));
             }
+        });
+    }
+
+    fn show_libraries(&self) {
+        let libraries = self.browser.libraries();
+        self.update(move |ui| {
+            let names: Vec<crate::ResultRow> = libraries
+                .into_iter()
+                .map(|l| crate::ResultRow {
+                    detail: if l.name == l.service {
+                        Default::default()
+                    } else {
+                        l.service.into()
+                    },
+                    title: l.name.into(),
+                    ..Default::default()
+                })
+                .collect();
+            // The first entry searches all libraries.
+            let all = (!names.is_empty()).then(crate::ResultRow::default);
+            ui.set_library_names(ModelRc::new(VecModel::from_iter(
+                all.into_iter().chain(names),
+            )));
         });
     }
 
@@ -817,6 +865,7 @@ impl Playback {
         }
         match command {
             Command::Restore => self.restore(),
+            Command::Queue => self.browse(&self.name.clone(), self.active.clone()),
             Command::CancelFolder => (),
             Command::Folder(path) => {
                 let live = Arc::downgrade(self.folder.insert(Arc::new(())));
@@ -900,6 +949,7 @@ impl Playback {
                     self.browser.add(source);
                 }
                 self.show_accounts(name);
+                self.show_libraries();
                 if browse {
                     let index = self
                         .browser
@@ -1015,6 +1065,7 @@ impl Playback {
                     .browser
                     .remove(if scope.is_empty() { name } else { &scope });
                 self.show_accounts(name);
+                self.show_libraries();
                 if !sources.is_empty() {
                     let removed = |track: &Entry| {
                         sources.iter().any(|lib| lib.matches_scope(&track.provider))
@@ -1224,7 +1275,12 @@ impl Playback {
                     }
                     Err(e) => {
                         self.transfer = None;
-                        self.update(move |ui| ui.set_message(e.into()));
+                        self.update(move |ui| {
+                            let mut view = ui.get_track();
+                            view.format = Default::default();
+                            ui.set_track(view);
+                            ui.set_message(e.into());
+                        });
                     }
                 }
             }
@@ -1294,7 +1350,7 @@ impl Playback {
             Command::Spectrum(enabled) => self.spectrum = enabled,
             Command::Visible(value) => self.visible = value,
             Command::Eq(bands, preamp) => self.player.set_eq(bands, preamp),
-            Command::Finished => (), // Check the current output below, including after a late wakeup.
+            Command::Finished | Command::Settings => (), // Check the current output below, including after a late wakeup.
             Command::Close => unreachable!(),
         }
     }

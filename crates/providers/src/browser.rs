@@ -948,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn navidrome_pages_artists_and_fetches_one_discography_with_a_single_folder() {
+    fn navidrome_pages_artist_search_and_fetches_one_discography_with_a_single_folder() {
         let artists: Vec<_> = (1..=crate::LIMIT)
             .map(|id| json!({"id":id,"name":"Artist"}))
             .collect();
@@ -972,7 +972,7 @@ mod tests {
         let lib = browser.libraries().remove(0);
         for more in [false, true] {
             let mut page = browser
-                .catalog(Some(lib.clone()), LibraryView::Artists, "", "", more)
+                .catalog(Some(lib.clone()), LibraryView::Artists, "", "Art", more)
                 .unwrap();
             let hits = page.fetch().unwrap();
             assert_eq!(page.items.len(), if more { 1 } else { crate::LIMIT });
@@ -984,7 +984,7 @@ mod tests {
         albums.fetch().unwrap();
         assert_eq!(albums.items[0].title, "Sky");
         let requests = worker.join().unwrap();
-        assert!(requests[3].contains("musicFolderId=7&artistCount=200&artistOffset=200"));
+        assert!(requests[3].contains("query=Art&musicFolderId=7&artistCount=200&artistOffset=200"));
         assert!(requests[4].contains("getArtist.view"));
         assert!(requests[4].ends_with("&id=201"));
     }

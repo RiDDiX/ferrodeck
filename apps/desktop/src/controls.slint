@@ -1,20 +1,41 @@
+export struct Scheme {
+    name: string,
+    light: bool,
+    base: color,
+    panel: color,
+    hover: color,
+    line: color,
+    rail: color,
+    text: color,
+    dim: color,
+    accent: color,
+    on-accent: color,
+    // The accent on the dark display.
+    glow: color,
+}
+
 export global Theme {
-    in-out property <bool> light;
-    out property <color> base: light ? #f3f5f6 : #10151b;
-    out property <color> panel: light ? #fff : #19212a;
-    out property <color> glass: light ? #ffffffd6 : #202a35cc;
-    out property <color> shine: light ? #ffffffa6 : #ffffff29;
-    out property <color> hover: light ? #e9edef : #29343f;
-    out property <color> line: light ? #cbd3d7 : #343c42;
-    out property <color> rail: light ? #68737b : #89949c;
-    out property <color> text: light ? #14191c : #f1f4f5;
-    out property <color> dim: light ? #465158 : #b4bec4;
-    in-out property <color> light-accent: #00695e;
-    in-out property <color> cover-accent: #62d2c1;
-    out property <color> dark-accent: artwork ? cover-accent : #62d2c1;
+    in property <[Scheme]> schemes;
+    in-out property <Scheme> scheme;
+    callback import();
+    out property <bool> light: scheme.light;
+    out property <color> base: scheme.base;
+    out property <color> panel: scheme.panel;
+    out property <color> hover: scheme.hover;
+    out property <color> line: scheme.line;
+    out property <color> rail: scheme.rail;
+    out property <color> text: scheme.text;
+    out property <color> dim: scheme.dim;
+    // Selected surfaces follow the accent, so a cover never clashes with them.
+    out property <color> active: accent.mix(panel, 0.16);
+    // Transparent without a colorful cover.
+    in-out property <color> light-accent;
+    in-out property <color> cover-accent;
     in-out property <bool> artwork: true;
-    out property <color> accent: light ? (artwork ? light-accent : #00695e) : dark-accent;
-    out property <color> on-accent: light ? #fff : #06211d;
+    private property <bool> covered: artwork && cover-accent.alpha > 0;
+    out property <color> dark-accent: covered ? cover-accent : scheme.glow;
+    out property <color> accent: !covered ? scheme.accent : light ? light-accent : cover-accent;
+    out property <color> on-accent: !covered ? scheme.on-accent : light ? #fff : #06211d;
     out property <color> display: #06090a;
     out property <color> display-text: #e3f5f1;
     out property <color> display-dim: #9db3ae;
@@ -22,18 +43,8 @@ export global Theme {
     public pure function hair(pixel: physical-length) -> physical-length { return max(1, floor(pixel / 1phx)) * 1phx; }
 }
 
-export component LightEdge inherits Rectangle {
-    in property <length> inset: 0px;
-    y: 0px; height: 1phx;
-    Rectangle {
-        x: root.inset; width: parent.width - 2 * root.inset;
-        background: Theme.shine;
-    }
-}
-
-export component Mono inherits Text {
-    font-family: "B612 Mono";
-    font-size: 11px;
+export component Small inherits Text {
+    font-size: 12px;
     color: Theme.dim;
     horizontal-alignment: center;
     vertical-alignment: center;
@@ -56,10 +67,12 @@ export component Action inherits Rectangle {
     in property <length> size: 20px;
     in property <bool> solid;
     in property <bool> primary;
+    out property <bool> focused: keys.has-focus;
+    out property <bool> hovered: touch.has-hover;
     callback clicked;
-    width: primary ? 40px : 28px;
+    width: 32px;
     height: 32px;
-    border-radius: primary ? 10px : 6px;
+    border-radius: 16px;
     background: primary ? Theme.accent : touch.has-hover ? Theme.hover : transparent;
     border-color: primary ? Theme.on-accent : Theme.accent;
     border-width: keys.has-focus ? 2px : 0px;
@@ -93,15 +106,17 @@ export component Button inherits Rectangle {
     in property <string> label;
     in property <bool> selected;
     in property <bool> primary;
+    // A secondary action that needs a visible shape.
+    in property <bool> outline;
     callback clicked;
     height: 32px;
     in property <bool> compact;
-    min-width: caption.preferred-width + (compact ? 8px : 20px);
-    border-radius: 7px;
-    border-color: Theme.accent;
+    min-width: caption.preferred-width + (compact ? 12px : 28px);
+    border-radius: 8px;
+    border-color: primary ? Theme.on-accent : Theme.accent;
     border-width: focus.has-focus ? 2px : 0px;
-    background: primary ? Theme.accent : selected ? (Theme.light ? #cdebe6 : #16423c)
-        : touch.has-hover ? Theme.hover : transparent;
+    background: primary ? Theme.accent : selected ? Theme.active
+        : touch.has-hover ? Theme.hover : outline ? Theme.hover : transparent;
     accessible-role: button;
     accessible-label: label;
     accessible-action-default => { root.clicked(); }
@@ -138,11 +153,11 @@ export component Rail inherits Rectangle {
     forward-focus: keys;
     private property <float> position: clamp(touch.pressed ? touch.mouse-x / self.width : value, 0, 1);
     Rectangle {
-        height: 4px; background: Theme.rail;
-        Rectangle { x: 0px; width: root.position * parent.width; background: Theme.accent; }
+        height: 4px; border-radius: 2px; background: Theme.rail;
+        Rectangle { x: 0px; width: root.position * parent.width; border-radius: 2px; background: Theme.accent; }
         if root.enabled && (touch.has-hover || keys.has-focus) : Rectangle {
             x: root.position * (parent.width - self.width);
-            width: 10px; height: 10px; border-radius: 5px;
+            width: 12px; height: 12px; border-radius: 6px;
             background: Theme.accent;
         }
     }
@@ -166,38 +181,165 @@ export component Rail inherits Rectangle {
     }
 }
 
+export component Bars inherits Rectangle {
+    in property <color> ink: Theme.accent;
+    for size[i] in [0.42, 0.75, 1, 0.58, 0.25] : Rectangle {
+        width: parent.width * 0.12;
+        x: i * parent.width * 0.22;
+        height: parent.height * size;
+        border-radius: self.width / 2;
+        background: root.ink;
+    }
+}
+
 export component Artwork inherits Rectangle {
-    clip: true;
     in property <image> cover;
-    background: #192a2c;
     if root.cover.width > 0 : Image {
         width: parent.width; height: parent.height;
         source: root.cover;
         image-fit: ImageFit.cover;
     }
     if root.cover.width == 0 : Rectangle {
-        width: parent.width * 0.82;
-        height: self.width * 0.64;
-        background: #a4d5ce;
-        border-radius: self.width * 0.035;
+        border-radius: self.width * 0.04;
+        background: Theme.hover;
+        Bars { width: parent.width * 0.36; height: self.width; ink: Theme.rail; }
+    }
+}
+
+export component Switch inherits Rectangle {
+    in property <string> label;
+    // Settings rows keep every control on the right.
+    in property <bool> trailing;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    height: 32px;
+    min-width: caption.preferred-width + 52px;
+    accessible-role: switch;
+    accessible-label: label;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-enabled: enabled;
+    accessible-action-default => { flip(); }
+    forward-focus: keys;
+    function flip() {
+        if enabled { checked = !checked; toggled(checked); }
+    }
+    Rectangle {
+        x: root.trailing ? parent.width - self.width : 0px; width: 36px; height: 20px; border-radius: 10px;
+        background: root.checked && root.enabled ? Theme.accent : Theme.rail;
+        border-width: keys.has-focus ? 2px : 0px; border-color: Theme.text;
         Rectangle {
-            y: parent.height * 0.08; width: 90%; height: 70%; background: #223b3c;
+            x: root.checked ? parent.width - self.width - 3px : 3px;
+            width: 14px; height: 14px; border-radius: 7px;
+            background: root.checked && root.enabled ? Theme.on-accent : Theme.panel;
+        }
+    }
+    caption := Text {
+        x: root.trailing ? 0px : 48px; width: parent.width - 48px;
+        text: root.label; font-size: 14px; overflow: elide;
+        color: root.enabled ? Theme.text : Theme.dim; vertical-alignment: center;
+    }
+    TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.flip(); } }
+    keys := FocusScope {
+        width: 0px;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == Key.Space { root.flip(); return accept; }
+            return reject;
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> selected;
+    in property <bool> wide;
+    callback clicked;
+    width: wide ? 184px : 40px;
+    height: 40px;
+    border-radius: 8px;
+    background: selected ? Theme.active : touch.has-hover ? Theme.hover : transparent;
+    border-width: keys.has-focus ? 2px : 0px; border-color: Theme.accent;
+    accessible-role: tab;
+    accessible-label: label;
+    accessible-item-selected: selected;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keys;
+    Icon {
+        x: 10px; width: 20px; height: 20px; commands: root.icon;
+        ink: root.selected ? Theme.accent : Theme.dim;
+    }
+    if root.wide : Text {
+        x: 42px; width: parent.width - 50px; text: root.label;
+        font-size: 14px; font-weight: root.selected ? 600 : 500; overflow: elide;
+        color: root.selected ? Theme.accent : Theme.text; vertical-alignment: center;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    keys := FocusScope {
+        width: 0px;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == Key.Space { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+}
+
+export component Title inherits Text {
+    font-size: 22px; font-weight: 600; color: Theme.text;
+    vertical-alignment: center; overflow: elide;
+}
+
+export component Swatch inherits Rectangle {
+    in property <Scheme> scheme;
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked;
+    height: 88px;
+    accessible-role: radio-button;
+    accessible-label: label;
+    accessible-checkable: true;
+    accessible-checked: selected;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keys;
+    Rectangle {
+        y: 0px; height: 60px; border-radius: 10px;
+        background: root.scheme.base;
+        border-width: root.selected || keys.has-focus ? 2px : 1px;
+        border-color: root.selected ? Theme.accent : keys.has-focus ? Theme.text : touch.has-hover ? Theme.rail : Theme.line;
+        Rectangle {
+            x: 8px; y: 8px; width: parent.width * 0.3; height: 44px; border-radius: 5px;
+            background: root.scheme.panel;
             for i in 3 : Rectangle {
-                y: (0.08 + i * 0.085) * parent.height; height: parent.height * 0.05;
-                background: [#62d2c1, #efb671, #e1765b][i];
-            }
-            Rectangle {
-                y: parent.height * 0.39; width: 74%; height: 48%;
-                background: #0e1618; border-radius: self.height / 2;
-                for i in 2 : Rectangle {
-                    width: parent.height * 0.7; height: self.width;
-                    x: parent.height * 0.15 + i * (parent.width - parent.height);
-                    border-radius: self.width / 2; background: #e3f5f1;
-                    Rectangle { width: 52%; height: self.width; border-radius: self.width / 2; background: #334343; }
-                }
+                x: 6px; y: 9px + i * 11px; width: parent.width - 12px; height: 4px; border-radius: 2px;
+                background: i == 0 ? root.scheme.accent : root.scheme.rail;
             }
         }
-        Rectangle { y: parent.height * 0.86; width: 56%; height: 14%; background: #48716f; }
+        Rectangle {
+            x: parent.width * 0.3 + 18px; y: 14px; width: parent.width * 0.42; height: 5px; border-radius: 2.5px;
+            background: root.scheme.text;
+        }
+        Rectangle {
+            x: parent.width * 0.3 + 18px; y: 25px; width: parent.width * 0.28; height: 4px; border-radius: 2px;
+            background: root.scheme.dim;
+        }
+        Rectangle {
+            x: parent.width - 26px; y: 34px; width: 16px; height: 16px; border-radius: 8px;
+            background: root.scheme.accent;
+        }
     }
-    Rectangle { border-width: Theme.hair(1px); border-color: Theme.line; }
+    Text {
+        y: 64px; height: 20px; width: parent.width; text: root.label;
+        font-size: 12px; font-weight: root.selected ? 600 : 400; overflow: elide;
+        color: root.selected ? Theme.accent : Theme.dim;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    keys := FocusScope {
+        width: 0px;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == Key.Space { root.clicked(); return accept; }
+            return reject;
+        }
+    }
 }

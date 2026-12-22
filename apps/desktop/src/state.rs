@@ -26,6 +26,10 @@ pub struct Settings {
     pub preset: String,
     pub preamp: f32,
     pub bands: [f32; 10],
+    pub theme: String,
+    pub artwork: bool,
+    pub motion: bool,
+    pub spectrum: bool,
     /// The secrets stay in the system credential store.
     pub accounts: Vec<Account>,
 }
@@ -40,6 +44,10 @@ impl Default for Settings {
             preset: "Flat".into(),
             preamp: 0.,
             bands: [0.; 10],
+            theme: String::new(),
+            artwork: true,
+            motion: true,
+            spectrum: false,
             accounts: Vec::new(),
         }
     }

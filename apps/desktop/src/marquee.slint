@@ -72,11 +72,11 @@ export component Marquee inherits TouchArea {
             font-weight: root.font-weight;
             vertical-alignment: center;
         }
-        if root.shift > 0 : Rectangle {
+        if root.shift > 0 && root.background.alpha > 0 : Rectangle {
             x: 0px; width: root.fade;
             background: @linear-gradient(90deg, root.background, root.background.with-alpha(0));
         }
-        if root.shift < root.overflow : Rectangle {
+        if root.shift < root.overflow && root.background.alpha > 0 : Rectangle {
             x: parent.width - self.width; width: root.fade;
             background: @linear-gradient(90deg, root.background.with-alpha(0), root.background);
         }
