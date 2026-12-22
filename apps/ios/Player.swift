@@ -1,6 +1,7 @@
 import AVFoundation
 import ImageIO
 import MediaPlayer
+import Network
 import Observation
 import UIKit
 
@@ -71,6 +72,12 @@ actor Store {
     private lazy var result = Result {
         let files = FileManager.default
         let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        // Downloads can be fetched again and must not fill the backup of the device.
+        var downloads = support.appendingPathComponent("downloads", isDirectory: true)
+        try files.createDirectory(at: downloads, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try downloads.setResourceValues(values)
         let caches = try files.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         return try MusicLibrary(directory: support.path, cacheDir: caches.path)
     }
@@ -78,6 +85,7 @@ actor Store {
 }
 
 extension MusicTrack {
+    var live: Bool { provider == "Radio-stations" }
     var label: String {
         [title, artist, String(provider.prefix(while: { $0 != "-" }))].filter { !$0.isEmpty }.joined(separator: " · ")
     }
@@ -96,12 +104,45 @@ extension PlaybackError {
     }
 }
 
+/// The limits are in kbps. Zero keeps the original.
+struct Options: Equatable {
+    var report = true
+    var endless = false
+    var onlineLyrics = false
+    var loudness = Loudness.off
+    var wifi = 0
+    var mobile = 0
+    private static let modes: [Loudness] = [.off, .track, .album]
+
+    static func read(_ store: UserDefaults = .standard) -> Options {
+        let mode = store.integer(forKey: "loudness")
+        return Options(report: store.object(forKey: "report") as? Bool ?? true, endless: store.bool(forKey: "endless"),
+                       onlineLyrics: store.bool(forKey: "onlineLyrics"),
+                       loudness: modes.indices.contains(mode) ? modes[mode] : .off,
+                       wifi: store.integer(forKey: "wifiKbps"), mobile: store.integer(forKey: "mobileKbps"))
+    }
+
+    func save(_ store: UserDefaults = .standard) {
+        store.set(report, forKey: "report")
+        store.set(endless, forKey: "endless")
+        store.set(onlineLyrics, forKey: "onlineLyrics")
+        store.set(Self.modes.firstIndex(of: loudness) ?? 0, forKey: "loudness")
+        store.set(wifi, forKey: "wifiKbps")
+        store.set(mobile, forKey: "mobileKbps")
+    }
+
+    func limit(expensive: Bool) -> UInt32 { UInt32(clamping: expensive ? mobile : wifi) }
+}
+
 // Only the current track keeps its security-scoped file access.
 private actor Audio {
     let core = Playback()
     private var scopedURL: URL?
+    private let network = NWPathMonitor()
 
-    func open(_ item: MusicTrack, url: URL?) async throws -> (PlaybackStatus, [Chapter]) {
+    init() { network.start(queue: .global(qos: .utility)) }
+
+    func open(_ item: MusicTrack, url: URL?, options: Options) async throws -> (PlaybackStatus, [Chapter]) {
         try core.stop()
         scopedURL?.stopAccessingSecurityScopedResource()
         scopedURL = url?.startAccessingSecurityScopedResource() == true ? url : nil
@@ -115,7 +156,8 @@ private actor Audio {
             }
             let library = try await Store.shared.library()
             let book = try? library.book(track: item)
-            try core.openStream(library: library, track: item, seconds: book?.resume ?? 0)
+            try core.openStream(library: library, track: item, seconds: book?.resume ?? 0,
+                                kbps: options.limit(expensive: network.currentPath.isExpensive))
             return (try core.status(), book?.chapters ?? [])
         } catch {
             scopedURL?.stopAccessingSecurityScopedResource()
@@ -146,7 +188,10 @@ private actor Audio {
         return try core.status()
     }
 
-    deinit { scopedURL?.stopAccessingSecurityScopedResource() }
+    deinit {
+        network.cancel()
+        scopedURL?.stopAccessingSecurityScopedResource()
+    }
 }
 
 @MainActor @Observable
@@ -167,6 +212,19 @@ final class Player {
     private(set) var busy = false
     private(set) var queue: [MusicTrack] = []
     var playlistRevision = 0
+    /// Grows when favorites or downloads change.
+    private(set) var markRevision = 0
+    private(set) var downloads = DownloadStatus(tracks: 0, size: 0, waiting: 0, error: nil)
+    private var watching: Task<Void, Never>?
+    var notice: String?
+    var options = Options.read() {
+        didSet {
+            guard options != oldValue else { return }
+            options.save()
+            applyOptions()
+            if playing { extend() }
+        }
+    }
     private var queuedCatalog: MusicLibrary?
     private(set) var chapters: [Chapter] = []
     private var selectedFiles: [String: URL] = [:]
@@ -206,6 +264,57 @@ final class Player {
     init() {
         do { try audio.core.setListener(listener: Completion(self)) }
         catch { self.error = Display.text("Playback status unavailable.") }
+        applyOptions()
+    }
+
+    private func applyOptions() {
+        try? audio.core.setReporting(on: options.report)
+        try? audio.core.setLoudness(mode: options.loudness)
+    }
+
+    /// Change favorites or downloads, even if the view closes meanwhile.
+    func change(_ action: @escaping @Sendable (MusicLibrary) throws -> Void) {
+        notice = nil
+        Task {
+            do {
+                let library = try await Store.shared.library()
+                try await Task.detached { try action(library) }.value
+            } catch {
+                notice = (error as? PlaybackError)?.message ?? Display.text("The operation failed or was cancelled.")
+            }
+            markRevision += 1
+            watchDownloads()
+        }
+    }
+
+    func watchDownloads() {
+        watching?.cancel()
+        watching = Task {
+            guard let library = try? await Store.shared.library() else { return }
+            repeat {
+                let next = library.downloadStatus()
+                if next.tracks != downloads.tracks { markRevision += 1 }
+                downloads = next
+                try? await Task.sleep(for: .seconds(1))
+            } while downloads.waiting > 0 && !Task.isCancelled
+        }
+    }
+
+    // Ask while the last track plays, so that the next one can follow at once.
+    private func extend() {
+        guard options.endless, index == queue.count - 1, let last = queue.last, !last.provider.isEmpty, !last.live
+        else { return }
+        let tracks = queue
+        Task {
+            let further = await Task.detached { () -> [MusicTrack] in
+                guard let library = try? await Store.shared.library() else { return [] }
+                return (try? library.further(track: last, queue: tracks)) ?? []
+            }.value
+            guard !further.isEmpty, options.endless, queue == tracks else { return }
+            queue = tracks + further
+            if !busy, let status, status.finished, !status.interrupted, !status.deviceFailed { select(index + 1) }
+            else { publish() }
+        }
     }
 
     func load(_ files: [URL]) {
@@ -248,6 +357,12 @@ final class Player {
         }
         var stale = false
         return try URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
+    }
+
+    /// Of the current track, if it is on this device.
+    var file: String? {
+        guard queue.indices.contains(index) else { return nil }
+        return (try? localURL(queue[index]))?.path
     }
 
     func disconnect(provider: String? = nil) async throws {
@@ -301,7 +416,7 @@ final class Player {
             return
         }
         perform {
-            let (state, chapters) = try await self.audio.open(item, url: url)
+            let (state, chapters) = try await self.audio.open(item, url: url, options: self.options)
             self.chapters = chapters
             let initial = Track(title: item.title, artist: item.artist, album: item.album)
             self.track = initial
@@ -319,6 +434,17 @@ final class Player {
                 self.track = info
                 self.publish()
             }
+            if url == nil {
+                Task {
+                    // Lists of saved tracks do not know the favorites.
+                    let known = await Task.detached { () -> Bool in
+                        guard let library = try? await Store.shared.library() else { return false }
+                        return (try? library.favorite(track: item)) != nil
+                    }.value
+                    if known { self.markRevision += 1 }
+                }
+            }
+            self.extend()
             return state
         }
     }
@@ -397,6 +523,11 @@ final class Player {
         do {
             let state = try audio.core.status()
             status = state
+            if let title = state.liveTitle, title != track?.title, queue.indices.contains(index) {
+                track?.title = title
+                track?.artist = queue[index].title
+                publish()
+            }
             if state.playing && visible && analyzing, let levels = try? audio.core.spectrum(), !levels.isEmpty {
                 spectrum = levels
             }

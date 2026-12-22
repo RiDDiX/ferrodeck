@@ -170,6 +170,7 @@ class LibraryBrowserTest {
                     assertEquals(album, request.parent)
                     CatalogPage(emptyList(), listOf(second), false)
                 }
+                else -> error("Unexpected view")
             }
         }
         browser.refresh(false)
@@ -225,6 +226,7 @@ class LibraryBrowserTest {
                     assertEquals("35", request.parent!!.id)
                     CatalogPage(emptyList(), listOf(second), false)
                 }
+                else -> error("Unexpected view")
             }
         }
         browser.search(jazz, "")
@@ -242,5 +244,26 @@ class LibraryBrowserTest {
         browser.back()
         assertNull(browser.results)
         assertEquals(LibraryView.TRACKS, LibraryResults(music.copy(name = "Books", isMusic = false)).view)
+    }
+
+    @Test
+    fun genresOpenTheirAlbumsAndPlaylistsTheirTracks() {
+        val entry = LibraryItem("5", "Jazz", "", null, 1u)
+        val seen = mutableListOf<LibraryView>()
+        val browser = LibraryBrowser(scope, { listOf(music, jazz) }) { request, _ ->
+            seen += request.view
+            val tracks = request.view in listOf(LibraryView.TRACKS, LibraryView.PLAYLIST, LibraryView.FAVORITES)
+            CatalogPage(if (tracks) emptyList() else listOf(entry), if (tracks) listOf(second) else emptyList(), false)
+        }
+        browser.open(LibraryResults(jazz, view = LibraryView.GENRES))
+        browser.enter(entry)
+        browser.enter(entry)
+        browser.back()
+        assertEquals(LibraryView.GENRE, browser.results!!.view)
+        browser.open(LibraryResults(jazz, view = LibraryView.PLAYLISTS))
+        browser.enter(entry)
+        browser.enter(entry)
+        assertEquals(listOf(LibraryView.GENRES, LibraryView.GENRE, LibraryView.TRACKS, LibraryView.GENRE,
+            LibraryView.PLAYLISTS, LibraryView.PLAYLIST), seen)
     }
 }

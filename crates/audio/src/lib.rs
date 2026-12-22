@@ -1,10 +1,17 @@
 //! Playback and frequency response of the ten-band equalizer.
 
+pub mod cue;
+mod headphones;
+mod mp4;
 mod opus;
 mod player;
 mod spectrum;
+mod speed;
+mod waveform;
 
-pub use player::{Player, Prepared};
+pub use headphones::Correction;
+pub use player::{Device, Player, Prepared, Program, Speaker, devices, loudness, open_file};
+pub use waveform::{WAVEFORM, waveform};
 
 use std::f64::consts::{LN_2, TAU};
 

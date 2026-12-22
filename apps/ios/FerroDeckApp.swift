@@ -56,6 +56,8 @@ private struct PlayerScreen: View {
     @State private var importing = false
     @State private var equalizer = false
     @State private var queue = false
+    @State private var lyrics = false
+    @State private var marks = TrackMarks()
     @State private var saving: PlaylistSelection?
     @State private var saved = [Bool]()
     @State private var keepAwake = false
@@ -64,7 +66,7 @@ private struct PlayerScreen: View {
     @AppStorage("artworkColors") private var artworkColors = true
 
     private var analyzing: Bool {
-        showSpectrum && !reduceMotion && !library && !equalizer && !queue && !importing && saving == nil && phase == .active
+        showSpectrum && !reduceMotion && !library && !equalizer && !queue && !lyrics && !importing && saving == nil && phase == .active
     }
 
     private var accent: Color {
@@ -113,6 +115,12 @@ private struct PlayerScreen: View {
         .sheet(isPresented: $equalizer) { Equalizer(player: player).tint(accent) }
         .sheet(isPresented: $library) { LibraryScreen(player: player).tint(accent) }
         .sheet(isPresented: $queue) { QueueSheet(player: player).tint(accent) }
+        .sheet(isPresented: $lyrics) { LyricsSheet(player: player).tint(accent) }
+        .trackMarks(player, tracks: [player.current].compactMap { $0 }, marks: $marks)
+        .onChange(of: player.notice) { _, value in
+            // The library shows its own notices.
+            if let value, !library, !queue { player.error = value }
+        }
         .playlistPicker(player, tracks: [player.current].compactMap { $0 }, selection: $saving, saved: $saved)
         .alert("Playback", isPresented: Binding(get: { player.error != nil }, set: { if !$0 { player.error = nil } })) {
             Button("OK") { player.error = nil }
@@ -161,6 +169,7 @@ private struct PlayerScreen: View {
             tool("Playlists, sources and cache", icon: "music.note.list") { library = true }
             Menu {
                 Button("Queue") { queue = true }.disabled(player.queue.isEmpty)
+                Button("Lyrics") { lyrics = true }.disabled(player.track == nil || player.current?.live == true)
                 if !opaque {
                     Button(artworkColors ? "Use fixed colors" : "Use artwork colors") { artworkColors.toggle() }
                 }
@@ -200,7 +209,10 @@ private struct PlayerScreen: View {
                     HStack(spacing: 4) {
                         Marquee(text: track.title, font: player.deck ? .title2.bold() : .title2.weight(.semibold))
                         if let current = player.current {
-                            PlaylistStar(track: current, index: 0, selection: $saving, saved: saved)
+                            if !current.live {
+                                PlaylistStar(track: current, index: 0, selection: $saving, saved: saved)
+                            }
+                            Heart(player: player, track: current, liked: marks.liked(0))
                         }
                     }
                     if !track.artist.isEmpty { Marquee(text: track.artist, font: .body) }

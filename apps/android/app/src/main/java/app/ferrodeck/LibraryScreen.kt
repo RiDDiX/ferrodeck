@@ -37,7 +37,8 @@ import uniffi.ferrodeck_ffi.*
 import uniffi.ferrodeck_ffi.Transport
 
 internal enum class LibraryPage(@StringRes val title: Int) {
-    LIBRARIES(R.string.libraries), SOURCES(R.string.sources), PLAYLISTS(R.string.playlists), CACHE(R.string.cache),
+    LIBRARIES(R.string.libraries), SOURCES(R.string.sources), PLAYLISTS(R.string.playlists),
+    DOWNLOADS(R.string.downloads), RADIO(R.string.radio), PLAYBACK(R.string.playback), CACHE(R.string.cache),
     QUEUE(R.string.queue)
 }
 
@@ -60,7 +61,10 @@ internal fun LibraryScreen(player: PlayerService, initial: LibraryPage, dismiss:
             finally { busy = false }
         }
     }
-    LaunchedEffect(player) { run { library = withContext(Dispatchers.IO) { player.library } } }
+    LaunchedEffect(player) {
+        run { library = withContext(Dispatchers.IO) { player.library } }
+        player.watchDownloads()
+    }
     Dialog(dismiss, DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 12.dp)) {
@@ -74,12 +78,19 @@ internal fun LibraryScreen(player: PlayerService, initial: LibraryPage, dismiss:
                     TextButton(onClick = dismiss) { Text(stringResource(R.string.done)) }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                error?.let { Text(it.localized(), color = MaterialTheme.colorScheme.error) }
+                (error ?: player.notice ?: player.downloads.error?.let(Notice::Core))?.let {
+                    Text(it.localized(), color = MaterialTheme.colorScheme.error)
+                }
+                val waiting = player.downloads.waiting.toInt()
+                if (waiting > 0) Text(stringResource(R.string.downloads_waiting, waiting))
                 library?.let { lib ->
                     when (page) {
                         LibraryPage.LIBRARIES -> Libraries(player, dismiss) { page = LibraryPage.SOURCES }
                         LibraryPage.SOURCES -> Sources(player, lib, ::run, busy) { page = LibraryPage.LIBRARIES }
                         LibraryPage.PLAYLISTS -> Playlists(player, lib, ::run, dismiss)
+                        LibraryPage.DOWNLOADS -> Downloads(player, dismiss)
+                        LibraryPage.RADIO -> Radio(player, ::run, busy, dismiss)
+                        LibraryPage.PLAYBACK -> PlaybackOptions(player)
                         LibraryPage.CACHE -> CacheSettings(player, lib, ::run)
                         LibraryPage.QUEUE -> Queue(player, dismiss)
                     }
@@ -89,7 +100,7 @@ internal fun LibraryScreen(player: PlayerService, initial: LibraryPage, dismiss:
     }
 }
 
-private typealias Run = (suspend () -> Unit) -> Unit
+internal typealias Run = (suspend () -> Unit) -> Unit
 
 @Composable
 private fun CacheSettings(player: PlayerService, lib: MusicLibrary, run: Run) {
@@ -145,7 +156,7 @@ private fun CacheSettings(player: PlayerService, lib: MusicLibrary, run: Run) {
 internal fun validCacheSize(text: String) = text.toULongOrNull()?.let { it in 1uL..(ULong.MAX_VALUE / 1_000_000uL) } == true
 
 @Composable
-private fun Confirm(title: String, close: () -> Unit, yes: () -> Unit) {
+internal fun Confirm(title: String, close: () -> Unit, yes: () -> Unit) {
     AlertDialog(close, title = { Text(title) }, dismissButton = { TextButton(close) { Text(stringResource(R.string.cancel)) } },
         confirmButton = { TextButton({ close(); yes() }) { Text(stringResource(R.string.delete)) } })
 }
@@ -219,9 +230,12 @@ private fun Playlists(player: PlayerService, lib: MusicLibrary, run: Run, dismis
                 FilterChip(!json, { json = false }, { Text(stringResource(R.string.format_m3u8)) })
                 FilterChip(json, { json = true }, { Text(stringResource(R.string.format_json)) })
                 TextButton({ load.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.import_list)) }
+                if (list?.tracks?.any { it.provider.isNotEmpty() } == true) {
+                    TextButton({ player.change { download(list.tracks) } }) { Text(stringResource(R.string.download)) }
+                }
                 if (list != null) TextButton({ save.launch(list.name + if (json) ".json" else ".m3u8") }) { Text(stringResource(R.string.export_list)) }
             }
-            if (list != null && current != null) Button({ edit { player.rememberFile(current); lib.addTrack(index, current) } }) {
+            if (list != null && current?.live == false) Button({ edit { player.rememberFile(current); lib.addTrack(index, current) } }) {
                 Text(stringResource(R.string.add_track, current.title))
             }
         }
@@ -245,13 +259,20 @@ internal fun MusicTrack.label() = listOf(title.ifBlank { path.substringAfterLast
 private fun Queue(player: PlayerService, dismiss: () -> Unit) {
     val tracks = player.queue
     val star = playlistStar(player, tracks)
+    val marks = trackMarks(player, tracks)
     LazyColumn {
         if (tracks.isEmpty()) item { Text(stringResource(R.string.no_results)) }
         itemsIndexed(tracks) { i, track ->
             ListItem(
                 headlineContent = { Text(track.label()) },
                 leadingContent = { Text((i + 1).toString()) },
-                trailingContent = { star(i) },
+                supportingContent = marks.prefix(i).takeIf(String::isNotEmpty)?.let { { Text(it) } },
+                trailingContent = {
+                    Row {
+                        if (!track.live) star(i)
+                        TrackMenu(player, track, marks, i)
+                    }
+                },
                 modifier = Modifier.clickable(role = Role.Button) { player.select(tracks, i); dismiss() }
             )
         }

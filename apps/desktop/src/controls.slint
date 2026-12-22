@@ -140,6 +140,8 @@ export component Button inherits Rectangle {
 }
 
 export component Rail inherits Rectangle {
+    // Replaces the line. Commands of a path, 200 by 24.
+    in property <string> wave;
     in property <float> value;
     in property <string> label;
     in property <bool> enabled: true;
@@ -152,9 +154,17 @@ export component Rail inherits Rectangle {
     accessible-action-decrement => { if enabled { change(max(0, value - 0.05)); } }
     forward-focus: keys;
     private property <float> position: clamp(touch.pressed ? touch.mouse-x / self.width : value, 0, 1);
+    if root.wave != "" : Rectangle {
+        height: 24px;
+        Path { width: 100%; height: 100%; commands: root.wave; fit: fill; viewbox-width: 200; viewbox-height: 24; fill: Theme.rail; }
+        Rectangle {
+            x: 0px; width: root.position * parent.width; clip: true;
+            Path { x: 0px; width: root.width; height: 100%; commands: root.wave; fit: fill; viewbox-width: 200; viewbox-height: 24; fill: Theme.accent; }
+        }
+    }
     Rectangle {
-        height: 4px; border-radius: 2px; background: Theme.rail;
-        Rectangle { x: 0px; width: root.position * parent.width; border-radius: 2px; background: Theme.accent; }
+        height: 4px; border-radius: 2px; background: root.wave == "" ? Theme.rail : transparent;
+        if root.wave == "" : Rectangle { x: 0px; width: root.position * parent.width; border-radius: 2px; background: Theme.accent; }
         if root.enabled && (touch.has-hover || keys.has-focus) : Rectangle {
             x: root.position * (parent.width - self.width);
             width: 12px; height: 12px; border-radius: 6px;

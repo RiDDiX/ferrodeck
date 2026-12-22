@@ -25,7 +25,7 @@ internal fun languageOf(locale: Locale): String = when (locale.language) {
     else -> "en"
 }
 
-private val Context.settings get() = getSharedPreferences("settings", Context.MODE_PRIVATE)
+internal val Context.settings get() = getSharedPreferences("settings", Context.MODE_PRIVATE)
 
 internal fun Context.localized(): Context {
     val current = resources.configuration.locales[0]

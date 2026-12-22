@@ -1,6 +1,13 @@
-use crate::{LibraryPanel, LibraryRow, LibraryTab, PlayerWindow, media, playback::Command};
+use crate::{
+    LibraryPanel, LibraryRow, LibraryTab, PlayerWindow, media,
+    playback::{Catalog, Command},
+};
 use ferrodeck_cache::Cache;
-use ferrodeck_providers::{Session, browser::LibraryItem};
+use ferrodeck_playlists::Track as Entry;
+use ferrodeck_providers::{
+    Session,
+    browser::{Browser, LibraryItem, LibraryView, MediaLibrary},
+};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     collections::{HashSet, VecDeque},
@@ -17,6 +24,12 @@ pub struct Location {
     index: i32,
     query: String,
     parents: Vec<(i32, String, String)>,
+    /// The list that each step left.
+    trail: Vec<LibraryTab>,
+    /// How to sort all albums.
+    pub order: i32,
+    /// The list that the first step started from.
+    root: LibraryTab,
 }
 
 impl Location {
@@ -26,11 +39,46 @@ impl Location {
             index,
             query,
             parents: Vec::new(),
+            trail: Vec::new(),
+            order: 0,
+            root: tab,
+        }
+    }
+
+    pub fn view(&self) -> LibraryView {
+        match self.tab {
+            LibraryTab::Artists if !self.parents.is_empty() => LibraryView::Relatives,
+            LibraryTab::Artists => LibraryView::Artists,
+            LibraryTab::Genres => LibraryView::Genres,
+            LibraryTab::Favorites => LibraryView::Favorites,
+            LibraryTab::Playlists => LibraryView::Playlists,
+            LibraryTab::Tracks if self.root == LibraryTab::Playlists => LibraryView::Playlist,
+            LibraryTab::Albums if !self.parents.is_empty() => {
+                if self.root == LibraryTab::Genres {
+                    LibraryView::Genre
+                } else {
+                    LibraryView::Albums
+                }
+            }
+            LibraryTab::Albums if self.query.is_empty() => match self.order {
+                1 => LibraryView::Newest,
+                2 => LibraryView::Recent,
+                3 => LibraryView::Frequent,
+                4 => LibraryView::Random,
+                _ => LibraryView::Albums,
+            },
+            LibraryTab::Albums => LibraryView::Albums,
+            LibraryTab::Tracks | LibraryTab::None => LibraryView::Tracks,
         }
     }
 
     pub fn index(&self) -> i32 {
         self.parents.last().map_or(self.index, |p| p.0)
+    }
+
+    pub fn library(&self, browser: &Browser) -> Option<MediaLibrary> {
+        let index = usize::try_from(self.index() - 1).ok()?;
+        browser.libraries().into_iter().nth(index)
     }
 
     pub fn query(&self) -> &str {
@@ -49,18 +97,41 @@ impl Location {
 
     pub fn navigate(&mut self, item: Option<(i32, String, String)>) -> bool {
         use LibraryTab::*;
-        self.tab = match (self.tab, item.is_some()) {
-            (Artists, true) => Albums,
-            (Albums, true) => Tracks,
-            (Tracks, false) if !self.parents.is_empty() => Albums,
-            (Albums, false) if !self.parents.is_empty() => Artists,
-            _ => return false,
-        };
         if let Some(item) = item {
-            self.parents.push(item);
-        } else {
+            let next = match self.tab {
+                Artists | Genres => Albums,
+                Albums | Playlists => Tracks,
+                _ => return false,
+            };
+            self.step(next, item);
+            true
+        } else if let Some(tab) = self.trail.pop() {
+            self.tab = tab;
             self.parents.pop();
+            true
+        } else {
+            false
         }
+    }
+
+    fn step(&mut self, next: LibraryTab, item: (i32, String, String)) {
+        self.trail.push(self.tab);
+        self.parents.push(item);
+        self.tab = next;
+    }
+
+    /// The artist whose albums are shown.
+    pub fn artist(&self) -> Option<&(i32, String, String)> {
+        let shown = self.tab == LibraryTab::Albums && self.root == LibraryTab::Artists;
+        self.parents.last().filter(|_| shown)
+    }
+
+    /// From an artist to others like it.
+    pub fn relate(&mut self) -> bool {
+        let Some(artist) = self.artist().cloned() else {
+            return false;
+        };
+        self.step(LibraryTab::Artists, artist);
         true
     }
 }
@@ -84,12 +155,89 @@ pub fn bind(ui: &PlayerWindow, tx: Arc<Sender<Command>>) {
         let _ = sender.send(Command::Tab(tab));
     });
     let sender = tx.clone();
+    panel.on_set_order(move |order| {
+        let _ = sender.send(Command::Order(order));
+    });
+    let sender = tx.clone();
     panel.on_enter(move |index, id, title| {
         let _ = sender.send(Command::Navigate(Some((index, id.into(), title.into()))));
     });
+    let sender = tx.clone();
     panel.on_back(move || {
-        let _ = tx.send(Command::Navigate(None));
+        let _ = sender.send(Command::Navigate(None));
     });
+    let sender = tx.clone();
+    panel.on_relatives(move || {
+        let _ = sender.send(Command::Relatives);
+    });
+    let sender = tx.clone();
+    panel.on_play_artist(move |radio| {
+        let _ = sender.send(Command::PlayArtist(radio));
+    });
+    panel.on_take_over(move || {
+        let _ = tx.send(Command::TakeOver);
+    });
+}
+
+/// Actions on the tracks and albums in the lists.
+pub fn bind_menu(ui: &PlayerWindow, catalog: Arc<Catalog>, tx: Arc<Sender<Command>>) {
+    let panel = ui.global::<LibraryPanel>();
+    macro_rules! bind {
+        ($callback:ident, |$($arg:ident),*| $command:expr) => {
+            let sender = tx.clone();
+            panel.$callback(move |$($arg),*| { let _ = sender.send($command); });
+        };
+    }
+    bind!(on_enqueue, |row, next| Command::Enqueue(row, next));
+    bind!(on_enqueue_group, |index, id, tab, next| {
+        Command::EnqueueGroup(index, id.into(), tab, next)
+    });
+    bind!(on_remove, |row| Command::Remove(row));
+    bind!(on_reorder, |from, to| Command::Move(from, to));
+    let sender = tx.clone();
+    panel.on_empty(move || {
+        let _ = sender.send(Command::Empty);
+    });
+    bind!(on_download, |row| Command::Download(row));
+    bind!(on_download_group, |index, id, tab| Command::DownloadGroup(
+        index,
+        id.into(),
+        tab
+    ));
+    bind!(on_remove_download, |row| Command::RemoveDownload(row));
+    bind!(on_remove_download_group, |index, id, tab| {
+        Command::RemoveDownloadGroup(index, id.into(), tab)
+    });
+    let sender = tx.clone();
+    panel.on_download_list(move || {
+        let _ = sender.send(Command::DownloadList);
+    });
+    bind!(on_favorite, |row| Command::Favorite(row));
+    bind!(on_play_similar, |row| Command::Similar(row));
+    let weak = ui.as_weak();
+    panel.on_inspect(move |row| {
+        let Some(ui) = weak.upgrade() else { return };
+        let panel = ui.global::<LibraryPanel>();
+        let track = catalog.track(row).unwrap_or_default();
+        let service = ferrodeck_providers::playlist_service(&track.provider, &track.id);
+        let own = track.provider.is_empty() && catalog.local.favorite(&track.path).is_some();
+        let station = track.provider.starts_with("Radio-");
+        panel.set_likable(own || !service.is_empty() || station);
+        panel.set_relatable(own || !service.is_empty());
+        let path = std::path::Path::new(&track.path);
+        let whole = ferrodeck_audio::cue::holder(path) == path;
+        panel.set_own(track.provider.is_empty() && !track.path.is_empty() && whole);
+        panel.set_liked(catalog.likes(&track));
+        let copied = catalog.offline.has(&track);
+        panel.set_downloaded(copied);
+        panel.set_downloadable(!copied && downloadable(&track));
+    });
+}
+
+/// Books need their server, which keeps the position and the chapters.
+fn downloadable(track: &Entry) -> bool {
+    let own = ["Audiobookshelf-", "Radio-"];
+    !track.provider.is_empty() && !own.iter().any(|p| track.provider.starts_with(p))
 }
 
 pub fn reset(ui: &PlayerWindow) {
@@ -238,6 +386,26 @@ fn back_follows_the_original_album_path() {
     assert_eq!(location.index(), 0);
     assert_eq!(location.query(), "Sing");
     assert!(!location.navigate(None));
+    assert!(!location.relate(), "a list of artists is no artist");
+    location.navigate(Some((2, "1".into(), "Singer".into())));
+    assert!(location.relate());
+    assert_eq!(location.view(), LibraryView::Relatives);
+    assert_eq!(location.parent(), ("1", "Singer"));
+    location.navigate(Some((2, "3".into(), "Other".into())));
+    assert_eq!(location.view(), LibraryView::Albums);
+    assert_eq!(location.artist().unwrap().2, "Other");
+    location.navigate(None);
+    assert_eq!(location.view(), LibraryView::Relatives);
+    location.navigate(None);
+    assert_eq!(location.artist().unwrap().2, "Singer");
+    location.navigate(None);
+    assert_eq!(location.query(), "Sing");
+    let mut lists = Location::new(1, LibraryTab::Playlists, String::new());
+    assert!(lists.navigate(Some((1, "7".into(), "Mix".into()))));
+    assert_eq!(lists.view(), LibraryView::Playlist);
+    assert!(lists.navigate(None));
+    assert_eq!(lists.view(), LibraryView::Playlists);
+    assert!(!lists.navigate(None));
     let mut direct = Location::new(2, LibraryTab::Albums, "Rec".into());
     assert!(direct.navigate(Some((2, "2".into(), "Record".into()))));
     assert!(direct.navigate(None));

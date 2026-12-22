@@ -12,6 +12,8 @@ precondition(Display.meter(pow(10, Float(-24) / 20)) == 10)
 precondition(Display.meter(1) == 20)
 precondition(Display.meter(1.1) == 20)
 
+precondition([1.9, 2, 4.9, 60].map { Display.line([2, 5], at: $0) } == [nil, 0, 0, 1])
+
 precondition(Display.interval(scale: 1.25) == .milliseconds(50))
 precondition(Display.interval(scale: 1.5) == .milliseconds(34))
 for scale: CGFloat in [1, 1.25, 1.5, 2, 3] {

@@ -211,6 +211,11 @@ fn bind_picker(
                 ui.set_message("Track unavailable.".into());
                 return;
             };
+            // Playlists never hold addresses.
+            if track.provider.starts_with("Radio-") {
+                ui.set_message("Stations have their own list. Mark them with the heart.".into());
+                return;
+            }
             let included: Vec<_> = library
                 .lock()
                 .unwrap()

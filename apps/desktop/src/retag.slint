@@ -1,0 +1,106 @@
+import { I18n } from "i18n.slint";
+import { Theme, Button, Title } from "controls.slint";
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export struct TagForm {
+    title: string,
+    artist: string,
+    album: string,
+    album-artist: string,
+    genre: string,
+    year: string,
+    number: string,
+    disc: string,
+}
+
+export global TagPanel {
+    in-out property <bool> open;
+    in property <string> file;
+    in-out property <TagForm> form;
+    // Releases at MusicBrainz.
+    in property <[TagForm]> found;
+    in property <bool> busy;
+    in property <string> status;
+    callback edit(int);
+    callback look-up();
+    callback choose(int);
+    callback save();
+}
+
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> value;
+    height: 32px; spacing: 8px;
+    Text { width: 116px; text: root.label; color: Theme.text; font-size: 13px; vertical-alignment: center; overflow: elide; }
+    LineEdit { text <=> root.value; accessible-label: root.label; horizontal-stretch: 1; }
+}
+
+export component TagEditor inherits FocusScope {
+    private property <bool> choosing: TagPanel.found.length > 0;
+    init => { self.focus(); }
+    key-pressed(ev) => {
+        if ev.text == Key.Escape { TagPanel.open = false; return accept; }
+        return reject;
+    }
+    Rectangle { background: #0008; }
+    TouchArea { }
+    Rectangle {
+        background: Theme.panel; border-color: Theme.line; border-width: 1px; border-radius: 10px;
+        width: min(480px, parent.width - 24px);
+        height: min(parent.height - 24px, 470px);
+        VerticalLayout {
+            padding: 18px; spacing: 6px;
+            Title { height: 26px; font-size: 18px; text: I18n.tr("Edit tags"); }
+            Text { height: 18px; text: TagPanel.file; color: Theme.dim; font-size: 12px; overflow: elide; }
+            if root.choosing : ListView {
+                vertical-stretch: 1;
+                for row[i] in TagPanel.found : Rectangle {
+                    height: 44px; border-radius: 8px;
+                    private property <string> detail: row.artist + "  ·  " + row.title + (row.year != "" ? "  ·  " + row.year : "") + (row.number != "" ? "  ·  #" + row.number : "");
+                    background: touch.has-hover ? Theme.hover : transparent;
+                    border-width: keys.has-focus ? 2px : 0px; border-color: Theme.accent;
+                    accessible-role: button; accessible-label: row.album + "  ·  " + detail;
+                    accessible-action-default => { TagPanel.choose(i); }
+                    touch := TouchArea { mouse-cursor: pointer; clicked => { TagPanel.choose(i); } }
+                    VerticalLayout {
+                        x: 8px; width: parent.width - 24px; alignment: center;
+                        Text { height: 19px; text: row.album; color: Theme.text; font-size: 14px; overflow: elide; vertical-alignment: center; }
+                        Text { height: 16px; text: detail; color: Theme.dim; font-size: 12px; overflow: elide; vertical-alignment: center; }
+                    }
+                    keys := FocusScope {
+                        width: 0px;
+                        key-pressed(ev) => {
+                            if ev.text == Key.Return || ev.text == Key.Space { TagPanel.choose(i); return accept; }
+                            return reject;
+                        }
+                    }
+                }
+            }
+            if !root.choosing : VerticalLayout {
+                spacing: 6px; alignment: start; vertical-stretch: 1;
+                Field { label: I18n.tr("Title"); value <=> TagPanel.form.title; }
+                Field { label: I18n.tr("Artist"); value <=> TagPanel.form.artist; }
+                Field { label: I18n.tr("Album"); value <=> TagPanel.form.album; }
+                Field { label: I18n.tr("Album artist"); value <=> TagPanel.form.album-artist; }
+                Field { label: I18n.tr("Genre"); value <=> TagPanel.form.genre; }
+                Field { label: I18n.tr("Year"); value <=> TagPanel.form.year; }
+                Field { label: I18n.tr("Track number"); value <=> TagPanel.form.number; }
+                Field { label: I18n.tr("Disc number"); value <=> TagPanel.form.disc; }
+            }
+            Text { height: 18px; text: I18n.tr(TagPanel.status); color: Theme.dim; font-size: 12px; overflow: elide; vertical-alignment: center; }
+            HorizontalLayout {
+                spacing: 8px; height: 32px;
+                if !root.choosing : Button {
+                    label: TagPanel.busy ? I18n.tr("Loading…") : I18n.tr("Ask MusicBrainz"); outline: true;
+                    clicked => { if !TagPanel.busy { TagPanel.look-up(); } }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    label: I18n.tr("Cancel"); outline: true;
+                    clicked => { if root.choosing { TagPanel.choose(-1); } else { TagPanel.open = false; } }
+                }
+                if !root.choosing : Button { label: I18n.tr("Save"); primary: true; clicked => { if !TagPanel.busy { TagPanel.save(); } } }
+            }
+        }
+    }
+}

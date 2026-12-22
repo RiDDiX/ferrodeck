@@ -1,5 +1,6 @@
 //! Settings and the last queue between launches. Only the first running instance writes them.
 use ferrodeck_playlists::{Track as Entry, replace_file};
+use ferrodeck_providers::{Gain, LocalTrack, Marks, Mix, Station, Tune};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File},
@@ -16,6 +17,28 @@ pub struct Account {
     pub scope: String,
 }
 
+/// Play every track, or every album, at the same loudness.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Loudness {
+    #[default]
+    Off,
+    Track,
+    Album,
+}
+
+impl Loudness {
+    pub fn level(self, gain: &Gain) -> f32 {
+        let track = gain.track.map(|db| (db, gain.track_peak));
+        let album = gain.album.map(|db| (db, gain.album_peak));
+        match self {
+            Self::Off => None,
+            Self::Track => track.or(album),
+            Self::Album => album.or(track),
+        }
+        .map_or(1., |(db, peak)| ferrodeck_audio::loudness(db, peak))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -26,12 +49,48 @@ pub struct Settings {
     pub preset: String,
     pub preamp: f32,
     pub bands: [f32; 10],
+    /// The name of a headphone and its filters as text.
+    pub headphones: String,
+    pub correction: String,
+    pub crossfeed: bool,
     pub theme: String,
     pub artwork: bool,
     pub motion: bool,
     pub spectrum: bool,
+    pub loudness: Loudness,
+    pub crossfade: u32,
+    /// Of audiobooks.
+    pub speed: f64,
+    pub waveform: bool,
+    /// The most that a stream may use in kbps. Zero keeps the original.
+    pub quality: u32,
+    /// Go on with similar tracks after the last one.
+    pub endless: bool,
+    /// Closing the window leaves an icon in the system tray.
+    pub tray: bool,
+    /// The Deck stays above other windows.
+    pub pinned: bool,
+    /// Tell the server of a track that it plays.
+    pub report: bool,
+    /// Leave the queue on the server for other devices.
+    pub share: bool,
+    /// Show lyrics beside the track, and look for them at lrclib.net too.
+    pub lyrics: bool,
+    pub online_lyrics: bool,
+    /// Empty for the output of the system.
+    pub device: String,
+    /// Where the music of this device lies.
+    pub folders: Vec<PathBuf>,
+    /// Open the output at the rate of every track.
+    pub exact: bool,
+    /// The ID of an application for the status in Discord, or empty.
+    pub discord: String,
+    pub radio: bool,
+    /// Smart playlists.
+    pub mixes: Vec<Mix>,
     /// The secrets stay in the system credential store.
     pub accounts: Vec<Account>,
+    pub scrobblers: Vec<String>,
 }
 
 impl Default for Settings {
@@ -44,11 +103,33 @@ impl Default for Settings {
             preset: "Flat".into(),
             preamp: 0.,
             bands: [0.; 10],
+            headphones: String::new(),
+            correction: String::new(),
+            crossfeed: false,
             theme: String::new(),
             artwork: true,
             motion: true,
             spectrum: false,
+            loudness: Loudness::Off,
+            crossfade: 0,
+            speed: 1.,
+            waveform: false,
+            quality: 0,
+            endless: false,
+            tray: false,
+            pinned: false,
+            report: true,
+            share: false,
+            lyrics: false,
+            online_lyrics: false,
+            device: String::new(),
+            folders: Vec::new(),
+            exact: false,
+            discord: String::new(),
+            radio: false,
+            mixes: Vec::new(),
             accounts: Vec::new(),
+            scrobblers: Vec::new(),
         }
     }
 }
@@ -72,11 +153,15 @@ pub struct Store {
     settings: Mutex<(Settings, bool)>,
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
+pub fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    read_up_to(path, MAX_BYTES)
+}
+
+fn read_up_to<T: DeserializeOwned>(path: &Path, most: u64) -> Option<T> {
     let mut data = Vec::new();
     File::open(path)
         .ok()?
-        .take(MAX_BYTES)
+        .take(most)
         .read_to_end(&mut data)
         .ok()?;
     serde_json::from_slice(&data).ok()
@@ -97,6 +182,7 @@ impl Store {
         let mut settings: Settings = read(&folder.join("settings.json")).unwrap_or_default();
         settings.volume = settings.volume.clamp(0., 1.);
         settings.preamp = settings.preamp.clamp(-24., 12.);
+        settings.crossfade = settings.crossfade.min(12);
         settings.bands = settings.bands.map(|gain| gain.clamp(-12., 12.));
         Self {
             folder,
@@ -151,6 +237,53 @@ impl Store {
 
     pub fn save_position(&self, position: Position) -> io::Result<()> {
         self.write("position.json", &position)
+    }
+
+    /// Replaces an earlier picture with the same number.
+    pub fn save_art(&self, number: usize, image: &image::RgbaImage) -> Option<PathBuf> {
+        if !self.writable() {
+            return None;
+        }
+        let mut data = Vec::new();
+        let mut file = io::Cursor::new(&mut data);
+        let picture = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
+        picture.write_to(&mut file, image::ImageFormat::Jpeg).ok()?;
+        let path = self.folder.join(format!("cover-{number}.jpg"));
+        fs::write(&path, data).ok()?;
+        std::path::absolute(path).ok()
+    }
+
+    /// The files of the music folders, and what the user did with them.
+    pub fn library(&self) -> (Vec<LocalTrack>, Marks) {
+        let file = self.folder.join("library.json");
+        let tracks = read_up_to(&file, 16 * MAX_BYTES).unwrap_or_default();
+        let marks = read_up_to(&self.folder.join("plays.json"), 4 * MAX_BYTES);
+        (tracks, marks.unwrap_or_default())
+    }
+
+    pub fn save_library(&self, tracks: &[LocalTrack]) -> io::Result<()> {
+        self.write("library.json", &tracks)
+    }
+
+    /// Plays that ListenBrainz or Last.fm did not get yet.
+    pub fn unsent(&self) -> Vec<(String, Tune)> {
+        read(&self.folder.join("unsent.json")).unwrap_or_default()
+    }
+
+    pub fn save_unsent(&self, plays: &[(String, Tune)]) -> io::Result<()> {
+        self.write("unsent.json", &plays)
+    }
+
+    pub fn stations(&self) -> Vec<Station> {
+        read(&self.folder.join("stations.json")).unwrap_or_default()
+    }
+
+    pub fn save_stations(&self, stations: &[Station]) -> io::Result<()> {
+        self.write("stations.json", &stations)
+    }
+
+    pub fn save_marks(&self, marks: &Marks) -> io::Result<()> {
+        self.write("plays.json", marks)
     }
 
     pub fn queue(&self) -> Option<(Queue, Position)> {
@@ -214,6 +347,18 @@ mod tests {
         assert_eq!(saved, position);
         store.save_queue("", &[]).unwrap();
         assert!(store.queue().is_none());
+    }
+
+    #[test]
+    fn loudness_uses_the_other_value_if_one_is_missing() {
+        let gain = Gain {
+            track: Some(-6.),
+            ..Gain::default()
+        };
+        assert_eq!(Loudness::Off.level(&gain), 1.);
+        assert_eq!(Loudness::Album.level(&gain), Loudness::Track.level(&gain));
+        assert!((Loudness::Track.level(&gain) - 0.501).abs() < 0.001);
+        assert_eq!(Loudness::Track.level(&Gain::default()), 1.);
     }
 
     #[test]

@@ -205,6 +205,9 @@ struct LibraryScreen: View {
                     switch section {
                     case 1: PlaylistEditor(player: player, library: library)
                     case 2: CacheSettings(player: player, library: library)
+                    case 3: Downloads(player: player, library: library, close: dismiss)
+                    case 4: Radio(player: player, library: library, close: dismiss)
+                    case 5: PlaybackSettings(player: player)
                     default: Accounts(player: player, library: library)
                     }
                 } else if let failure {
@@ -216,12 +219,19 @@ struct LibraryScreen: View {
             .navigationTitle("Library")
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .top) {
-                Picker("Section", selection: $section) {
-                    Text("Sources").tag(0)
-                    Text("Playlists").tag(1)
-                    Text("Cache").tag(2)
+                VStack {
+                    Picker("Section", selection: $section) {
+                        Text("Sources").tag(0)
+                        Text("Playlists").tag(1)
+                        Text("Downloads").tag(3)
+                        Text("Radio").tag(4)
+                        Text("Playback").tag(5)
+                        Text("Cache").tag(2)
+                    }
+                    .pickerStyle(.menu)
+                    ChangeNotice(player: player)
                 }
-                .pickerStyle(.segmented).padding(.horizontal)
+                .padding(.horizontal)
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -237,6 +247,8 @@ struct LibraryScreen: View {
         }
         .task {
             section = player.deck ? 1 : 0
+            player.notice = nil
+            player.watchDownloads()
             do { library = try await Store.shared.library() }
             catch { failure = Display.text("Couldn’t open the library.") }
         }
@@ -396,11 +408,14 @@ private struct PlaylistEditor: View {
                 HStack {
                     Button("Import") { importing = true }
                     Button("Export") { export() }.disabled(list == nil)
+                    if let tracks = list?.tracks, tracks.contains(where: { !$0.provider.isEmpty }) {
+                        Button("Download") { player.change { try $0.download(tracks: tracks) } }
+                    }
                 }.buttonStyle(.bordered)
             }
             if let list {
                 Section(list.name) {
-                    if let item = player.current {
+                    if let item = player.current, !item.live {
                         Button {
                             do {
                                 try player.rememberFile(item)

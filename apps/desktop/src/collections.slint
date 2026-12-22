@@ -1,4 +1,6 @@
 import { I18n } from "i18n.slint";
+import { MixState, MixList, MixEditor } from "mixes.slint";
+import { MadeForList, ScrobblePanel } from "scrobble.slint";
 import { LineEdit, ListView, ComboBox } from "std-widgets.slint";
 import { Theme, Button, Action, Icon, Small, Switch, Title } from "controls.slint";
 
@@ -309,6 +311,14 @@ component Playlists inherits FocusScope {
                 clicked => { root.dialog = Dialog.delete-list; }
             }
         }
+        if root.overview && MixState.rows.length > 0 : MixList {
+            vertical-stretch: 0;
+            height: min(MixState.rows.length * 48px, root.height / 2);
+        }
+        if root.overview && ScrobblePanel.made.length > 0 : MadeForList {
+            vertical-stretch: 0;
+            height: min(ScrobblePanel.made.length * 48px, root.height / 3);
+        }
         if root.rows.length == 0 : Hint {
             vertical-stretch: 1;
             text: root.overview ? I18n.tr("Create a playlist or import an M3U8 or JSON file.")
@@ -400,6 +410,10 @@ component Playlists inherits FocusScope {
                 text: root.overview ? I18n.arg("Playlists: %1", root.rows.length) : I18n.arg("Tracks: %1", CollectionState.tracks.length);
                 horizontal-alignment: left; horizontal-stretch: 1;
             }
+            if root.overview : Button {
+                label: root.compact ? I18n.tr("+ Smart") : I18n.tr("New smart playlist"); outline: true;
+                clicked => { MixState.edit(-1); }
+            }
             if !root.adding && !root.overview && root.current >= 0 : Button {
                 label: root.compact ? I18n.tr("+ Current") : I18n.tr("Add current track"); outline: true;
                 clicked => { CollectionState.edit(CollectionAction.add, root.current, 0, ""); }
@@ -454,5 +468,6 @@ export component Collections inherits Rectangle {
     in property <int> current;
     if root.settings : CacheSettings { active: root.active; }
     if !root.settings && CollectionState.error != "" : Hint { text: I18n.tr("Playlists unavailable.") + " " + I18n.tr(CollectionState.error); }
-    if !root.settings && CollectionState.error == "" : Playlists { titles: root.titles; current: root.current; }
+    if !root.settings && CollectionState.error == "" && MixState.open : MixEditor { }
+    if !root.settings && CollectionState.error == "" && !MixState.open : Playlists { titles: root.titles; current: root.current; }
 }

@@ -20,6 +20,7 @@ impl Session {
     pub fn credential(&self) -> Option<Credential> {
         let save = |kind, user: &str, secrets| Some(encode(&self.server, kind, user, secrets));
         match &*self.login {
+            Login::Local(_) | Login::Radio(_) => None,
             Login::Plex(_) => None,
             Login::WebDav { user, password } => save("WebDAV", user, [password, ""]),
             Login::MediaBrowser { headers, user } => {

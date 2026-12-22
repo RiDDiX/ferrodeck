@@ -2,6 +2,7 @@ package app.ferrodeck
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import uniffi.ferrodeck_ffi.LyricLine
 
 class PlayerTest {
     @Test
@@ -36,5 +37,18 @@ class PlayerTest {
         assertEquals(0f, halfDb(.5f))
         assertEquals(1.5f, halfDb(1.37f))
         assertEquals(12f, halfDb(12f))
+    }
+
+    @Test
+    fun lyricsFollowThePosition() {
+        val lines = listOf(LyricLine(2.0, "One"), LyricLine(5.0, "Two"))
+        assertEquals(listOf(-1, 0, 0, 1), listOf(1.9, 2.0, 4.9, 60.0).map { currentLine(lines, it) })
+    }
+
+    @Test
+    fun meteredNetworksHaveTheirOwnLimit() {
+        val options = Options(wifi = 0, mobile = 128)
+        assertEquals(0u, options.limit(metered = false))
+        assertEquals(128u, options.limit(metered = true))
     }
 }

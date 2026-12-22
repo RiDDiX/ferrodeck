@@ -17,6 +17,7 @@ import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
@@ -31,6 +32,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import uniffi.ferrodeck_ffi.Chapter
+import uniffi.ferrodeck_ffi.DownloadStatus
 import uniffi.ferrodeck_ffi.MusicLibrary
 import uniffi.ferrodeck_ffi.MusicTrack
 import uniffi.ferrodeck_ffi.Playback
@@ -57,10 +59,13 @@ class PlayerService : Service() {
             setListener(object : PlaybackListener {
                 override fun finished() { worker.post(tick) }
             })
+            setReporting(options.report)
+            setLoudness(options.loudness)
         }
     }
     private val audio get() = player.value
-    private var opened: Track? = null
+    @Volatile private var opened: Track? = null
+    internal val file get() = opened?.path
     private val shelf = lazy { MusicLibrary(filesDir.path, cacheDir.path) }
     internal val library get() = shelf.value
     // A newer native request cancels an older one still running and discards its late result.
@@ -75,6 +80,16 @@ class PlayerService : Service() {
             car?.queueChanged(value)
         }
     internal var playlistRevision by mutableIntStateOf(0)
+    /** Grows when favorites or downloads change. */
+    internal var markRevision by mutableIntStateOf(0)
+        private set
+    internal var downloads by mutableStateOf(DownloadStatus(0u, 0uL, 0u, null))
+        private set
+    private var watching: Job? = null
+    internal var notice by mutableStateOf<Notice?>(null)
+        private set
+    internal var options by mutableStateOf(Options())
+        private set
     private var chosen = emptySet<Uri>()
     internal var authorization by mutableStateOf<Notice?>(null)
         private set
@@ -128,6 +143,7 @@ class PlayerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        options = readOptions()
         thread.start()
         worker = Handler(thread.looper)
         refreshLanguage()
@@ -285,6 +301,62 @@ class PlayerService : Service() {
         if (provider == null) library.disconnect() else library.disconnectSource(provider)
     }
 
+    /** Change favorites or downloads, even if the view closes meanwhile. */
+    internal fun change(action: MusicLibrary.() -> Unit) {
+        notice = null
+        network.launch {
+            try { library.action() }
+            catch (e: Exception) { notice = e.notice(R.string.operation_failed) }
+            markRevision++
+            watchDownloads()
+        }
+    }
+
+    @Synchronized
+    internal fun watchDownloads() {
+        watching?.cancel()
+        watching = network.launch {
+            do {
+                val next = runCatching { library.downloadStatus() }.getOrNull() ?: return@launch
+                if (next.tracks != downloads.tracks) markRevision++
+                downloads = next
+                delay(1000)
+            } while (next.waiting > 0u)
+        }
+    }
+
+    internal fun configure(next: Options) {
+        options = next
+        saveOptions(next)
+        worker.post {
+            if (closed || !player.isInitialized()) return@post
+            runCatching {
+                audio.setReporting(next.report)
+                audio.setLoudness(next.loudness)
+            }
+            if (status?.playing == true) extend()
+        }
+    }
+
+    // Ask while the last track plays, so that the next one can follow at once.
+    private fun extend() {
+        val tracks = queue
+        val last = current ?: return
+        if (!options.endless || position != tracks.lastIndex || last.provider.isEmpty() || last.live) return
+        network.launch {
+            val further = runCatching { library.further(last, tracks) }.getOrNull().orEmpty()
+            if (further.isEmpty()) return@launch
+            worker.post {
+                if (closed || !options.endless || queue !== tracks || error != null) return@post
+                queue = tracks + further
+                command {
+                    hasNext = position < queue.lastIndex
+                    if (status?.finished == true && hasNext) load(position + 1) else update()
+                }
+            }
+        }
+    }
+
     internal fun rememberFile(track: MusicTrack) {
         if (track.path.isEmpty()) return
         val uri = Uri.parse(track.path)
@@ -322,9 +394,14 @@ class PlayerService : Service() {
         if (item.provider.isNotEmpty()) {
             val book = runCatching { library.book(item) }.getOrNull()
             chapters = book?.chapters.orEmpty()
-            audio.openStream(library, item, book?.resume ?: 0.0)
+            val metered = getSystemService(ConnectivityManager::class.java)!!.isActiveNetworkMetered
+            audio.openStream(library, item, book?.resume ?: 0.0, options.limit(metered))
             tags = Tags(item.title, item.artist, item.album, item.provider.substringBefore('-'))
             current = item
+            network.launch {
+                // Lists of saved tracks do not know the favorites.
+                if (runCatching { library.favorite(item) }.isSuccess) markRevision++
+            }
             network.launch {
                 val image = runCatching { artwork(library.cover(item)) }.getOrNull() ?: return@launch
                 worker.post {
@@ -356,6 +433,7 @@ class PlayerService : Service() {
         }
         update()
         publish()
+        extend()
     }
 
     private fun publish() {
@@ -393,6 +471,10 @@ class PlayerService : Service() {
         val starting = status == null
         val current = audio.status()
         status = current
+        current.liveTitle?.takeIf { it != tags?.title }?.let { title ->
+            tags = tags?.copy(title = title, artist = this.current?.title.orEmpty())
+            publish()
+        }
         if (current.playing && analyzing) {
             audio.spectrum().takeIf { it.isNotEmpty() }?.let { spectrum = it }
         } else spectrum = emptyList()

@@ -366,6 +366,14 @@ fn audio_part(item: &Value) -> Option<&Value> {
     media_key(part["key"].as_str()?, false).then_some(part)
 }
 
+fn cover(item: &Value) -> Option<String> {
+    [&item["thumb"], &item["parentThumb"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|key| media_key(key, true))
+        .map(str::to_owned)
+}
+
 impl Account {
     pub(super) fn request(
         &self,
@@ -510,11 +518,25 @@ impl Account {
         }
         let (kind, number) = match view {
             LibraryView::Artists => ("artist", 8),
-            LibraryView::Albums => ("album", 9),
-            LibraryView::Tracks => ("track", 10),
+            LibraryView::Tracks | LibraryView::Favorites | LibraryView::Playlist => ("track", 10),
+            LibraryView::Genres => ("genre", 0),
+            _ => ("album", 9),
         };
-        let path = if parent.is_empty() {
-            format!("library/sections/{section}/all?type={number}&sort=title")
+        let all = |rest: &str| format!("library/sections/{section}/all?type={number}&{rest}");
+        let path = if view == LibraryView::Genres {
+            format!("library/sections/{section}/genre?type=9")
+        } else if view == LibraryView::Genre && numeric(parent) {
+            all(&format!("sort=titleSort&genre={parent}"))
+        } else if parent.is_empty() {
+            all(match view {
+                LibraryView::Newest => "sort=addedAt:desc",
+                LibraryView::Recent => "sort=lastViewedAt:desc",
+                LibraryView::Frequent => "sort=viewCount:desc",
+                LibraryView::Random => "sort=random",
+                // More than nine of ten points is the heart in Plex apps.
+                LibraryView::Favorites => "sort=titleSort&userRating>>=9",
+                _ => "sort=title",
+            })
         } else if numeric(parent) && view != LibraryView::Artists {
             // PMS orders album children by disc and track, including across pages.
             format!("library/metadata/{parent}/children")
@@ -549,6 +571,20 @@ impl Account {
         if container["size"] == 0 && container["Metadata"].is_null() {
             return Ok((Vec::new(), Vec::new(), false));
         }
+        if view == LibraryView::Genres {
+            let genres = container["Directory"].as_array().ok_or(INVALID)?.iter();
+            let genres = genres.map(|genre| {
+                let id = item_id(&genre["key"])?;
+                Ok(LibraryItem {
+                    id: Some(id).filter(|id| numeric(id)).ok_or(INVALID)?,
+                    title: required(&genre["title"])?.into(),
+                    subtitle: String::new(),
+                    cover_id: None,
+                    library_index: 0,
+                })
+            });
+            return Ok((genres.collect::<Result<_, String>>()?, Vec::new(), false));
+        }
         let items = container["Metadata"].as_array().ok_or(INVALID)?;
         let mut groups = Vec::new();
         let mut tracks = Vec::new();
@@ -556,12 +592,7 @@ impl Account {
             if item["type"].as_str().is_some_and(|t| t != kind) {
                 continue;
             }
-            let cover_id = [&item["thumb"], &item["parentThumb"]]
-                .into_iter()
-                .filter_map(Value::as_str)
-                .find(|key| media_key(key, true))
-                .map(str::to_owned);
-            if view != LibraryView::Tracks {
+            if !view.is_tracks() {
                 let id = item_id(&item["ratingKey"])?;
                 if !numeric(&id) {
                     return Err(INVALID.into());
@@ -576,49 +607,218 @@ impl Account {
                         .flatten()
                         .collect::<Vec<_>>()
                         .join(" · "),
-                    cover_id,
+                    cover_id: cover(item),
                 });
                 continue;
             }
-            let Some(part) = audio_part(item) else {
-                continue;
-            };
-            let key = required(&part["key"])?;
-            let id = if let Ok(id) = item_id(&item["ratingKey"])
-                && rating_key(&id)
-            {
-                self.remember_part(&id, key)?;
-                id
-            } else {
-                key.into()
-            };
-            let audio = part["Stream"]
-                .as_array()
-                .and_then(|streams| streams.iter().find(|s| s["streamType"] == 2))
-                .unwrap_or(&Value::Null);
-            tracks.push(Track {
-                id,
-                title: required(&item["title"])?.into(),
-                artist: item["originalTitle"]
-                    .as_str()
-                    .or_else(|| item["grandparentTitle"].as_str())
-                    .unwrap_or_default()
-                    .into(),
-                album: item["parentTitle"].as_str().unwrap_or_default().into(),
-                cover_id,
-                number: positive(&item["index"]),
-                year: positive(&item["year"]).or_else(|| positive(&item["parentYear"])),
-                genre: names(&item["Genre"]),
-                bit_depth: positive(&audio["bitDepth"]),
-                bitrate_kbps: positive(&audio["bitrate"])
-                    .or_else(|| positive(&item["Media"][0]["bitrate"])),
-            });
+            tracks.extend(self.track(item)?);
         }
-        Ok((
-            groups,
-            tracks,
-            cursor.advance(items, &container["totalSize"])?,
-        ))
+        let more = cursor.advance(items, &container["totalSize"])?;
+        Ok((groups, tracks, more && view != LibraryView::Random))
+    }
+
+    fn track(&self, item: &Value) -> Result<Option<Track>, String> {
+        let Some(part) = audio_part(item) else {
+            return Ok(None);
+        };
+        let key = required(&part["key"])?;
+        let id = if let Ok(id) = item_id(&item["ratingKey"])
+            && rating_key(&id)
+        {
+            self.remember_part(&id, key)?;
+            id
+        } else {
+            key.into()
+        };
+        let audio = part["Stream"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["streamType"] == 2))
+            .unwrap_or(&Value::Null);
+        Ok(Some(Track {
+            id,
+            title: required(&item["title"])?.into(),
+            artist: item["originalTitle"]
+                .as_str()
+                .or_else(|| item["grandparentTitle"].as_str())
+                .unwrap_or_default()
+                .into(),
+            album: item["parentTitle"].as_str().unwrap_or_default().into(),
+            cover_id: cover(item),
+            number: positive(&item["index"]),
+            year: positive(&item["year"]).or_else(|| positive(&item["parentYear"])),
+            genre: names(&item["Genre"]),
+            bit_depth: positive(&audio["bitDepth"]),
+            bitrate_kbps: positive(&audio["bitrate"])
+                .or_else(|| positive(&item["Media"][0]["bitrate"])),
+            length: (item["duration"].as_u64()).and_then(|ms| u32::try_from(ms / 1000).ok()),
+            gain: Gain {
+                track: decibels(&audio["gain"]),
+                track_peak: decibels(&audio["peak"]),
+                album: decibels(&audio["albumGain"]),
+                album_peak: decibels(&audio["albumPeak"]),
+            },
+            favorite: decibels(&item["userRating"]).is_some_and(|n| n >= 10.),
+        }))
+    }
+
+    /// Only the entry of a single track includes its loudness.
+    pub(super) fn details(&self, server: &Server, id: &str) -> Result<Option<Track>, String> {
+        if !rating_key(id) {
+            return Ok(None);
+        }
+        let request = server
+            .client
+            .get(server.url(&format!("library/metadata/{id}")));
+        let data = self.data(server, request)?;
+        let item = &data["MediaContainer"]["Metadata"][0];
+        if item["type"] != "track" || item_id(&item["ratingKey"])? != id {
+            return Err(INVALID.into());
+        }
+        self.track(item)
+    }
+
+    pub(super) fn mix(&self, server: &Server, mix: &Mix) -> Result<Vec<Track>, String> {
+        if !numeric(&mix.library) || !(mix.genre.is_empty() || numeric(&mix.genre)) {
+            return Err(INVALID.into());
+        }
+        let sort = match mix.order {
+            MixOrder::Random => "random",
+            MixOrder::Newest => "addedAt:desc",
+            MixOrder::Frequent => "viewCount:desc",
+            MixOrder::Recent => "lastViewedAt:desc",
+        };
+        let mut path = format!("library/sections/{}/all?type=10&sort={sort}", mix.library);
+        if !mix.genre.is_empty() {
+            path += &format!("&album.genre={}", mix.genre);
+        }
+        // Plex compares numbers with "more than" and "less than" only.
+        if mix.from > 0 {
+            path += &format!("&album.year>>={}", mix.from - 1);
+        }
+        if mix.to > 0 {
+            path += &format!("&album.year<<={}", mix.to + 1);
+        }
+        if mix.favorites {
+            path += "&userRating>>=9";
+        }
+        if matches!(mix.order, MixOrder::Frequent | MixOrder::Recent) {
+            path += "&viewCount>>=0";
+        }
+        let request = (server.client.get(server.url(&path)))
+            .header("X-Plex-Container-Start", "0")
+            .header("X-Plex-Container-Size", mix.count.to_string());
+        self.tracks(server, request)
+    }
+
+    /// One page of tracks.
+    pub(super) fn pages(
+        &self,
+        server: &Server,
+        request: RequestBuilder,
+        cursor: &mut Cursor,
+    ) -> Result<(Vec<Track>, bool), String> {
+        let request = request
+            .header("X-Plex-Container-Start", cursor.offset.to_string())
+            .header("X-Plex-Container-Size", LIMIT.to_string());
+        let data = self.data(server, request)?;
+        let container = &data["MediaContainer"];
+        let items = container["Metadata"].as_array().map_or(&[][..], |i| i);
+        let mut tracks = Vec::new();
+        for item in items {
+            tracks.extend(self.track(item)?);
+        }
+        Ok((tracks, cursor.advance(items, &container["totalSize"])?))
+    }
+
+    fn tracks(&self, server: &Server, request: RequestBuilder) -> Result<Vec<Track>, String> {
+        let data = self.data(server, request)?;
+        let items = data["MediaContainer"]["Metadata"].as_array();
+        let tracks = items.into_iter().flatten().map(|item| self.track(item));
+        Ok(tracks
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    pub(super) fn relatives(&self, server: &Server, id: &str) -> Result<Vec<LibraryItem>, String> {
+        if !numeric(id) {
+            return Err(INVALID.into());
+        }
+        let url = server.url(&format!("library/metadata/{id}/similar?count=50"));
+        let data = self.data(server, server.client.get(url))?;
+        let items = data["MediaContainer"]["Metadata"].as_array();
+        (items.into_iter().flatten())
+            .filter(|item| item["type"] == "artist")
+            .map(|item| {
+                let id = item_id(&item["ratingKey"])?;
+                Ok(LibraryItem {
+                    id: Some(id).filter(|id| numeric(id)).ok_or(INVALID)?,
+                    title: required(&item["title"])?.into(),
+                    subtitle: String::new(),
+                    cover_id: cover(item),
+                    library_index: 0,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn top_songs(
+        &self,
+        server: &Server,
+        section: &str,
+        id: &str,
+    ) -> Result<Vec<Track>, String> {
+        if !numeric(section) || !numeric(id) {
+            return Err(INVALID.into());
+        }
+        let best = |rest: &str| {
+            let route = format!("library/sections/{section}/all?type=10&artist.id={id}&{rest}");
+            let request = (server.client.get(server.url(&route)))
+                .header("X-Plex-Container-Start", "0")
+                .header("X-Plex-Container-Size", "50");
+            self.tracks(server, request)
+        };
+        // How many people in the world listen, then how often the user did.
+        let known = best("group=title&ratingCount>>=0&sort=ratingCount:desc")?;
+        if known.is_empty() {
+            best("sort=viewCount:desc")
+        } else {
+            Ok(known)
+        }
+    }
+
+    /// Needs the sonic analysis of a Plex Pass server.
+    pub(super) fn similar(&self, server: &Server, id: &str) -> Result<Vec<Track>, String> {
+        if !rating_key(id) {
+            return Ok(Vec::new());
+        }
+        let url = server.url(&format!("library/metadata/{id}/nearest?limit=50"));
+        self.tracks(server, server.client.get(url))
+    }
+
+    /// Lyrics are a stream of the audio part.
+    pub(super) fn lyrics(
+        &self,
+        server: &Server,
+        id: &str,
+    ) -> Result<Option<RequestBuilder>, String> {
+        if !rating_key(id) {
+            return Ok(None);
+        }
+        let request = (server.client).get(server.url(&format!("library/metadata/{id}")));
+        let data = self.data(server, request)?;
+        let part = audio_part(&data["MediaContainer"]["Metadata"][0]);
+        let stream = part.and_then(|p| p["Stream"].as_array()).and_then(|all| {
+            let mut all = all.iter().filter(|s| {
+                s["streamType"] == 4 && matches!(s["format"].as_str(), Some("lrc" | "txt"))
+            });
+            all.next()
+        });
+        let key = stream
+            .and_then(|s| s["key"].as_str())
+            .filter(|key| (key.strip_prefix("/library/streams/")).is_some_and(numeric));
+        Ok(key.map(|key| server.client.get(server.url(&key[1..]))))
     }
 
     pub(super) fn media(
@@ -1033,6 +1233,99 @@ mod tests {
         assert!(requests[0].contains("x-plex-container-start: 0"));
         assert!(requests[1].contains("x-plex-container-start: 200"));
         assert!(requests[1].contains("x-plex-container-size: 200"));
+    }
+
+    #[test]
+    fn plays_hearts_lyrics_and_rules_use_the_rating_key() {
+        const SONG: &str = r#"{"MediaContainer":{"Metadata":[{"ratingKey":"12","type":"track","title":"Test","userRating":10.0,
+            "Media":[{"Part":[{"key":"/library/parts/5/1/file.flac","Stream":[
+            {"streamType":2,"gain":"-7.5","peak":"0.9"},
+            {"streamType":4,"format":"lrc","key":"/library/streams/77"}]}]}]}]}}"#;
+        let (base, worker) = mock(vec![
+            (JSON, ""),
+            (JSON, ""),
+            (JSON, ""),
+            (JSON, SONG),
+            (JSON, SONG),
+            (JSON, SONG),
+            ("text/plain", "[00:01.00]One\n[00:02.50]Two"),
+            (JSON, SONG),
+        ]);
+        let session = Session {
+            server: Server::new(&base).unwrap(),
+            login: Arc::new(Login::Plex(account(headers("example")))),
+        };
+        session.report("12", Play::Paused, 1.5, 60.).unwrap();
+        // The server counts the play by itself.
+        session.report("12", Play::Heard(1), 30., 60.).unwrap();
+        session.set_favorite("12", true).unwrap();
+        session.set_favorite("12", false).unwrap();
+        assert!(session.set_favorite("/library/parts/5/1/a", true).is_err());
+        let track = session.details("12").unwrap().unwrap();
+        assert_eq!((track.favorite, track.gain.track), (true, Some(-7.5)));
+        assert!(session.similar("12").unwrap().is_empty());
+        let lyrics = session.lyrics("12", "", "Test").unwrap().unwrap();
+        assert_eq!(lyrics.lines.len(), 2);
+        let mut mix = Mix {
+            library: "4".into(),
+            genre: "31".into(),
+            from: 1990,
+            to: 1999,
+            favorites: true,
+            order: MixOrder::Frequent,
+            count: 25,
+            ..Mix::default()
+        };
+        assert_eq!(session.mix(&mix).unwrap()[0].id, "12");
+        mix.genre = "31&x".into();
+        assert!(session.mix(&mix).is_err());
+        let requests = worker.join().unwrap();
+        assert!(requests[0].starts_with(
+            "GET /media/:/timeline?ratingKey=12&key=%2Flibrary%2Fmetadata%2F12&state=paused&time=1500&duration=60000 "
+        ));
+        assert!(
+            requests[1].starts_with("PUT /media/:/rate?") && requests[1].contains("rating=10 ")
+        );
+        assert!(requests[2].contains("rating=-1 "));
+        assert!(requests[4].contains("/library/metadata/12/nearest?limit=50 "));
+        assert!(requests[6].contains("/library/streams/77 "));
+        let rules = requests[7].replace("%3E", ">").replace("%3C", "<");
+        assert!(rules.contains(
+            "/sections/4/all?type=10&sort=viewCount:desc&album.genre=31&album.year>>=1989&album.year<<=2000&userRating>>=9&viewCount>>=0 "
+        ));
+        assert!(rules.contains("x-plex-container-size: 25"));
+    }
+
+    #[test]
+    fn genres_and_album_orders_have_their_own_requests() {
+        use LibraryView::*;
+        const ALBUM: &str = r#"{"MediaContainer":{"totalSize":900,"Metadata":[{"ratingKey":"2","type":"album","title":"Sky"}]}}"#;
+        let (base, worker) = mock(vec![
+            (
+                JSON,
+                r#"{"MediaContainer":{"size":1,"Directory":[{"key":"31","title":"Jazz"}]}}"#,
+            ),
+            (JSON, ALBUM),
+            (JSON, ALBUM),
+            (JSON, ALBUM),
+        ]);
+        let session = Session {
+            server: Server::new(&base).unwrap(),
+            login: Arc::new(Login::Plex(account(headers("example")))),
+        };
+        let genres = session.genres("4").unwrap();
+        assert_eq!((&*genres[0].id, &*genres[0].title), ("31", "Jazz"));
+        let page = |view, parent: &str| {
+            let page = session.catalog("4", view, parent, "", &mut Cursor::default());
+            page.unwrap().2
+        };
+        assert!(page(Genre, "31") && page(Newest, ""));
+        assert!(!page(Random, ""), "a second page would repeat albums");
+        let requests = worker.join().unwrap();
+        assert!(requests[0].contains("/sections/4/genre?type=9 "));
+        assert!(requests[1].contains("type=9&sort=titleSort&genre=31 "));
+        assert!(requests[2].contains("sort=addedAt:desc "));
+        assert!(requests[3].contains("sort=random "));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import { I18n } from "i18n.slint";
 import { RemoteView, RemotePanel } from "remote.slint";
 import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
-import { Theme, Button, Small, Switch, Title } from "controls.slint";
+import { Theme, Action, Button, Small, Switch, Title } from "controls.slint";
 
 export struct Source {
     name: string,
@@ -32,13 +32,113 @@ export global PlexLogin {
     callback forget;
 }
 
+export global LocalPanel {
+    in property <[string]> folders;
+    in property <int> count;
+    in property <bool> scanning;
+    callback add();
+    callback add-path(string);
+    callback remove(int);
+    callback rescan();
+    callback browse();
+    // Copies of tracks from servers.
+    in property <int> downloads;
+    in property <string> downloads-size;
+    in property <int> waiting;
+    callback cancel-downloads();
+    callback remove-downloads();
+}
+
+component LocalFolders inherits VerticalLayout {
+    callback browse();
+    spacing: 10px;
+    Text {
+        text: I18n.tr("Choose the folders with your music. FerroDeck sorts them by artist, album and genre.");
+        wrap: word-wrap; font-size: 13px; color: Theme.dim;
+    }
+    for folder[i] in LocalPanel.folders : HorizontalLayout {
+        height: 36px; spacing: 8px;
+        Text { text: folder; color: Theme.text; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 40px; }
+        Action {
+            y: 2px; label: I18n.arg("Remove %1", folder); size: 16px; ink: Theme.dim;
+            icon: "M5 5 L19 19 M19 5 L5 19";
+            clicked => { LocalPanel.remove(i); }
+        }
+    }
+    if LocalPanel.folders.length > 0 : Small {
+        height: 20px; horizontal-alignment: left;
+        text: I18n.arg("Tracks: %1", LocalPanel.count) + (LocalPanel.scanning ? "  ·  " + I18n.tr("Reading files…") : "");
+    }
+    if LocalPanel.downloads > 0 || LocalPanel.waiting > 0 : Small {
+        height: 20px; horizontal-alignment: left;
+        text: I18n.arg("Downloads: %1", LocalPanel.downloads) + "  ·  " + LocalPanel.downloads-size + (LocalPanel.waiting > 0 ? "  ·  " + I18n.arg("Waiting: %1", LocalPanel.waiting) : "");
+    }
+    if LocalPanel.folders.length > 0 || LocalPanel.downloads > 0 : Button { label: I18n.tr("Show library"); primary: true; clicked => { root.browse(); } }
+    Button { label: I18n.tr("Add folder"); primary: LocalPanel.folders.length == 0 && LocalPanel.downloads == 0; outline: !self.primary; clicked => { LocalPanel.add(); } }
+    if LocalPanel.folders.length > 0 : Button { label: I18n.tr("Search for changes"); outline: true; clicked => { LocalPanel.rescan(); } }
+    if LocalPanel.waiting > 0 : Button { label: I18n.tr("Stop downloads"); outline: true; clicked => { LocalPanel.cancel-downloads(); } }
+    if LocalPanel.downloads > 0 : Button { label: I18n.tr("Remove all downloads"); outline: true; clicked => { LocalPanel.remove-downloads(); } }
+}
+
+export global RadioPanel {
+    in property <bool> on;
+    callback open();
+    callback hide();
+}
+
+component RadioStations inherits VerticalLayout {
+    callback browse();
+    spacing: 10px;
+    Text {
+        text: I18n.tr("Search for stations by name, or enter the address of a station. The heart keeps a station in your list. Searches go to radio-browser.info, a public directory.");
+        wrap: word-wrap; font-size: 13px; color: Theme.dim;
+    }
+    Button { label: I18n.tr("Show radio"); primary: true; clicked => { root.browse(); } }
+    if RadioPanel.on : Button { label: I18n.tr("Remove from the libraries"); outline: true; clicked => { RadioPanel.hide(); } }
+}
+
+export component SourceRow inherits Rectangle {
+    in property <string> name;
+    in property <string> status;
+    in property <bool> current;
+    in property <bool> on;
+    callback chosen();
+    height: 44px; border-radius: 8px;
+    background: current ? Theme.active : tap.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.name + ", " + root.status;
+    accessible-action-default => { root.chosen(); }
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 12px;
+        Text {
+            text: root.name; font-size: 14px; font-weight: 500;
+            color: root.current ? Theme.accent : Theme.text;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.status;
+            color: root.on ? Theme.accent : Theme.dim;
+            font-size: 12px; horizontal-alignment: right; vertical-alignment: center;
+        }
+    }
+    tap := TouchArea { clicked => { root.chosen(); } mouse-cursor: pointer; }
+    focus := FocusScope {
+        width: 0px;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == Key.Space { root.chosen(); return accept; }
+            return reject;
+        }
+    }
+    if focus.has-focus : Rectangle { border-radius: 8px; border-width: 2px; border-color: Theme.accent; }
+}
+
 export component Sources inherits Rectangle {
     in property <[Source]> services;
     in property <string> message;
     in property <bool> active;
     in property <string> code;
     in property <[bool]> connected;
-    private property <bool> online: connected[max(0,selected)];
+    private property <bool> online: !builtin && connected[max(0,selected)];
     in property <string> pending;
     in-out property <int> selected: -1;
     private property <bool> adding;
@@ -50,46 +150,41 @@ export component Sources inherits Rectangle {
     callback browse(int, string);
     callback external(int);
     private property <bool> narrow: self.width < 680px;
-    private property <Source> service: services[max(0, selected)];
+    // The music folders come before the services, at an index of their own.
+    private property <int> own: 1000;
+    private property <bool> local: selected == own || (selected < 0 && !narrow);
+    private property <bool> radio: selected == own + 1;
+    private property <bool> builtin: local || radio;
+    callback browse-local();
+    callback browse-radio();
+    private property <Source> service: services[builtin ? own : max(0, selected)];
     private property <bool> remote: service.method == "Connect" || service.method == "Remote control";
     private property <bool> plex: service.name == "Plex";
     private property <bool> pin: plex || service.name == "Jellyfin";
     private property <bool> opensubsonic: service.name == "OpenSubsonic";
     private property <bool> direct: pin || service.name == "WebDAV" || opensubsonic || service.name == "Navidrome" || service.name == "Airsonic" || service.name == "Emby" || service.name == "Audiobookshelf";
     if !root.narrow || root.selected < 0 : Title { x: 0px; y: 0px; height: 40px; text: I18n.tr("Sources"); }
+    if !root.narrow || root.selected < 0 : SourceRow {
+        x: 0px; y: 48px; width: (root.narrow ? parent.width : 292px) - 12px;
+        name: I18n.tr("This device"); current: root.local; on: LocalPanel.folders.length > 0 || LocalPanel.count > 0;
+        status: LocalPanel.folders.length == 0 && LocalPanel.count == 0 ? I18n.tr("Music folders") : LocalPanel.scanning ? I18n.tr("Reading files…") : I18n.arg("Tracks: %1", LocalPanel.count);
+        chosen => { root.selected = root.own; }
+    }
+    if !root.narrow || root.selected < 0 : SourceRow {
+        x: 0px; y: 92px; width: (root.narrow ? parent.width : 292px) - 12px;
+        name: I18n.tr("Internet radio"); current: root.radio; on: RadioPanel.on;
+        status: RadioPanel.on ? I18n.tr("On") : I18n.tr("Stations");
+        chosen => { root.selected = root.own + 1; }
+    }
     if !root.narrow || root.selected < 0 : ListView {
         x: 0px;
-        y: 48px; height: parent.height - self.y;
+        y: 136px; height: parent.height - self.y;
         width: root.narrow ? parent.width : 292px;
-        for s[i] in root.services : Rectangle {
-            x: 0px; width: parent.width - 12px; height: 44px; border-radius: 8px;
-            private property <bool> current: i == (root.narrow ? root.selected : max(0, root.selected));
-            background: current ? Theme.active : tap.has-hover ? Theme.hover : transparent;
-            accessible-role: button;
-            accessible-label: s.name + ", " + I18n.tr(s.method);
-            accessible-action-default => { root.selected = i; }
-            HorizontalLayout {
-                padding-left: 12px; padding-right: 12px;
-                Text {
-                    text: s.name; font-size: 14px; font-weight: 500;
-                    color: current ? Theme.accent : Theme.text;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: RemotePanel.name == s.name ? I18n.tr("Remote control") : root.connected[i] ? I18n.tr("Connected") : root.pending == s.name ? I18n.tr("Signing in…") : I18n.tr(s.method);
-                    color: root.connected[i] ? Theme.accent : Theme.dim;
-                    font-size: 12px; horizontal-alignment: right; vertical-alignment: center;
-                }
-            }
-            tap := TouchArea { clicked => { root.selected = i; } mouse-cursor: pointer; }
-            focus := FocusScope {
-                width: 0px;
-                key-pressed(ev) => {
-                    if ev.text == Key.Return || ev.text == Key.Space { root.selected = i; return accept; }
-                    return reject;
-                }
-            }
-            if focus.has-focus : Rectangle { border-radius: 8px; border-width: 2px; border-color: Theme.accent; }
+        for s[i] in root.services : SourceRow {
+            x: 0px; width: parent.width - 12px;
+            name: s.name; current: i == root.selected; on: root.connected[i];
+            status: RemotePanel.name == s.name ? I18n.tr("Remote control") : root.connected[i] ? I18n.tr("Connected") : root.pending == s.name ? I18n.tr("Signing in…") : I18n.tr(s.method);
+            chosen => { root.selected = i; }
         }
     }
     if !root.narrow || root.selected >= 0 : Rectangle {
@@ -104,7 +199,7 @@ export component Sources inherits Rectangle {
             HorizontalLayout {
                 height: 32px;
                 Text {
-                    text: root.service.name;
+                    text: root.local ? I18n.tr("This device") : root.radio ? I18n.tr("Internet radio") : root.service.name;
                     font-size: 18px; font-weight: 600;
                     color: Theme.text; vertical-alignment: center;
                 }
@@ -113,7 +208,9 @@ export component Sources inherits Rectangle {
                     clicked => { root.selected = -1; }
                 }
             }
-            if root.service.name != "Music Assistant" || (RemotePanel.name == "" && RemotePanel.status == "") : Text {
+            if root.local : LocalFolders { browse => { root.browse-local(); } }
+            if root.radio : RadioStations { browse => { root.browse-radio(); } }
+            if !root.builtin && (root.service.name != "Music Assistant" || (RemotePanel.name == "" && RemotePanel.status == "")) : Text {
                 text: I18n.tr(root.service.detail);
                 wrap: word-wrap; font-size: 13px;
                 color: Theme.dim;

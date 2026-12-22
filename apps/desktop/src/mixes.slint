@@ -1,0 +1,146 @@
+import { I18n } from "i18n.slint";
+import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
+import { Theme, Button, Action, Icon, Small, Switch, Title } from "controls.slint";
+
+export struct MixRow {
+    name: string,
+    genre: string,
+    // Zero is open.
+    from: int,
+    to: int,
+    favorites: bool,
+    order: int,
+    count: int,
+}
+
+export global MixState {
+    in property <[MixRow]> rows;
+    // The row that is looking for its tracks.
+    in property <int> busy: -1;
+    callback play(int);
+
+    in-out property <bool> open;
+    // -1 for a new one.
+    in property <int> editing: -1;
+    in property <MixRow> form;
+    in property <[string]> sources;
+    in property <[string]> genres;
+    in-out property <int> source: -1;
+    in-out property <int> genre;
+    in property <bool> loading;
+    in property <string> error;
+    callback edit(int);
+    callback pick-source(int);
+    // Name, first and last year, only favorites, order, count.
+    callback save(string, string, string, bool, int, int);
+    callback remove();
+}
+
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    height: 32px; spacing: 8px;
+    Text { width: 120px; text: root.label; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; }
+    @children
+}
+
+export component MixList inherits ListView {
+    function summary(row: MixRow) -> string {
+        return I18n.tr(row.order == 0 ? "Random" : row.order == 1 ? "Recently added" : row.order == 2 ? "Most played" : "Recently played")
+            + (row.genre != "" ? "  ·  " + row.genre : "")
+            + (row.from > 0 || row.to > 0 ? "  ·  " + (row.from > 0 ? row.from : "") + "–" + (row.to > 0 ? row.to : "") : "")
+            + (row.favorites ? "  ·  " + I18n.tr("Favorites") : "")
+            + "  ·  " + I18n.arg("Tracks: %1", row.count);
+    }
+    for row[i] in MixState.rows : Rectangle {
+        height: 48px; border-radius: 8px;
+        background: touch.has-hover ? Theme.hover : transparent;
+        HorizontalLayout {
+            spacing: 4px; padding: 8px; padding-top: 7px; padding-bottom: 7px;
+            Rectangle {
+                width: 24px;
+                Icon { width: 18px; height: 18px; ink: Theme.accent; commands: "M12 3 L14 10 L21 12 L14 14 L12 21 L10 14 L3 12 L10 10 Z"; }
+            }
+            touch := TouchArea {
+                horizontal-stretch: 1; mouse-cursor: pointer;
+                clicked => { MixState.play(i); }
+                Text { x: 0px; y: 0px; width: parent.width; height: 18px; text: row.name; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                Text {
+                    x: 0px; y: 18px; width: parent.width; height: 14px; color: Theme.dim; font-size: 11px; vertical-alignment: center; overflow: elide;
+                    text: MixState.busy == i ? I18n.tr("Loading…") : root.summary(row);
+                }
+            }
+            Action {
+                label: I18n.tr("Play") + " " + row.name; ink: Theme.accent; solid: true; icon: "M6 3 L21 12 L6 21 Z";
+                clicked => { MixState.play(i); }
+            }
+            Action {
+                label: I18n.tr("Edit") + " " + row.name; icon: "M4 16 L16 4 Q18 2 21 6 L8 19 L3 21 Z M14 6 L18 10";
+                clicked => { MixState.edit(i); }
+            }
+        }
+    }
+}
+
+export component MixEditor inherits FocusScope {
+    key-pressed(ev) => {
+        if ev.text == Key.Escape { MixState.open = false; return accept; }
+        return reject;
+    }
+    VerticalLayout {
+        width: min(460px, parent.width - 24px);
+        alignment: start; spacing: 10px;
+        Title { height: 40px; text: MixState.editing < 0 ? I18n.tr("New smart playlist") : I18n.tr("Edit smart playlist"); }
+        if MixState.sources.length == 0 && !MixState.loading : Text {
+            text: I18n.tr("Add a music folder or connect a server first.");
+            color: Theme.dim; font-size: 13px; wrap: word-wrap;
+        }
+        Field {
+            label: I18n.tr("Name");
+            name := LineEdit { text: MixState.form.name; accessible-label: I18n.tr("Name"); init => { self.focus(); } }
+        }
+        Field {
+            label: I18n.tr("Library");
+            ComboBox {
+                accessible-label: I18n.tr("Library"); model: MixState.sources; current-index <=> MixState.source;
+                selected(value) => { MixState.pick-source(self.current-index); }
+            }
+        }
+        Field {
+            label: I18n.tr("Genre");
+            ComboBox { accessible-label: I18n.tr("Genre"); model: MixState.genres; current-index <=> MixState.genre; enabled: !MixState.loading; }
+        }
+        Field {
+            label: I18n.tr("Years");
+            from := LineEdit { input-type: number; width: 90px; placeholder-text: "1990"; text: MixState.form.from > 0 ? MixState.form.from : ""; accessible-label: I18n.tr("First year"); }
+            Text { text: "–"; color: Theme.dim; vertical-alignment: center; }
+            to := LineEdit { input-type: number; width: 90px; placeholder-text: "1999"; text: MixState.form.to > 0 ? MixState.form.to : ""; accessible-label: I18n.tr("Last year"); }
+            Rectangle { }
+        }
+        Field {
+            label: I18n.tr("Order");
+            order := ComboBox {
+                accessible-label: I18n.tr("Order"); current-index: MixState.form.order;
+                model: [I18n.tr("Random"), I18n.tr("Recently added"), I18n.tr("Most played"), I18n.tr("Recently played")];
+            }
+        }
+        Field {
+            label: I18n.tr("Tracks");
+            count := ComboBox {
+                accessible-label: I18n.tr("Tracks"); model: ["25", "50", "100", "200"];
+                current-index: MixState.form.count <= 25 ? 0 : MixState.form.count <= 50 ? 1 : MixState.form.count <= 100 ? 2 : 3;
+            }
+        }
+        favorites := Switch { label: I18n.tr("Only favorites"); checked: MixState.form.favorites; }
+        if MixState.error != "" : Text { text: I18n.tr(MixState.error); color: Theme.accent; font-size: 13px; wrap: word-wrap; }
+        HorizontalLayout {
+            height: 32px; spacing: 8px;
+            if MixState.editing >= 0 : Button { label: I18n.tr("Delete"); outline: true; clicked => { MixState.remove(); } }
+            Rectangle { }
+            Button { label: I18n.tr("Cancel"); clicked => { MixState.open = false; } }
+            Button {
+                label: I18n.tr("Save"); primary: true;
+                clicked => { MixState.save(name.text, from.text, to.text, favorites.checked, order.current-index, count.current-index); }
+            }
+        }
+    }
+}

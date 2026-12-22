@@ -166,6 +166,7 @@ struct QueueSheet: View {
     @State private var query = ""
     @State private var saving: PlaylistSelection?
     @State private var saved = [Bool]()
+    @State private var marks = TrackMarks()
 
     var body: some View {
         NavigationStack {
@@ -175,7 +176,9 @@ struct QueueSheet: View {
             }
             .navigationTitle("Queue")
             .playlistPicker(player, tracks: player.queue, selection: $saving, saved: $saved)
+            .trackMarks(player, tracks: player.queue, marks: $marks)
             .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) { ChangeNotice(player: player) }
             .toolbar { Button("Done") { dismiss() } }
         }
     }
@@ -200,8 +203,11 @@ struct QueueSheet: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(player.busy)
-                PlaylistStar(track: i == player.index ? player.current ?? player.queue[i] : player.queue[i],
-                             index: i, selection: $saving, saved: saved)
+                if !player.queue[i].live {
+                    PlaylistStar(track: i == player.index ? player.current ?? player.queue[i] : player.queue[i],
+                                 index: i, selection: $saving, saved: saved)
+                }
+                TrackMenu(player: player, track: player.queue[i], marks: marks, index: i)
             }
         }
     }

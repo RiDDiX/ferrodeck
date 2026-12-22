@@ -1,14 +1,17 @@
 //! Hosts run file and network operations on background threads.
-use super::{PlaybackError, PlaybackError::Unavailable};
+use super::downloads::{DownloadStatus, Downloads};
+use super::{PlaybackError, PlaybackError::Unavailable, tags};
 use ferrodeck_cache::{Cache, Usage as CacheInfo};
+use ferrodeck_core::Lyrics as Words;
 use ferrodeck_playlists::{Format, Library, Playlist as SavedList, Track as MusicTrack};
 use ferrodeck_providers::ServerPlaylist;
-use ferrodeck_providers::browser::{Browser, LibraryItem, LibraryView, MediaLibrary, Source};
+use ferrodeck_providers::browser::{self, Browser, LibraryItem, MediaLibrary, Source};
 use ferrodeck_providers::{
-    self as providers, Book, Chapter, OAuth, Remote, RemoteTrack, Roon, Session, Track, Transport,
-    Zone,
+    self as providers, Book, Chapter, Cursor, OAuth, Radio, Remote, RemoteTrack, Roon, Session,
+    Station, Track, Transport, Zone,
 };
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 type Result<T> = std::result::Result<T, PlaybackError>;
@@ -39,11 +42,34 @@ pub struct MediaLibrary {
     pub is_music: bool,
 }
 
-#[uniffi::remote(Enum)]
+/// The views that the mobile apps offer.
+#[derive(uniffi::Enum)]
 pub enum LibraryView {
     Artists,
     Albums,
     Tracks,
+    Genres,
+    /// Albums of a genre.
+    Genre,
+    Favorites,
+    Playlists,
+    /// Tracks of a playlist.
+    Playlist,
+}
+
+impl From<LibraryView> for browser::LibraryView {
+    fn from(view: LibraryView) -> Self {
+        match view {
+            LibraryView::Artists => Self::Artists,
+            LibraryView::Albums => Self::Albums,
+            LibraryView::Tracks => Self::Tracks,
+            LibraryView::Genres => Self::Genres,
+            LibraryView::Genre => Self::Genre,
+            LibraryView::Favorites => Self::Favorites,
+            LibraryView::Playlists => Self::Playlists,
+            LibraryView::Playlist => Self::Playlist,
+        }
+    }
 }
 
 #[uniffi::remote(Record)]
@@ -68,6 +94,19 @@ pub struct CatalogPage {
 pub struct SavedList {
     pub name: String,
     pub tracks: Vec<MusicTrack>,
+}
+
+#[derive(uniffi::Record)]
+pub struct LyricLine {
+    pub seconds: f64,
+    pub text: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct Lyrics {
+    /// Whether the lines have times.
+    pub synced: bool,
+    pub lines: Vec<LyricLine>,
 }
 
 #[derive(uniffi::Record)]
@@ -161,6 +200,22 @@ pub struct MusicLibrary {
     pending: Mutex<Option<Challenge>>,
     oauth: Mutex<Option<(String, OAuth)>>,
     remote: Mutex<Option<Device>>,
+    pub(super) downloads: Arc<Downloads>,
+    radio: Arc<Radio>,
+    /// The search in the radio directory that "Load more" goes on with.
+    stations: Mutex<(String, Cursor)>,
+    stations_file: PathBuf,
+    /// Tracks from the servers outside of the catalog pages.
+    known: Mutex<HashMap<Key, Track>>,
+    /// Changed since the server sent the track.
+    liked: Mutex<HashMap<Key, bool>>,
+}
+
+/// The source and the ID of a track.
+type Key = (String, String);
+
+fn key(track: &MusicTrack) -> Key {
+    (track.provider.clone(), track.id.clone())
 }
 
 fn format(json: bool) -> Format {
@@ -174,8 +229,20 @@ fn music_track(scope: &str, track: &Track) -> MusicTrack {
         title: track.title.clone(),
         artist: track.artist.clone(),
         album: track.album.clone(),
+        duration: track.length,
         ..Default::default()
     }
+}
+
+/// Leave out what played already, unless a small library has nothing else.
+fn fresh(mut similar: Vec<MusicTrack>, queue: &[MusicTrack]) -> Vec<MusicTrack> {
+    const MOST: usize = 25;
+    let new = |track: &MusicTrack| !queue.iter().any(|q| key(q) == key(track));
+    if similar.iter().any(new) {
+        similar.retain(new);
+    }
+    similar.truncate(MOST);
+    similar
 }
 
 impl MusicLibrary {
@@ -212,9 +279,31 @@ impl MusicLibrary {
         })
     }
 
+    /// Let the apps play tracks that a server named.
+    fn remember(&self, scope: &str, tracks: Vec<Track>) -> Result<Vec<MusicTrack>> {
+        const MOST: usize = 10_000;
+        let result = tracks.iter().map(|t| music_track(scope, t)).collect();
+        let mut known = self.known.lock().map_err(|_| Unavailable)?;
+        if known.len() + tracks.len() > MOST {
+            known.clear();
+        }
+        known.extend((tracks.into_iter()).map(|t| ((scope.to_owned(), t.id.clone()), t)));
+        Ok(result)
+    }
+
+    fn known(&self, track: &MusicTrack) -> Result<Option<Track>> {
+        let known = self.known.lock().map_err(|_| Unavailable)?;
+        Ok(known.get(&key(track)).cloned())
+    }
+
     // An imported reference does not grant access to arbitrary server paths.
     pub(super) fn find(&self, track: &MusicTrack) -> Result<(Session, Track)> {
         let missing = || PlaybackError::invalid("source or track");
+        let radio = Session::radio(self.radio.clone());
+        if track.provider == radio.cache_scope() {
+            let station = self.known(track)?.ok_or_else(missing)?;
+            return Ok((radio, station));
+        }
         let browser = self.browser()?;
         let source = browser
             .sources()
@@ -225,6 +314,9 @@ impl MusicLibrary {
         if let Some(info) = source.track(&track.id) {
             return Ok((session.clone(), info.clone()));
         }
+        if let Some(info) = self.known(track)? {
+            return Ok((session.clone(), info));
+        }
         let info = session
             .saved_track(&track.provider, &track.id)
             .ok_or_else(missing)?;
@@ -233,6 +325,7 @@ impl MusicLibrary {
             .lists()
             .iter()
             .any(|list| list.includes(track))
+            && self.downloads.file(track).is_none()
         {
             return Err(missing());
         }
@@ -240,17 +333,36 @@ impl MusicLibrary {
     }
 }
 
+impl Drop for MusicLibrary {
+    // Another one may open the same folder next.
+    fn drop(&mut self) {
+        self.downloads.cancel();
+    }
+}
+
 #[uniffi::export]
 impl MusicLibrary {
     #[uniffi::constructor]
     pub fn new(directory: String, cache_dir: String) -> Result<Arc<Self>> {
+        let folder = Path::new(&directory);
+        let stations_file = folder.join("stations.json");
+        let stations: Vec<Station> = std::fs::read(&stations_file)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
         Ok(Arc::new(Self {
             cache: Cache::open(Path::new(&cache_dir).join("media"))?,
-            lists: Mutex::new(Library::open(Path::new(&directory).join("playlists.json"))?),
+            lists: Mutex::new(Library::open(folder.join("playlists.json"))?),
             browser: Mutex::default(),
             pending: Mutex::default(),
             oauth: Mutex::default(),
             remote: Mutex::default(),
+            downloads: Arc::new(Downloads::open(folder)),
+            radio: Arc::new(Radio::new(stations)?),
+            stations: Mutex::default(),
+            stations_file,
+            known: Mutex::default(),
+            liked: Mutex::default(),
         }))
     }
 
@@ -397,7 +509,7 @@ impl MusicLibrary {
     ) -> Result<CatalogPage> {
         let search = self
             .browser()?
-            .catalog(selection, view, &parent, &query, more)?;
+            .catalog(selection, view.into(), &parent, &query, more)?;
         self.fetch(search)
     }
 
@@ -421,6 +533,9 @@ impl MusicLibrary {
     }
 
     pub fn cover(&self, track: MusicTrack) -> Result<Vec<u8>> {
+        if let Some(cover) = self.downloads.cover(&track) {
+            return Ok(cover);
+        }
         let (session, info) = self.find(&track)?;
         let Some(id) = info.cover_id else {
             return Ok(Vec::new());
@@ -433,6 +548,180 @@ impl MusicLibrary {
     pub fn book(&self, track: MusicTrack) -> Result<Option<Book>> {
         let (session, info) = self.find(&track)?;
         Ok(session.book(&info.id)?)
+    }
+
+    /// Whether the user likes these tracks, as far as known. None where the source has no favorites.
+    pub fn favorites(&self, tracks: Vec<MusicTrack>) -> Result<Vec<Option<bool>>> {
+        let liked = self.liked.lock().map_err(|_| Unavailable)?.clone();
+        Ok((tracks.iter())
+            .map(|track| {
+                let (session, info) = self.find(track).ok()?;
+                let known = liked.get(&key(track)).copied();
+                (session.favorites(&info.id)).then(|| known.unwrap_or(info.favorite))
+            })
+            .collect())
+    }
+
+    /// As the server sees it now.
+    pub fn favorite(&self, track: MusicTrack) -> Result<Option<bool>> {
+        let (session, info) = self.find(&track)?;
+        if !session.favorites(&info.id) {
+            return Ok(None);
+        }
+        let current = session.details(&info.id)?;
+        let favorite = match current {
+            Some(track) => track.favorite,
+            None => return Ok(self.favorites(vec![track])?.pop().flatten()),
+        };
+        let mut liked = self.liked.lock().map_err(|_| Unavailable)?;
+        liked.insert(key(&track), favorite);
+        Ok(Some(favorite))
+    }
+
+    pub fn set_favorite(&self, track: MusicTrack, favorite: bool) -> Result<()> {
+        let (session, info) = self.find(&track)?;
+        session.set_favorite(&info.id, favorite)?;
+        let mut liked = self.liked.lock().map_err(|_| Unavailable)?;
+        liked.insert(key(&track), favorite);
+        if let Some(stations) = self.radio.changed() {
+            let data = serde_json::to_vec(&stations).map_err(|e| e.to_string())?;
+            ferrodeck_playlists::replace_file(&self.stations_file, &data)?;
+        }
+        Ok(())
+    }
+
+    /// Words from the file, the server or, if the user allows it, lrclib.net.
+    pub fn lyrics(
+        &self,
+        track: MusicTrack,
+        file: Option<String>,
+        seconds: f64,
+        online: bool,
+    ) -> Result<Option<Lyrics>> {
+        let file = file
+            .map(PathBuf::from)
+            .or_else(|| self.downloads.file(&track));
+        let parse = |text: &str| Some(Words::parse(text)).filter(|words| !words.is_empty());
+        let mut words = file.and_then(|path| parse(&tags::lyrics(&path)?));
+        let found = self.find(&track).ok();
+        if found.as_ref().is_some_and(|(session, _)| session.is_live()) {
+            return Ok(None);
+        }
+        if words.is_none()
+            && let Some((session, info)) = found
+        {
+            words = session
+                .lyrics(&info.id, &track.artist, &track.title)
+                .ok()
+                .flatten();
+        }
+        if words.is_none() && online && !track.title.is_empty() && !track.artist.is_empty() {
+            let id = format!("{}\n{}\n{seconds:.0}", track.artist, track.title);
+            // An empty answer is kept too, so that nobody asks again.
+            let text = self.cache.thumbnail("lrclib", &id, 1, || {
+                providers::find_lyrics(&track.title, &track.artist, &track.album, seconds)
+                    .map(|text| text.unwrap_or_else(|| "\n".into()).into_bytes())
+            })?;
+            words = parse(&String::from_utf8_lossy(&text));
+        }
+        Ok(words.map(|words| Lyrics {
+            synced: words.synced,
+            lines: (words.lines.into_iter())
+                .map(|(seconds, text)| LyricLine { seconds, text })
+                .collect(),
+        }))
+    }
+
+    /// Tracks like the last one of a queue, to go on with.
+    pub fn further(&self, track: MusicTrack, queue: Vec<MusicTrack>) -> Result<Vec<MusicTrack>> {
+        let (session, info) = self.find(&track)?;
+        let similar = self.remember(&track.provider, session.similar(&info.id)?)?;
+        Ok(fresh(similar, &queue))
+    }
+
+    /// Without a query these are the stations of the user.
+    pub fn stations(&self, query: String, more: bool) -> Result<CatalogPage> {
+        let session = Session::radio(self.radio.clone());
+        let query = query.trim();
+        let mut cursor = match &*self.stations.lock().map_err(|_| Unavailable)? {
+            (known, cursor) if more && known == query => cursor.clone(),
+            _ => Cursor::default(),
+        };
+        let (stations, has_more) = session.browse("radio", query, &mut cursor)?;
+        *self.stations.lock().map_err(|_| Unavailable)? = (query.into(), cursor);
+        let mut liked = self.liked.lock().map_err(|_| Unavailable)?;
+        let scope = session.cache_scope();
+        liked.retain(|(provider, _), _| *provider != scope);
+        drop(liked);
+        Ok(CatalogPage {
+            items: Vec::new(),
+            tracks: self.remember(&scope, stations)?,
+            has_more,
+            continuation: None,
+        })
+    }
+
+    /// Leaves out what no source offers, unless nothing else remains.
+    pub fn download(&self, tracks: Vec<MusicTrack>) -> Result<()> {
+        let mut groups: HashMap<String, (Session, Vec<_>)> = HashMap::new();
+        let mut result = Ok(());
+        for track in tracks {
+            match self.find(&track) {
+                Ok((session, _)) if session.is_live() => {
+                    result = Err(PlaybackError::invalid("track"));
+                }
+                Ok((session, info)) => {
+                    let group = groups.entry(track.provider.clone());
+                    let (_, tracks) = group.or_insert_with(|| (session, Vec::new()));
+                    tracks.push((track, info));
+                }
+                Err(error) => result = Err(error),
+            }
+        }
+        if groups.is_empty() {
+            return result;
+        }
+        for (session, tracks) in groups.into_values() {
+            self.downloads.add(&session, tracks);
+        }
+        Ok(())
+    }
+
+    /// Download an album, a playlist or everything by an artist. The view is the one that lists it.
+    pub fn download_group(
+        &self,
+        selection: MediaLibrary,
+        view: LibraryView,
+        id: String,
+    ) -> Result<()> {
+        let session = self.browser()?.session(&selection)?;
+        let found = session.collect(&selection.id, &id, view.into())?;
+        let tracks = self.remember(&selection.provider, found.clone())?;
+        self.downloads
+            .add(&session, tracks.into_iter().zip(found).collect());
+        Ok(())
+    }
+
+    pub fn downloads(&self) -> Vec<MusicTrack> {
+        self.downloads.tracks()
+    }
+
+    pub fn download_status(&self) -> DownloadStatus {
+        self.downloads.status()
+    }
+
+    pub fn downloaded(&self, tracks: Vec<MusicTrack>) -> Vec<bool> {
+        let there = |track| self.downloads.file(track).is_some();
+        tracks.iter().map(there).collect()
+    }
+
+    pub fn cancel_downloads(&self) {
+        self.downloads.cancel();
+    }
+
+    pub fn remove_downloads(&self, tracks: Vec<MusicTrack>) -> Result<()> {
+        self.downloads.remove(&tracks)?;
+        Ok(())
     }
 
     pub fn start_login(
@@ -675,10 +964,28 @@ mod tests {
                 song.path
             );
         }
+        let station = MusicTrack {
+            provider: "Radio-stations".into(),
+            id: "http://127.0.0.1:9/live".into(),
+            ..Default::default()
+        };
+        assert!(library.set_favorite(station.clone(), true).is_err());
+        let found = library.stations(station.id.clone(), false).unwrap().tracks;
+        assert_eq!(found[0].id, station.id);
+        library.set_favorite(found[0].clone(), true).unwrap();
+        assert_eq!(
+            library.favorites(vec![station, song.clone()]).unwrap(),
+            [Some(true), None]
+        );
+        assert!(library.download(found.clone()).is_err());
         library.clear_cache().unwrap();
         drop(library);
         let reopened = open();
         assert_eq!(reopened.lists().unwrap().len(), 3);
+        assert_eq!(
+            reopened.stations(String::new(), false).unwrap().tracks,
+            found
+        );
         assert_eq!(reopened.cache_info().limit, 256_000_000);
         assert!(!reopened.cache_info().automatic);
         assert!(reopened.find(&song).is_err());
@@ -704,5 +1011,18 @@ mod tests {
         reopened.disconnect().unwrap();
         drop(reopened);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn similar_tracks_do_not_repeat_the_queue() {
+        let track = |n: usize| MusicTrack {
+            provider: "Plex-1".into(),
+            id: n.to_string(),
+            ..Default::default()
+        };
+        let queue = [track(1), track(2)];
+        assert_eq!(fresh(vec![track(2), track(3)], &queue), [track(3)]);
+        assert_eq!(fresh(vec![track(1)], &queue), [track(1)]);
+        assert_eq!(fresh((0..99).map(track).collect(), &queue).len(), 25);
     }
 }

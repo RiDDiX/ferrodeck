@@ -1,6 +1,6 @@
 # FerroDeck
 
-FerroDeck plays local files and tracks from your media servers. Save music from several libraries in one playlist. The full player shows cover art, tags, audio format and the queue. Switch to the compact Deck and the same track keeps playing with the same EQ settings. Both views use Rust and Slint without an embedded browser.
+FerroDeck plays local files, internet radio and tracks from your media servers. Save music from several libraries in one playlist, download it for the road or send it to a speaker in your network. The full player shows cover art, tags, audio format and the queue. Switch to the compact Deck and the same track keeps playing with the same EQ settings. Both views use Rust and Slint without an embedded browser.
 
 ![FerroDeck playing a FLAC file with cover art and a queue](docs/screenshots/full.png)
 
@@ -57,7 +57,11 @@ The sidebar leads to the player, queue, playlists, equalizer, sources, connected
 - **Space** pauses or resumes playback. Click the progress bar to seek. Click the clock to switch between elapsed and remaining time. Shuffle and repeat apply to the list.
 - **Ctrl+D** switches between Full and Deck. Each mode remembers its window size during the session. Long lines scroll during playback with a 1.5 s pause at each end. Pausing playback also stops scrolling. Hover to pause a line. You can turn scrolling off in **Settings**.
 - **Ctrl+E** opens the 10-band EQ. Choose a preset or drag the sliders. Double-click a slider to reset it to 0 dB. The preamp ranges from −24 to +12 dB. Press **Esc** to return to the player.
-- **Settings** picks the language and the [theme](#themes) and turns artwork colors, scrolling titles and the spectrum on or off.
+- **Settings** picks the language and the [theme](#themes) and turns artwork colors, scrolling titles and the spectrum on or off. It also holds the [sound options](#sound-and-output).
+- **Ctrl+L** shows the [lyrics](#lyrics) of the playing track.
+- Right-click a track or album for **Play next**, **Add to queue**, **Play similar tracks**, favorites, downloads and [tags](#music-on-this-device). In the queue you can also move or remove tracks, or drag them by their handle.
+- Drop files or folders on the window to play them.
+- Media keys, headset buttons and the media controls of Windows, macOS and Linux desktops work while FerroDeck runs in the background.
 - FerroDeck reopens with your last queue, position, volume, EQ, shuffle, repeat and appearance settings. Press play to continue. If a second copy is running, only the first one saves these.
 - Under **Sources**, [connect a service](docs/PROVIDERS.md). The bottom bar and EQ control this device. Remote controls for Volumio, Roon, MPD and [Music Assistant](docs/PROVIDERS.md#music-assistant) appear under their respective sources.
 
@@ -92,6 +96,53 @@ Imported files are stored in the `themes` folder. Delete a file and restart Ferr
 
 The player picks an accent from the current cover and falls back to the theme color when no suitable color is available. To always use the theme color, turn off **Use artwork colors** in the desktop settings or choose **Use fixed colors** in the Android toolbar or the iOS queue menu. **Show spectrum** enables a 24-band audio spectrum on the player. On desktop, use the bar icon beside the track details. Analysis is off by default and requires active playback in a visible player. Remote controls do not receive audio samples.
 
+### Sound and output
+
+Tracks of an album follow each other without a gap. Under **Settings** you can also set:
+
+- **Output device**: a sound device, or a DLNA or Chromecast speaker in your network. Speakers appear a few seconds after you open the settings. FerroDeck sends them the finished sound, including EQ and volume, so changes are heard about two seconds later. The computer and the speaker must reach each other directly, and a firewall must let the speaker connect. The choice lasts until you quit.
+- **Even volume**: plays every track or album equally loud, using ReplayGain or R128 values from the tags or the server. Tracks without them play unchanged.
+- **Crossfade**: blends one track into the next.
+- **Sleep timer**: stops after a set time or at the end of the track.
+- **Go on with similar tracks**: adds tracks like the last one when the queue ends. The server that owns the track picks them.
+- **Streaming quality**: limits streams from Navidrome, OpenSubsonic, Airsonic, Jellyfin and Emby to 64 to 256 kbps. The server then converts larger tracks to Opus. Plex, WebDAV and Audiobookshelf always send the original.
+- **Use the sample rate of each track**: opens the output at the rate of the file instead of converting it. To get every sample to the device unchanged, also choose an output marked **ALSA** on Linux, set the volume to 100 % and turn off EQ, headphone correction, crossfeed and even volume. An ALSA output belongs to FerroDeck alone while it plays. On Windows the system mixer keeps its own rate. Between tracks with different rates there is a short gap.
+- **Show the waveform**: draws the track in the seek bar, for files on this device, downloads and tracks that are completely in the cache.
+
+Audiobooks play at 0.75 to 3 times the speed with the same pitch. This applies to Audiobookshelf and to local `.m4b` files.
+
+### Headphones
+
+**Correct headphones** on the equalizer page searches the measurements of the [AutoEq](https://github.com/jaakkopasanen/AutoEq) project and loads the correction for your model. You can also load a file in the format of Equalizer APO. The correction works together with the ten bands. **Crossfeed** mixes a little of each side into the other one, which makes old stereo recordings less tiring.
+
+### ListenBrainz, Last.fm and Discord
+
+Connect these services at the end of **Settings**. FerroDeck reports a play after half of a track or four minutes. Plays that do not arrive are sent again later. ListenBrainz needs your user token, and its recommended playlists then appear on the playlists page. Last.fm and Discord need an API account or application of your own. If your server already reports to ListenBrainz or Last.fm, leave them off here, or every play counts twice.
+
+### Tray and always on top
+
+**Keep running in the tray when closed** leaves an icon with playback controls. On Linux this needs a desktop with a tray. In Deck, the pin keeps the window above others where the system allows it.
+
+### Lyrics
+
+FerroDeck shows lyrics from an `.lrc` file beside the track, from its tags or from your server. Lines with times follow the music, and a click on a line jumps there. **Search lyrics on lrclib.net** is off by default. When it is on, FerroDeck sends the title, artist, album and length of tracks without lyrics to that public service.
+
+### Music on this device
+
+Add folders under **Sources → This device**. FerroDeck reads their tags and lists artists, albums and genres like a server library. It looks for changes at launch and when you choose **Search for changes**. If a drive is missing, its tracks stay in the list. Removing a folder never deletes files.
+
+If a CUE sheet divides one large file into tracks, FerroDeck lists the tracks and plays them without a gap.
+
+Right-click a track and choose **Edit tags** to change the title, artist, album, year and numbers in the file itself. **Ask MusicBrainz** sends the title, artist and album to [musicbrainz.org](https://musicbrainz.org/) and fills the form with the release you pick. Nothing is written until you save. MKA, WebM and CAF files cannot be changed.
+
+### Downloads
+
+On desktop, right-click a track, album or artist of a server and choose **Download**, or use the download button above the queue for the whole list. FerroDeck keeps the original files in the `downloads` folder beside its settings and lists them under **This device**. They play without the server and never expire. Quitting cancels downloads that have not finished. Download only media you may store.
+
+### Internet radio
+
+Open **Sources → Internet radio**, then search for a station by name or enter its address. The heart keeps a station in your list. Searches go to [radio-browser.info](https://www.radio-browser.info/), a public directory. Stations that only offer HLS are not supported.
+
 ### Server libraries
 
 Connect a server under **Sources** and choose a music library. To connect another account of the same type, choose **Add another server** on desktop or sign in again on mobile. Select a server before disconnecting it on desktop, use **Disconnect server** in Android Libraries or swipe the library row on iOS. One Plex sign-in lists all reachable servers you own. **WebDAV** accepts the direct HTTPS address of a music folder.
@@ -120,17 +171,29 @@ Press **Ctrl+P** to open playlists. In Deck, use the musical note button. Choose
 
 “Export” writes M3U8 with `#EXTINF` or JSON with account and track references. Both include metadata and may contain local file paths. M3U8 uses `ferrodeck://track` for server entries, which require a compatible player. Imported playlists contain no music. Connect the required sources for playback. Saved server references stay tied to their original source. For missing local files, a unique match by title, artist and album can help recover the entry. Unknown tracks stay in the list. All playlists together are limited to 2 MiB and 10,000 entries.
 
+### Smart playlists
+
+On desktop, **New smart playlist** on the playlists page asks for rules instead of tracks: a library, a genre, a range of years, only favorites, an order and a number of tracks. Every time you play it, FerroDeck picks the matching tracks again. This works with music on this device, Jellyfin, Emby, Plex, Navidrome, Airsonic and OpenSubsonic.
+
+### Artists
+
+An artist from your server or this device opens with three buttons. **Top songs** plays the best known songs, or your most played ones if the server has no charts. **Artist radio** mixes the artist with similar music. **Similar artists** lists others in your library.
+
+### Continue on another device
+
+Navidrome, OpenSubsonic and Airsonic keep one play queue per account. Turn on **Continue on other devices** in the settings to leave yours there. On another computer, open the queue and choose **Continue from another device**. Other Subsonic apps that use this queue work too.
+
 ### Offline cache
 
 Press **Ctrl+,** or open **Settings → Offline cache** to manage storage. The cache is off by default. Choose 256 MB, 512 MB, 1 GB, 2 GB, 5 GB, 10 GB or a custom whole number of MB. Audio and covers share the limit. “Cache tracks as you listen” controls new audio entries. Disabling the cache also removes cached media.
 
-Once FerroDeck has read a complete track, it can play it again without fetching the audio while the mapping remains valid. Incomplete downloads do not count as hits. The cache evicts the least recently used files first. It provides temporary storage only. Cache only media you own or have permission to store locally.
+Once FerroDeck has read a complete track, it can play it again without fetching the audio while the mapping remains valid. Incomplete downloads do not count as hits. The cache evicts the least recently used files first. It provides temporary storage only. To keep music for good, use [downloads](#downloads). Cache only media you own or have permission to store locally.
 
-The player reads the original file during playback. The queue between the network and decoder holds up to 512 KiB. Seeking may take much longer on servers without HTTP partial responses. Gapless transitions and saved mobile sign-ins for services other than Plex are still pending.
+The player reads the original file during playback. The queue between the network and decoder holds up to 512 KiB. Seeking may take much longer on servers without HTTP partial responses. Saved mobile sign-ins for services other than Plex are still pending.
 
 ## Mobile apps
 
-[Android with Compose](apps/android) and [iOS with SwiftUI](apps/ios) play local files and server media through the [Rust audio core](crates/ffi/src/lib.rs). Both offer Full and Deck, a queue, cover art, tags, elapsed time, EQ, stereo meters and system controls. They share Rust modules for server sign-in, remote control, playlists and caching. [Available services and requirements](docs/PROVIDERS.md) vary by platform.
+[Android with Compose](apps/android) and [iOS with SwiftUI](apps/ios) play local files and server media through the [Rust audio core](crates/ffi/src/lib.rs). Both offer Full and Deck, a queue, cover art, tags, elapsed time, EQ, stereo meters and system controls. They share Rust modules for server sign-in, remote control, playlists and caching. Both also list genres, favorites and playlists of a server, set favorites, report plays, show lyrics, search radio stations, download music, even out the volume, go on with similar tracks and limit the streaming quality separately for Wi-Fi and mobile data. Downloads stop when the system ends the app. [Available services and requirements](docs/PROVIDERS.md) vary by platform.
 
 Start in the project root and install the matching generator. The [build script](scripts/mobile.sh) generates bindings and platform libraries. Rerun it after changing the Rust core.
 

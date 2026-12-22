@@ -1,5 +1,6 @@
 use super::*;
 use crate::browser::{LibraryItem, LibraryView};
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as GENRE};
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -50,8 +51,11 @@ impl Cursor {
             return Ok(false);
         };
         let mut key = DefaultHasher::new();
+        // A playlist may hold a track more than once.
         first
-            .get("id")
+            .get("PlaylistItemId")
+            .or_else(|| first.get("playlistItemID"))
+            .or_else(|| first.get("id"))
             .or_else(|| first.get("Id"))
             .or_else(|| first.get("ratingKey"))
             .unwrap_or(first)
@@ -77,15 +81,26 @@ impl Session {
         query: &str,
         cursor: &mut Cursor,
     ) -> Result<Page, String> {
+        match view {
+            LibraryView::Playlists => return Ok((self.playlists()?, Vec::new(), false)),
+            LibraryView::Relatives => return self.relatives(parent),
+            LibraryView::Playlist => {
+                let (tracks, more) = self.playlist_tracks(parent, cursor)?;
+                return Ok((Vec::new(), tracks, more));
+            }
+            _ => {}
+        }
         match &*self.login {
             Login::Plex(account) => {
                 account.page(&self.server, library, view, parent, query, cursor)
             }
             Login::MediaBrowser { headers, user } => {
-                let path = if view == LibraryView::Artists {
-                    "Artists/AlbumArtists"
-                } else {
-                    "Items"
+                let emby = headers.contains_key("x-emby-token");
+                let path = match view {
+                    LibraryView::Artists => "Artists/AlbumArtists",
+                    LibraryView::Genres if emby => "MusicGenres",
+                    LibraryView::Genres => "Genres",
+                    _ => "Items",
                 };
                 let mut request = self
                     .server
@@ -98,16 +113,48 @@ impl Session {
                 }
                 let mut folder = library;
                 let mut sort = "SortName";
+                let mut order = "Ascending";
+                // Servers note plays only for tracks. Their albums follow from that.
+                let played = matches!(view, LibraryView::Recent | LibraryView::Frequent);
                 match view {
-                    LibraryView::Artists => {}
+                    LibraryView::Artists
+                    | LibraryView::Genres
+                    | LibraryView::Playlists
+                    | LibraryView::Playlist
+                    | LibraryView::Relatives => {}
+                    LibraryView::Newest | LibraryView::Random => {
+                        request = request.query(&[("includeItemTypes", "MusicAlbum")]);
+                        (sort, order) = if view == LibraryView::Random {
+                            ("Random", order)
+                        } else {
+                            ("DateCreated", "Descending")
+                        };
+                    }
+                    LibraryView::Recent | LibraryView::Frequent => {
+                        request = request
+                            .query(&[("includeItemTypes", "Audio"), ("filters", "IsPlayed")]);
+                        sort = if view == LibraryView::Recent {
+                            "DatePlayed"
+                        } else {
+                            "PlayCount"
+                        };
+                        order = "Descending";
+                    }
+                    LibraryView::Genre => {
+                        request = request
+                            .query(&[("includeItemTypes", "MusicAlbum"), ("genreIds", parent)]);
+                    }
+                    LibraryView::Favorites => {
+                        request = request.query(&[
+                            ("includeItemTypes", "Audio"),
+                            ("filters", "IsFavorite"),
+                            ("fields", "Genres,MediaStreams"),
+                        ]);
+                    }
                     LibraryView::Albums => {
                         request = request.query(&[("includeItemTypes", "MusicAlbum")]);
                         if !parent.is_empty() {
-                            let field = if headers.contains_key("x-emby-token") {
-                                "artistIds"
-                            } else {
-                                "albumArtistIds"
-                            };
+                            let field = if emby { "artistIds" } else { "albumArtistIds" };
                             request = request.query(&[(field, parent)]);
                         }
                     }
@@ -117,7 +164,7 @@ impl Session {
                             ("includeItemTypes", "Audio"),
                             ("fields", "Genres,MediaStreams"),
                         ]);
-                        if headers.contains_key("x-emby-token") {
+                        if emby {
                             folder = parent;
                         } else {
                             request = request.query(&[("albumIds", parent)]);
@@ -130,14 +177,29 @@ impl Session {
                     ("limit", &LIMIT.to_string()),
                     ("startIndex", &cursor.offset.to_string()),
                     ("sortBy", sort),
-                    ("sortOrder", "Ascending"),
+                    ("sortOrder", order),
                 ]))?;
                 let rows = data["Items"].as_array().ok_or(INVALID)?;
                 let mut items = Vec::new();
                 let mut tracks = Vec::new();
                 for row in rows {
-                    if view == LibraryView::Tracks {
+                    if view.is_tracks() {
                         tracks.push(media_track(row)?);
+                    } else if played {
+                        let Some(id) = row["AlbumId"].as_str() else {
+                            continue;
+                        };
+                        if cursor.matched.insert(path_id(id)?.to_owned()) {
+                            items.push(LibraryItem {
+                                id: id.into(),
+                                title: row["Album"].as_str().unwrap_or_default().into(),
+                                subtitle: row["AlbumArtist"].as_str().unwrap_or_default().into(),
+                                cover_id: row["AlbumPrimaryImageTag"]
+                                    .is_string()
+                                    .then(|| id.into()),
+                                library_index: 0,
+                            });
+                        }
                     } else {
                         let id = path_id(required(&row["Id"])?)?;
                         items.push(LibraryItem {
@@ -153,14 +215,14 @@ impl Session {
                         });
                     }
                 }
-                Ok((
-                    items,
-                    tracks,
-                    cursor.advance(rows, &data["TotalRecordCount"])?,
-                ))
+                let more = cursor.advance(rows, &data["TotalRecordCount"])?;
+                Ok((items, tracks, more && view != LibraryView::Random))
             }
             Login::Subsonic { .. } => self.subsonic_catalog(library, view, parent, query, cursor),
-            Login::WebDav { .. } | Login::Audiobookshelf(_) => Err(INVALID.into()),
+            Login::Local(files) => files.catalog(view, parent, query),
+            Login::WebDav { .. } | Login::Audiobookshelf(_) | Login::Radio(_) => {
+                Err(INVALID.into())
+            }
         }
     }
 
@@ -196,21 +258,7 @@ impl Session {
                     .map(subsonic_item)
                     .collect::<Result<_, _>>()?;
             }
-            LibraryView::Albums if query.is_empty() => {
-                let data = self.subsonic_json(
-                    "getAlbumList2",
-                    &[
-                        ("type", "alphabeticalByName"),
-                        ("musicFolderId", library),
-                        ("size", &LIMIT.to_string()),
-                        ("offset", &cursor.offset.to_string()),
-                    ],
-                )?;
-                let rows = optional_items(&data["albumList2"]["album"])?;
-                items = rows.iter().map(subsonic_item).collect::<Result<_, _>>()?;
-                more = cursor.advance(rows, &Value::Null)?;
-            }
-            LibraryView::Artists | LibraryView::Albums => {
+            LibraryView::Artists | LibraryView::Albums if !query.is_empty() => {
                 let (kind, count, offset, other) = if view == LibraryView::Artists {
                     ("artist", "artistCount", "artistOffset", "albumCount")
                 } else {
@@ -231,6 +279,30 @@ impl Session {
                 items = rows.iter().map(subsonic_item).collect::<Result<_, _>>()?;
                 more = cursor.advance(rows, &Value::Null)?;
             }
+            LibraryView::Genres => {
+                let data = self.subsonic_json("getGenres", &[])?;
+                for genre in optional_items(&data["genres"]["genre"])? {
+                    if let Some(name) = genre["value"].as_str().filter(|s| !s.trim().is_empty())
+                        && genre["albumCount"] != 0
+                    {
+                        items.push(LibraryItem {
+                            id: GENRE.encode(name),
+                            title: name.into(),
+                            subtitle: String::new(),
+                            cover_id: None,
+                            library_index: 0,
+                        });
+                    }
+                }
+                items.sort_by_cached_key(|item| item.title.to_lowercase());
+            }
+            LibraryView::Favorites => {
+                let data = self.subsonic_json("getStarred2", &[("musicFolderId", library)])?;
+                tracks = optional_items(&data["starred2"]["song"])?
+                    .iter()
+                    .map(subsonic_track)
+                    .collect::<Result<_, _>>()?;
+            }
             LibraryView::Tracks => {
                 let data = self.subsonic_json("getAlbum", &[("id", parent)])?;
                 let mut songs: Vec<_> = optional_items(&data["album"]["song"])?.iter().collect();
@@ -239,12 +311,49 @@ impl Session {
                     tracks.push(subsonic_track(song)?);
                 }
             }
+            // The other views are lists of albums.
+            _ => {
+                let order = match view {
+                    LibraryView::Newest => "newest",
+                    LibraryView::Recent => "recent",
+                    LibraryView::Frequent => "frequent",
+                    LibraryView::Random => "random",
+                    LibraryView::Genre => "byGenre",
+                    _ => "alphabeticalByName",
+                };
+                let (size, offset) = (LIMIT.to_string(), cursor.offset.to_string());
+                let mut args = vec![
+                    ("type", order),
+                    ("musicFolderId", library),
+                    ("size", &size),
+                    ("offset", &offset),
+                ];
+                let genre;
+                if view == LibraryView::Genre {
+                    genre = genre_name(parent)?;
+                    args.push(("genre", &genre));
+                }
+                let data = self.subsonic_json("getAlbumList2", &args)?;
+                let rows = optional_items(&data["albumList2"]["album"])?;
+                items = rows.iter().map(subsonic_item).collect::<Result<_, _>>()?;
+                more = cursor.advance(rows, &Value::Null)? && view != LibraryView::Random;
+            }
         }
         Ok((items, tracks, more))
     }
 
     pub fn libraries(&self) -> Result<Vec<Library>, String> {
         match &*self.login {
+            Login::Local(_) => Ok(vec![Library {
+                id: "music".into(),
+                name: "This device".into(),
+                is_music: true,
+            }]),
+            Login::Radio(_) => Ok(vec![Library {
+                id: "radio".into(),
+                name: "Radio".into(),
+                is_music: false,
+            }]),
             Login::WebDav { .. } => self.dav_libraries(),
             Login::Audiobookshelf(account) => account.libraries(&self.server),
             Login::Plex(account) => account.libraries(&self.server),
@@ -299,6 +408,8 @@ impl Session {
         let id = path_id(library_id)?;
         let query = query.trim();
         match &*self.login {
+            Login::Local(files) => Ok(files.browse(query, cursor)),
+            Login::Radio(stations) => stations.browse(query, cursor),
             Login::WebDav { .. } => self.dav_page(id, query, cursor),
             Login::Audiobookshelf(account) => account.browse(&self.server, id, query, cursor),
             Login::Plex(account) => account.browse(&self.server, id, query, cursor),
@@ -377,7 +488,12 @@ impl Session {
     }
 }
 
-fn optional_items(value: &Value) -> Result<&[Value], String> {
+// Subsonic knows genres by name. IDs of parents may only hold simple characters.
+pub(super) fn genre_name(id: &str) -> Result<String, String> {
+    String::from_utf8(GENRE.decode(id).map_err(|_| INVALID)?).map_err(|_| INVALID.into())
+}
+
+pub(super) fn optional_items(value: &Value) -> Result<&[Value], String> {
     match value {
         Value::Null => Ok(&[]),
         Value::Array(items) => Ok(items),
@@ -457,7 +573,7 @@ fn media_page(
     Ok((tracks, !cursor.pending.is_empty()))
 }
 
-fn media_track(item: &Value) -> Result<Track, String> {
+pub(super) fn media_track(item: &Value) -> Result<Track, String> {
     let id = required(&item["Id"])?;
     let audio = item["MediaStreams"]
         .as_array()
@@ -483,10 +599,18 @@ fn media_track(item: &Value) -> Result<Track, String> {
         bitrate_kbps: positive(&audio["BitRate"])
             .map(|v| v / 1000)
             .filter(|v| *v > 0),
+        length: (item["RunTimeTicks"].as_u64()).and_then(|t| u32::try_from(t / 10_000_000).ok()),
+        gain: Gain {
+            track: decibels(&item["NormalizationGain"]),
+            album: decibels(&item["AlbumNormalizationGain"]),
+            ..Gain::default()
+        },
+        favorite: item["UserData"]["IsFavorite"] == true,
     })
 }
 
-fn subsonic_track(item: &Value) -> Result<Track, String> {
+pub(super) fn subsonic_track(item: &Value) -> Result<Track, String> {
+    let gain = &item["replayGain"];
     Ok(Track {
         id: item_id(&item["id"])?,
         title: required(&item["title"])?.into(),
@@ -503,6 +627,14 @@ fn subsonic_track(item: &Value) -> Result<Track, String> {
         genre: names(&item["genres"]).or_else(|| item["genre"].as_str().map(str::to_owned)),
         bit_depth: positive(&item["bitDepth"]),
         bitrate_kbps: positive(&item["bitRate"]),
+        length: positive(&item["duration"]),
+        gain: Gain {
+            track: decibels(&gain["trackGain"]),
+            track_peak: decibels(&gain["trackPeak"]),
+            album: decibels(&gain["albumGain"]),
+            album_peak: decibels(&gain["albumPeak"]),
+        },
+        favorite: item["starred"].is_string(),
     })
 }
 

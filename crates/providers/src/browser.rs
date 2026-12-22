@@ -20,6 +20,27 @@ pub enum LibraryView {
     Artists,
     Albums,
     Tracks,
+    /// Albums in another order than their names.
+    Newest,
+    Recent,
+    Frequent,
+    Random,
+    Genres,
+    /// Albums of the genre given as the parent.
+    Genre,
+    /// Favorite tracks.
+    Favorites,
+    /// Playlists that the account can see, and the tracks of the one given as the parent.
+    Playlists,
+    Playlist,
+    /// Artists like the one given as the parent.
+    Relatives,
+}
+
+impl LibraryView {
+    pub fn is_tracks(self) -> bool {
+        matches!(self, Self::Tracks | Self::Favorites | Self::Playlist)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -318,7 +339,14 @@ impl Browser {
         if !parent.is_empty() {
             crate::path_id(parent)?;
             if !query.is_empty()
-                || view == LibraryView::Artists
+                || !matches!(
+                    view,
+                    LibraryView::Albums
+                        | LibraryView::Tracks
+                        | LibraryView::Relatives
+                        | LibraryView::Genre
+                        | LibraryView::Playlist
+                )
                 || !selection.as_ref().is_some_and(|l| l.is_music)
             {
                 return Err(crate::INVALID.into());
@@ -352,7 +380,11 @@ impl Browser {
             });
             for (index, (session, library)) in libraries.enumerate() {
                 if (library.is_music || view == LibraryView::Tracks)
-                    && selection.as_ref().is_none_or(|s| s == &library)
+                    && match &selection {
+                        Some(selection) => *selection == library,
+                        // Only a search in the radio itself goes to the directory.
+                        None => !session.is_live(),
+                    }
                 {
                     pending.push_back(Job {
                         session: session.clone(),
@@ -531,7 +563,7 @@ impl Search {
             if more {
                 // Yield sparse scans (e.g. unmatched books) to Load more after four raw pages.
                 job.turns += 1;
-                let fill = if self.view == LibraryView::Tracks {
+                let fill = if self.view.is_tracks() {
                     self.received < crate::LIMIT
                 } else {
                     count == 0
@@ -542,10 +574,7 @@ impl Search {
                     self.pending.push_back(job);
                 }
             }
-            if self.query.is_empty()
-                && self.view == LibraryView::Tracks
-                && self.received >= crate::LIMIT
-            {
+            if self.query.is_empty() && self.view.is_tracks() && self.received >= crate::LIMIT {
                 self.waiting.append(&mut self.pending);
                 std::mem::swap(&mut self.waiting, &mut self.pending);
             }

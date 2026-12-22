@@ -1,0 +1,95 @@
+import { I18n } from "i18n.slint";
+import { Theme, Button } from "controls.slint";
+
+export struct LyricLine {
+    text: string,
+    seconds: float,
+}
+
+export global LyricsPanel {
+    in-out property <bool> open;
+    // Also ask a public database.
+    in-out property <bool> online;
+    in property <[LyricLine]> lines;
+    in property <int> line: -1;
+    in property <bool> synced;
+    in property <bool> loading;
+    callback show(bool);
+    callback set-online(bool);
+    callback jump(float);
+}
+
+export component LyricsView inherits Rectangle {
+    in property <bool> seekable;
+    private property <int> count: LyricsPanel.lines.length;
+    clip: true;
+    if count == 0 : VerticalLayout {
+        alignment: center; spacing: 12px; padding: 24px;
+        Text {
+            text: LyricsPanel.loading ? I18n.tr("Loading…") : I18n.tr("No lyrics found");
+            color: Theme.dim; font-size: 14px; horizontal-alignment: center;
+        }
+        if !LyricsPanel.loading && !LyricsPanel.online : Text {
+            text: I18n.tr("lrclib.net may know them. It receives the title, artist, album and length of each track.");
+            color: Theme.dim; font-size: 12px; horizontal-alignment: center; wrap: word-wrap;
+        }
+        if !LyricsPanel.loading && !LyricsPanel.online : HorizontalLayout {
+            alignment: center;
+            Button { label: I18n.tr("Search online"); outline: true; clicked => { LyricsPanel.set-online(true); } }
+        }
+    }
+    view := Flickable {
+        visible: root.count > 0;
+        content-width: self.width; content-height: max(lines.preferred-height, bottom);
+        // Wrapped lines make the text longer than the layout expects.
+        private property <length> bottom;
+        private property <length> middle: -1px;
+        changed content-height => { if middle >= 0px { center(middle); } }
+        function center(place: length) {
+            middle = place;
+            if !hold.running {
+                self.content-y = clamp(self.height * 0.42 - place, min(0px, self.height - self.content-height), 0px);
+            }
+        }
+        flicked => { hold.running = true; hold.restart(); }
+        animate content-y { duration: hold.running ? 0ms : 260ms; easing: ease-in-out; }
+        lines := VerticalLayout {
+            width: view.width; alignment: start;
+            padding: 20px; padding-top: 16px; padding-bottom: 32px; spacing: LyricsPanel.synced ? 2px : 0px;
+            for line[i] in LyricsPanel.lines : row := Rectangle {
+                private property <bool> current: LyricsPanel.synced && i == LyricsPanel.line;
+                private property <bool> here: current && root.visible;
+                // The place changes with the width of the window too.
+                private property <length> end: i == root.count - 1 ? self.y + self.height + 32px : -1px;
+                changed end => { if end > 0px { view.bottom = end; } }
+                private property <length> middle: here ? self.y + self.height / 2 : -1px;
+                changed middle => { if here { view.center(middle); } }
+                init => { if here { view.center(middle); } }
+                border-radius: 8px;
+                background: touch.has-hover && touch.enabled ? Theme.hover : transparent;
+                VerticalLayout {
+                    padding: LyricsPanel.synced ? 5px : 2px; padding-left: 10px; padding-right: 10px;
+                    Text {
+                        // An empty line keeps its height.
+                        text: line.text == "" ? " " : line.text; wrap: word-wrap;
+                        font-size: LyricsPanel.synced ? 18px : 15px; font-weight: LyricsPanel.synced ? 600 : 400;
+                        color: !LyricsPanel.synced ? Theme.text : row.current ? Theme.accent : i < LyricsPanel.line ? Theme.dim.with-alpha(0.7) : Theme.dim;
+                        animate color { duration: 200ms; }
+                    }
+                }
+                touch := TouchArea {
+                    enabled: LyricsPanel.synced && root.seekable && line.text != "";
+                    mouse-cursor: self.enabled ? pointer : default;
+                    clicked => { hold.running = false; LyricsPanel.jump(line.seconds); }
+                }
+                accessible-role: button;
+                accessible-label: line.text;
+                accessible-action-default => { if touch.enabled { LyricsPanel.jump(line.seconds); } }
+            }
+        }
+    }
+    // Reading ahead stops the text from following for a while.
+    hold := Timer { interval: 4s; running: false; triggered => { self.running = false; } }
+    private property <int> first: LyricsPanel.lines.length;
+    changed first => { hold.running = false; view.middle = -1px; view.bottom = 0px; view.content-y = 0px; }
+}

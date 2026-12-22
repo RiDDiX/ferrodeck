@@ -1,0 +1,105 @@
+import { I18n } from "i18n.slint";
+import { Theme, Button, Icon, Action } from "controls.slint";
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export global ScrobblePanel {
+    // Empty while signed out.
+    in property <string> brainz;
+    in property <string> last-fm;
+    in property <string> status;
+    in property <bool> busy;
+    // Last.fm waits for a click in the browser.
+    in property <bool> waiting;
+    callback connect-brainz(string, string);
+    callback begin-last-fm(string, string);
+    callback finish-last-fm();
+    callback disconnect(string);
+    // The ID of the application for the status in Discord.
+    in property <string> discord;
+    callback set-discord(string);
+
+    // Lists that ListenBrainz made for the user.
+    in property <[string]> made;
+    in property <int> playing: -1;
+    callback play(int);
+}
+
+component Service inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> user;
+    in-out property <bool> open;
+    callback leave;
+    leave => { ScrobblePanel.disconnect(root.name); }
+    height: 56px; spacing: 8px;
+    Text { text: root.name; color: Theme.text; font-size: 14px; vertical-alignment: center; }
+    Text { text: root.user; color: Theme.accent; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+    Button {
+        y: 12px; outline: true;
+        label: root.user != "" ? I18n.arg("Disconnect %1", root.name) : root.open ? I18n.tr("Cancel") : I18n.tr("Connect");
+        clicked => { if root.user != "" { root.leave(); } else { root.open = !root.open; } }
+    }
+}
+
+export component ScrobbleSettings inherits VerticalLayout {
+    private property <bool> brainz-open;
+    private property <bool> fm-open;
+    private property <bool> discord-open;
+    private property <string> users: ScrobblePanel.brainz + ScrobblePanel.last-fm + ScrobblePanel.discord;
+    changed users => { root.brainz-open = false; root.fm-open = false; root.discord-open = false; }
+    Service { name: "ListenBrainz"; user: ScrobblePanel.brainz; open <=> root.brainz-open; }
+    if root.brainz-open : VerticalLayout {
+        spacing: 8px; padding-bottom: 12px;
+        Text { text: I18n.tr("Copy the user token from your settings on listenbrainz.org. The address stays empty unless you run a server of your own."); wrap: word-wrap; font-size: 13px; color: Theme.dim; }
+        token := LineEdit { height: 34px; input-type: password; placeholder-text: I18n.tr("User token"); accessible-label: self.placeholder-text; }
+        address := LineEdit { height: 34px; placeholder-text: "https://api.listenbrainz.org"; accessible-label: I18n.tr("Server address"); }
+        Button { label: I18n.tr("Connect"); primary: true; clicked => { ScrobblePanel.connect-brainz(address.text, token.text); token.text = ""; } }
+    }
+    Service { name: "Last.fm"; user: ScrobblePanel.last-fm; open <=> root.fm-open; }
+    if root.fm-open : VerticalLayout {
+        spacing: 8px; padding-bottom: 12px;
+        Text { text: I18n.tr("Last.fm needs an API account of your own. Create one at last.fm/api/account/create and enter its key and secret."); wrap: word-wrap; font-size: 13px; color: Theme.dim; }
+        if !ScrobblePanel.waiting : VerticalLayout {
+            spacing: 8px;
+            key := LineEdit { height: 34px; placeholder-text: I18n.tr("API key"); accessible-label: self.placeholder-text; }
+            secret := LineEdit { height: 34px; input-type: password; placeholder-text: I18n.tr("Shared secret"); accessible-label: self.placeholder-text; }
+            Button { label: I18n.tr("Connect"); primary: true; clicked => { ScrobblePanel.begin-last-fm(key.text, secret.text); secret.text = ""; } }
+        }
+        if ScrobblePanel.waiting : Button { label: I18n.tr("I have allowed the access in the browser"); primary: true; clicked => { ScrobblePanel.finish-last-fm(); } }
+    }
+    if ScrobblePanel.status != "" : Text { text: I18n.tr(ScrobblePanel.status); wrap: word-wrap; font-size: 13px; color: Theme.text; }
+    Text {
+        text: I18n.tr("Connect a service here only if your server does not tell it already. Otherwise every play counts twice.");
+        wrap: word-wrap; font-size: 12px; color: Theme.dim;
+    }
+    Service { name: "Discord"; user: ScrobblePanel.discord; open <=> root.discord-open; leave => { ScrobblePanel.set-discord(""); } }
+    if root.discord-open : VerticalLayout {
+        spacing: 8px; padding-bottom: 12px;
+        Text { text: I18n.tr("Discord shows the current track under the name of an application of your own. Create one at discord.com/developers/applications and enter its ID."); wrap: word-wrap; font-size: 13px; color: Theme.dim; }
+        id := LineEdit { height: 34px; input-type: number; placeholder-text: I18n.tr("Application ID"); accessible-label: self.placeholder-text; }
+        Button { label: I18n.tr("Connect"); primary: true; clicked => { ScrobblePanel.set-discord(id.text); } }
+    }
+}
+
+export component MadeForList inherits ListView {
+    for name[i] in ScrobblePanel.made : Rectangle {
+        height: 48px; border-radius: 8px;
+        background: touch.has-hover ? Theme.hover : transparent;
+        HorizontalLayout {
+            spacing: 4px; padding: 8px; padding-top: 7px; padding-bottom: 7px;
+            Rectangle {
+                width: 24px;
+                Icon { width: 18px; height: 18px; ink: Theme.accent; commands: "M12 3 L20 7.5 V16.5 L12 21 L4 16.5 V7.5 Z M12 3 V21"; }
+            }
+            touch := TouchArea {
+                horizontal-stretch: 1; mouse-cursor: pointer;
+                clicked => { ScrobblePanel.play(i); }
+                Text { x: 0px; y: 0px; width: parent.width; height: 18px; text: name; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                Text { x: 0px; y: 18px; width: parent.width; height: 14px; color: Theme.dim; font-size: 11px; vertical-alignment: center; text: ScrobblePanel.playing == i ? I18n.tr("Loading…") : "ListenBrainz"; }
+            }
+            Action {
+                label: I18n.tr("Play") + " " + name; ink: Theme.accent; solid: true; icon: "M6 3 L21 12 L6 21 Z";
+                clicked => { ScrobblePanel.play(i); }
+            }
+        }
+    }
+}

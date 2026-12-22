@@ -61,6 +61,24 @@ Choose **Tracks** for playable results, **Artists** for artists whose albums you
 
 The browser requests up to 200 items per page from paginated endpoints. It can search three servers at once and shows results as they arrive. A library with few matches yields after four pages. **Load more** continues from there. A failed page can be retried without losing earlier results. If one server does not respond, the other libraries still return their results, and **Load more** retries that server. The desktop count shows how many items are loaded and adds a plus sign when more pages are available.
 
+### Plays and favorites
+
+FerroDeck tells the server of a track that it plays, so play counts and “recently played” stay right. Subsonic servers count a play after half of a track or four minutes. Jellyfin, Emby and Plex apply their own rules. Turn this off with **Report plays to the server** in the settings.
+
+The heart marks a favorite on the server itself: a star on Subsonic servers, a favorite on Jellyfin and Emby and the highest rating on Plex.
+
+### Artists and similar music
+
+Subsonic servers need an outside service such as Last.fm for top songs and similar artists. Without it, FerroDeck sorts the songs of the artist by their play count, and the list of similar artists stays empty. Jellyfin and Emby compare genres. Plex uses its own analysis and offers it only for libraries that have one. WebDAV and Audiobookshelf offer neither.
+
+### Shared queue
+
+The Subsonic API keeps one queue per account. With **Continue on other devices**, FerroDeck saves its queue there on every track change, on pause and every 30 seconds. It contains only tracks of the server that owns the current track, and at most 1000 of them around the current one.
+
+### Smart playlists
+
+Jellyfin, Emby and Plex apply all rules themselves. The Subsonic API cannot sort songs, so FerroDeck combines its lists: random songs, songs of a genre, starred songs, or the songs of the first 60 albums in the chosen order. A song from an album further down may then be missing. WebDAV and Audiobookshelf offer no rules.
+
 ### Playback
 
 The player shows track number, year, genre, bit depth and bitrate when the service reports them. Original media passes to the decoder through a queue capped at 512 KiB. When the [cache](../README.md#offline-cache) is enabled, permitted audio and covers share a disk LRU. Track IDs are scoped to a provider and an account fingerprint. Changing the Navidrome key changes that fingerprint. Switching or disconnecting discards the previous fetch. A network request already in progress may continue until it times out.

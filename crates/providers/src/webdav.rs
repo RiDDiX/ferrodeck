@@ -57,6 +57,13 @@ fn resource(server: &Server, path: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// An LRC file with the same name next to the track.
+pub(super) fn lyrics_url(server: &Server, id: &str) -> Result<Url, String> {
+    let path = audio_path(id)?;
+    let stem = path.rsplit_once('.').ok_or(INVALID)?.0;
+    resource(server, &format!("{stem}.lrc"))
+}
+
 pub(super) fn file_url(server: &Server, id: &str) -> Result<Url, String> {
     resource(server, &audio_path(id)?)
 }

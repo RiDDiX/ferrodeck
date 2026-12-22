@@ -1,7 +1,8 @@
 use std::{io::Cursor, path::Path};
 
+use ferrodeck_audio::cue;
 use ferrodeck_playlists::Track as Entry;
-use ferrodeck_providers::Track;
+use ferrodeck_providers::{Gain, Track};
 use image::{ImageReader, Limits, RgbaImage};
 use slint::{Color, Image, SharedPixelBuffer};
 
@@ -82,6 +83,28 @@ fn stem(path: &Path) -> String {
         .into_owned()
 }
 
+/// Many albums keep their picture beside the files.
+pub fn folder_picture(path: &Path) -> Option<Vec<u8>> {
+    const LARGEST: u64 = 16 * 1024 * 1024;
+    let path = cue::holder(path);
+    let names = ["cover", "folder", "front"].iter();
+    names
+        .flat_map(|name| ["jpg", "jpeg", "png"].map(|ext| format!("{name}.{ext}")))
+        .find_map(|name| {
+            let path = path.with_file_name(name);
+            let size = path.metadata().ok().filter(|m| m.is_file())?.len();
+            (size <= LARGEST).then(|| std::fs::read(path).ok())?
+        })
+}
+
+/// A smaller copy of a picture that is not one of the supported kinds everywhere.
+pub fn jpeg(data: &[u8], size: u32) -> Option<Vec<u8>> {
+    let image = image::DynamicImage::ImageRgba8(decode_art(data, size)?).into_rgb8();
+    let mut jpeg = Cursor::new(Vec::new());
+    image.write_to(&mut jpeg, image::ImageFormat::Jpeg).ok()?;
+    Some(jpeg.into_inner())
+}
+
 pub fn decode_art(data: &[u8], size: u32) -> Option<RgbaImage> {
     let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
@@ -103,13 +126,15 @@ pub fn decode_art(data: &[u8], size: u32) -> Option<RgbaImage> {
 pub struct Metadata {
     pub title: String,
     pub artist: String,
-    album: String,
+    pub album: String,
     tags: String,
     codec: String,
     bit_depth: Option<u32>,
     sample_rate: Option<u32>,
     bitrate_kbps: Option<u32>,
-    art: Option<RgbaImage>,
+    pub art: Option<RgbaImage>,
+    pub gain: Gain,
+    pub favorite: Option<bool>,
 }
 
 fn details(number: Option<u32>, year: Option<String>, genre: Option<String>) -> String {
@@ -122,7 +147,8 @@ fn details(number: Option<u32>, year: Option<String>, genre: Option<String>) -> 
 }
 
 impl Metadata {
-    pub fn server(track: &Track, mime: &str) -> Self {
+    /// The server may send less than the original, with at most `kbps`.
+    pub fn server(track: &Track, mime: &str, kbps: Option<u32>) -> Self {
         let codec = match mime {
             "audio/mpeg" => "MPEG",
             "audio/ogg" | "application/ogg" => "Ogg",
@@ -146,8 +172,9 @@ impl Metadata {
                 track.genre.clone(),
             ),
             codec: codec.into(),
-            bit_depth: track.bit_depth,
-            bitrate_kbps: track.bitrate_kbps,
+            bit_depth: track.bit_depth.filter(|_| kbps.is_none()),
+            bitrate_kbps: kbps.or(track.bitrate_kbps),
+            gain: track.gain,
             ..Self::default()
         }
     }
@@ -179,7 +206,10 @@ impl Metadata {
             bit_depth: tags.bit_depth,
             sample_rate: tags.sample_rate,
             bitrate_kbps: tags.bitrate_kbps,
-            art: tags.picture.and_then(|data| decode_art(&data, 640)),
+            art: (tags.picture.or_else(|| folder_picture(path)))
+                .and_then(|data| decode_art(&data, 640)),
+            gain: tags.gain,
+            favorite: None,
         }
     }
 
@@ -201,6 +231,8 @@ impl Metadata {
             format: format.join(" / ").into(),
             tags: self.tags.into(),
             source: source.into(),
+            likable: self.favorite.is_some(),
+            favorite: self.favorite == Some(true),
             ..Default::default()
         };
         if let Some(image) = self.art {
@@ -278,12 +310,12 @@ mod tests {
             bitrate_kbps: Some(835),
             ..Track::default()
         };
-        let mut info = Metadata::server(&track, "audio/flac");
+        let mut info = Metadata::server(&track, "audio/flac", None);
         info.source_rate(44100);
         let view = info.view("Server");
         assert_eq!(view.tags, "#5   ·   2024   ·   Jazz");
         assert_eq!(view.format, "FLAC / 16 bit / 44.1 kHz / 835 kbps");
-        let empty = Metadata::server(&Track::default(), "").view("Server");
+        let empty = Metadata::server(&Track::default(), "", None).view("Server");
         assert!(empty.tags.is_empty());
         assert_eq!(empty.format, "Stream");
     }

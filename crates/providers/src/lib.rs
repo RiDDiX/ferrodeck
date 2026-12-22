@@ -2,17 +2,28 @@
 
 mod bookshelf;
 pub mod browser;
+pub mod cast;
 mod catalog;
 mod mpd;
 pub use catalog::{Cursor, Library};
 pub use mpd::Mpd;
 mod oauth;
 pub use oauth::{OAuth, OAuthTokens};
+mod activity;
+mod artist;
+mod headphones;
+mod local;
+mod lyrics;
+mod mix;
+mod musicbrainz;
 mod playlist;
 mod plex;
+mod queue;
+mod radio;
 mod remote;
 mod roon;
 mod saved;
+mod scrobble;
 mod services;
 mod stream;
 mod webdav;
@@ -20,15 +31,25 @@ pub use webdav::{AUDIO, webdav};
 #[cfg(test)]
 mod tests;
 
+pub use activity::Play;
 pub use bookshelf::{Book, Chapter, audiobookshelf};
-pub use ferrodeck_provider_core::{Service, Track};
+pub use ferrodeck_provider_core::{Gain, Service, Track};
+pub use headphones::{Headphone, find_headphones, headphone_index};
+pub use local::{Local, LocalTrack, Marks, local_id, local_path};
+pub use lyrics::find_lyrics;
+pub use mix::{Mix, MixOrder};
+pub use musicbrainz::{Release, find_releases};
 pub use playlist::{ServerPlaylist, playlist_service};
 pub use plex::{PlexChallenge, begin_plex, restore_plex};
+pub use queue::SharedQueue;
+pub use radio::{Radio, Station};
 pub use remote::{Remote, RemoteTrack, Transport, Zone};
 pub use roon::Roon;
 pub use saved::{Credential, restore};
+pub use scrobble::{LastFmLogin, MadeFor, Refused, Scrobbler, Tune, begin_last_fm};
 pub use services::SERVICES;
-pub use stream::{AudioStream, Transfer};
+use stream::Reduced;
+pub use stream::{AudioStream, Ready, Transfer};
 
 use md5::{Digest, Md5};
 use reqwest::{
@@ -192,6 +213,14 @@ fn positive(field: &Value) -> Option<u32> {
     (value > 0).then_some(value)
 }
 
+fn decibels(field: &Value) -> Option<f32> {
+    let value = match field.as_str() {
+        Some(text) => text.trim().parse().ok()?,
+        None => field.as_f64()? as f32,
+    };
+    value.is_finite().then_some(value)
+}
+
 fn names(entries: &Value) -> Option<String> {
     let names = entries
         .as_array()?
@@ -295,6 +324,8 @@ impl Challenge {
 }
 
 enum Login {
+    Local(Arc<Local>),
+    Radio(Arc<Radio>),
     WebDav {
         user: String,
         password: zeroize::Zeroizing<String>,
@@ -487,12 +518,18 @@ impl Session {
 
     /// Saved IDs may fall outside the current catalog page.
     pub fn saved_track(&self, scope: &str, id: &str) -> Option<Track> {
-        if id.len() > 256 && !matches!(&*self.login, Login::WebDav { .. })
+        if id.len() > 256
+            && !matches!(
+                &*self.login,
+                Login::WebDav { .. } | Login::Local(_) | Login::Radio(_)
+            )
             || (scope != self.cache_scope() && !self.legacy_scope(scope))
         {
             return None;
         }
         let valid = match &*self.login {
+            Login::Local(_) => local_path(id).is_some(),
+            Login::Radio(_) => radio::address(id),
             Login::WebDav { .. } => webdav::audio_path(id).is_ok(),
             Login::Plex(_) => plex::track_id(id),
             Login::MediaBrowser { .. } => media_browser_id(id),
@@ -507,8 +544,19 @@ impl Session {
     }
 
     fn media(&self, id: &str, size: Option<u32>, start: u64) -> Result<Response, String> {
+        self.reduced(id, size, start, None)
+    }
+
+    fn reduced(
+        &self,
+        id: &str,
+        size: Option<u32>,
+        start: u64,
+        less: Option<Reduced>,
+    ) -> Result<Response, String> {
         let cover = size.is_some();
         let request = match &*self.login {
+            Login::Local(_) | Login::Radio(_) => return Err(INVALID.into()),
             Login::WebDav { user, password } => {
                 if cover {
                     return Err(INVALID.into());
@@ -527,6 +575,15 @@ impl Session {
                 }
                 let path = if let Some(size) = size {
                     format!("Items/{id}/Images/Primary?maxWidth={size}&maxHeight={size}&format=Jpg")
+                } else if let Some(Reduced { kbps, from }) = less {
+                    // The server answers equal requests with the same file, whatever the start.
+                    format!(
+                        "Audio/{id}/stream.opus?audioCodec=opus&audioBitRate={}&startTimeTicks={}\
+                         &playSessionId={}",
+                        kbps * 1000,
+                        (from * 1e7) as u64,
+                        uuid::Uuid::new_v4().simple()
+                    )
                 } else {
                     format!("Audio/{id}/stream?static=true")
                 };
@@ -538,6 +595,15 @@ impl Session {
             _ if let Some(size) = size => {
                 self.subsonic("getCoverArt", &[("id", id), ("size", &size.to_string())])
             }
+            _ if let Some(Reduced { kbps, from }) = less => self.subsonic(
+                "stream",
+                &[
+                    ("id", id),
+                    ("format", "opus"),
+                    ("maxBitRate", &kbps.to_string()),
+                    ("timeOffset", &(from as u64).to_string()),
+                ],
+            ),
             _ => self.subsonic("stream", &[("id", id), ("format", "raw")]),
         };
         let request = if cover {
@@ -577,6 +643,9 @@ impl Session {
     }
 
     pub fn thumbnail(&self, id: &str, size: u32) -> Result<Vec<u8>, String> {
+        if let Login::Local(files) = &*self.login {
+            return files.picture(id, size);
+        }
         bytes(self.media(id, Some(size.clamp(1, 512)), 0)?)
     }
 

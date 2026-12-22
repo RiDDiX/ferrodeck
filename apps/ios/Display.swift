@@ -26,6 +26,9 @@ enum Display {
         return start..<min(count, start + size)
     }
 
+    /// The line that is sung now, or none before the first one.
+    static func line(_ starts: [Double], at seconds: Double) -> Int? { starts.lastIndex { $0 <= seconds } }
+
     // Whole physical pixels keep text edges sharp.
     static func step(scale: CGFloat) -> CGFloat { ceil(scale) / scale }
     static func interval(scale: CGFloat) -> Duration {

@@ -5,11 +5,14 @@ use std::{
     path::Path,
 };
 
+use ferrodeck_audio::cue;
+use ferrodeck_core::Lyrics;
+use ferrodeck_providers::Gain;
 use lofty::{
     config::ParseOptions,
     file::{AudioFile, FileType, TaggedFile, TaggedFileExt},
     probe::Probe,
-    tag::Accessor,
+    tag::{Accessor, ItemKey},
 };
 
 const TEXT_LIMIT: u64 = 1 << 20;
@@ -19,7 +22,9 @@ const PICTURE_LIMIT: u64 = 16 << 20;
 pub struct Tags {
     pub title: Option<String>,
     pub artist: Option<String>,
+    pub album_artist: Option<String>,
     pub album: Option<String>,
+    pub disc: Option<u32>,
     pub number: Option<u32>,
     pub year: Option<String>,
     pub genre: Option<String>,
@@ -29,6 +34,14 @@ pub struct Tags {
     pub sample_rate: Option<u32>,
     pub bitrate_kbps: Option<u32>,
     pub seconds: Option<f64>,
+    pub gain: Gain,
+    pub lyrics: Option<String>,
+}
+
+fn decibels(value: &str) -> Option<f32> {
+    let end = value.find(|c: char| !matches!(c, '0'..='9' | '+' | '-' | '.'));
+    let number: f32 = value[..end.unwrap_or(value.len())].parse().ok()?;
+    number.is_finite().then_some(number)
 }
 
 impl Tags {
@@ -42,6 +55,7 @@ impl Tags {
             "title" => &mut self.title,
             "artist" => &mut self.artist,
             "album" => &mut self.album,
+            "album_artist" | "albumartist" | "album artist" => &mut self.album_artist,
             "genre" => &mut self.genre,
             "date" | "year" | "date_released" | "date_recorded" | "recorded date" => {
                 let year = value
@@ -57,7 +71,23 @@ impl Tags {
                 self.number = self.number.or(number.filter(|&n| n > 0));
                 return;
             }
-            _ => return,
+            "disc" | "discnumber" | "disc number" => {
+                let number = value.split('/').next().and_then(|n| n.trim().parse().ok());
+                self.disc = self.disc.or(number.filter(|&n| n > 0));
+                return;
+            }
+            "lyrics" | "unsyncedlyrics" => &mut self.lyrics,
+            name => {
+                let field = match name {
+                    "replaygain_track_gain" => &mut self.gain.track,
+                    "replaygain_track_peak" => &mut self.gain.track_peak,
+                    "replaygain_album_gain" => &mut self.gain.album,
+                    "replaygain_album_peak" => &mut self.gain.album_peak,
+                    _ => return,
+                };
+                *field = field.or(decibels(value));
+                return;
+            }
         };
         field.get_or_insert_with(|| value.into());
     }
@@ -219,6 +249,11 @@ fn matroska(file: &mut (impl Read + Seek), pictures: bool) -> Option<Tags> {
     song.genre = song.genre.or(record.genre);
     song.year = song.year.or(record.year);
     song.number = song.number.or(record.number);
+    // The gain of a whole record sits above the track level.
+    song.gain.album = song.gain.album.or(record.gain.album).or(record.gain.track);
+    song.gain.album_peak = (song.gain.album_peak)
+        .or(record.gain.album_peak)
+        .or(record.gain.track_peak);
 
     let scale = child(info, 0x2AD7B1).map_or(1_000_000, uint) as f64;
     song.seconds = child(info, 0x4489).and_then(float).map(|d| d * scale / 1e9);
@@ -356,13 +391,54 @@ fn standard(file: TaggedFile) -> Tags {
         tags.album = tag.album().map(Into::into);
         tags.genre = tag.genre().map(Into::into);
         tags.number = tag.track();
+        tags.disc = tag.disk();
         tags.year = tag.date().map(|t| t.year.to_string());
         tags.picture = tag.pictures().first().map(|p| p.data().to_vec());
+        for (key, name) in [
+            (ItemKey::ReplayGainTrackGain, "replaygain_track_gain"),
+            (ItemKey::ReplayGainTrackPeak, "replaygain_track_peak"),
+            (ItemKey::ReplayGainAlbumGain, "replaygain_album_gain"),
+            (ItemKey::ReplayGainAlbumPeak, "replaygain_album_peak"),
+            (ItemKey::AlbumArtist, "album_artist"),
+            (ItemKey::Lyrics, "lyrics"),
+            (ItemKey::UnsyncLyrics, "lyrics"),
+        ] {
+            if let Some(value) = tag.get_string(key) {
+                tags.set(name, value);
+            }
+        }
+        // Opus counts in 1/256 dB towards a level 5 dB below ReplayGain.
+        let r128 = |key| Some(decibels(tag.get_string(key)?)? / 256. + 5.);
+        tags.gain.track = tags.gain.track.or_else(|| r128(ItemKey::R128TrackGain));
+        tags.gain.album = tags.gain.album.or_else(|| r128(ItemKey::R128AlbumGain));
     }
     tags
 }
 
 pub fn read(path: &Path, pictures: bool) -> Option<Tags> {
+    let Some(part) = cue::part(path) else {
+        return read_file(path, pictures);
+    };
+    let whole = read_file(&part.file, pictures)?;
+    let text = |own: String, all| Some(own).filter(|t| !t.is_empty()).or(all);
+    let mut tags = Tags {
+        number: Some(part.number),
+        seconds: (part.end.or(whole.seconds)).map(|end| (end - part.start).max(0.)),
+        album: text(part.album, whole.album),
+        album_artist: text(part.album_artist, whole.album_artist),
+        artist: text(part.artist, whole.artist),
+        genre: text(part.genre, whole.genre),
+        title: text(part.title, None),
+        lyrics: None,
+        year: None,
+        ..whole
+    };
+    tags.set("date", &part.date);
+    tags.year = tags.year.or(whole.year);
+    Some(tags)
+}
+
+fn read_file(path: &Path, pictures: bool) -> Option<Tags> {
     let mut file = File::open(path).ok()?;
     let mut head = Vec::new();
     file.by_ref().take(40).read_to_end(&mut head).ok()?;
@@ -384,6 +460,21 @@ pub fn read(path: &Path, pictures: bool) -> Option<Tags> {
         let probe = Probe::new(file).options(options).guess_file_type().ok()?;
         probe.read().ok().map(standard)
     }
+}
+
+/// Words from a file next to the track, or from its tags.
+pub fn lyrics(path: &Path) -> Option<Lyrics> {
+    let beside = |extension| {
+        let mut data = Vec::new();
+        let file = File::open(path.with_extension(extension)).ok()?;
+        file.take(512 * 1024).read_to_end(&mut data).ok()?;
+        Some(String::from_utf8_lossy(&data).into_owned())
+    };
+    beside("lrc")
+        .or_else(|| read(path, false)?.lyrics)
+        .or_else(|| beside("txt"))
+        .map(|text| Lyrics::parse(&text))
+        .filter(|lyrics| !lyrics.is_empty())
 }
 
 #[cfg(test)]

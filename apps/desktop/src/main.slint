@@ -2,20 +2,68 @@ export { I18n } from "i18n.slint";
 import { I18n } from "i18n.slint";
 import { Collections, CollectionState, PlaylistPicker } from "collections.slint";
 export { CollectionState, CollectionAction } from "collections.slint";
+export { Tray } from "tray.slint";
+export { HeadphonePanel, HeadphoneRow } from "headphones.slint";
+export { MixState, MixRow } from "mixes.slint";
+export { ScrobblePanel } from "scrobble.slint";
+export { TagPanel, TagForm } from "retag.slint";
+import { TagPanel, TagEditor } from "retag.slint";
 export { RemotePanel, RemoteAction, RemoteRow, ZoneView } from "remote.slint";
-export { PlexLogin, AccountLogin } from "sources.slint";
+export { PlexLogin, AccountLogin, LocalPanel, RadioPanel } from "sources.slint";
 export { Theme, Scheme } from "controls.slint";
 export { LibraryPanel, LibraryTab, LibraryRow } from "library.slint";
 export { TextDirection } from "marquee.slint";
+export { LyricsPanel, LyricLine } from "lyrics.slint";
+import { LyricsPanel } from "lyrics.slint";
 import "../fonts/B612Mono-Regular.ttf";
 import "../fonts/B612Mono-Bold.ttf";
 import { AboutSlint, ComboBox, Palette, ScrollView } from "std-widgets.slint";
 import { Theme, Scheme, Action, Artwork, Bars, Button, Small, NavItem, Rail, Swatch, Switch, Title } from "controls.slint";
 import { Profile, Equalizer } from "equalizer.slint";
+import { HeadphoneBar, HeadphonePanel, HeadphoneSearch } from "headphones.slint";
 import { DeckDisplay } from "deck.slint";
+import { ScrobbleSettings } from "scrobble.slint";
 import { NowPlaying, Library, LibraryList, LibraryPanel, LibraryTab, ResultRow } from "library.slint";
-import { Source, Sources } from "sources.slint";
+import { LocalPanel, RadioPanel, Source, Sources } from "sources.slint";
 import { Marquee, MarqueeTime } from "marquee.slint";
+
+export global PlaybackOptions {
+    // Off, by track, by album.
+    in-out property <int> loudness;
+    in-out property <int> crossfade;
+    // The most that a stream may use in kbps, or zero.
+    in-out property <int> quality;
+    in property <bool> spoken;
+    in-out property <int> speed: 1;
+    callback set-speed(int);
+    in-out property <bool> waveform;
+    // Commands of a path, 200 by 24.
+    in property <string> wave;
+    in-out property <bool> report: true;
+    in-out property <bool> endless;
+    // Leave the queue on the server for other devices.
+    in-out property <bool> share;
+    callback set-share(bool);
+    // Open the output at the rate of every track.
+    in-out property <bool> exact;
+    callback set-exact(bool);
+    in-out property <bool> tray;
+    in-out property <bool> pinned;
+    in property <[string]> devices;
+    in-out property <int> device;
+    callback set-loudness(int);
+    callback set-crossfade(int);
+    callback set-quality(int);
+    callback set-waveform(bool);
+    callback set-report(bool);
+    callback set-endless(bool);
+    callback set-tray(bool);
+    callback set-pinned(bool);
+    // The window appeared or went away.
+    callback seen(bool);
+    callback set-device(int);
+    callback refresh-devices();
+}
 
 component Group inherits Rectangle {
     background: Theme.panel; border-radius: 12px;
@@ -27,6 +75,19 @@ component Setting inherits HorizontalLayout {
     height: 56px; spacing: 4px;
     Text { text: root.label; color: Theme.text; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
     @children
+}
+
+component Choice inherits Setting {
+    in property <[string]> options;
+    in-out property <int> index;
+    callback chosen(int);
+    ComboBox {
+        y: 12px; height: 32px; width: 180px;
+        accessible-label: root.label;
+        model: root.options;
+        current-index <=> root.index;
+        selected(value) => { root.chosen(self.current-index); }
+    }
 }
 
 export component PlayerWindow inherits Window {
@@ -54,8 +115,11 @@ export component PlayerWindow inherits Window {
     in-out property <bool> show-spectrum;
     // Theme, colors, scrolling and spectrum are kept for the next launch.
     callback save-look;
+    // Off, minutes, or the end of the track.
+    in-out property <int> sleep;
+    callback set-sleep-timer(int);
     changed show-spectrum => { save-look(); }
-    private property <bool> analyzing: show-spectrum && !deck && page == 0 && visible-window && message == "" && !CollectionState.picking;
+    private property <bool> analyzing: show-spectrum && !deck && page == 0 && visible-window && message == "" && !CollectionState.picking && !TagPanel.open;
     callback spectrum-changed(bool);
     changed analyzing => { spectrum-changed(analyzing); }
     changed track => {
@@ -126,6 +190,7 @@ export component PlayerWindow inherits Window {
     max-height: deck ? 200px : 65535px;
     preferred-width: deck ? 480px : 960px;
     preferred-height: deck ? 144px : 640px;
+    always-on-top: deck && PlaybackOptions.pinned;
     background: Theme.base;
     if root.page == 0 && !root.deck : Rectangle {
         private property <color> tint: Theme.artwork && root.track.tint.alpha > 0 ? root.track.tint : Theme.accent;
@@ -176,7 +241,7 @@ export component PlayerWindow inherits Window {
     changed deck => { deck-changed(deck); }
 
     shortcuts := FocusScope {
-        enabled: !CollectionState.picking;
+        enabled: !CollectionState.picking && !TagPanel.open;
         key-pressed(ev) => {
             if ev.text == Key.F1 { root.page = 2; root.show-size(640px, 480px); }
             else if ev.text == Key.F2 { root.page = 2; root.show-size(360px, 480px); }
@@ -191,6 +256,7 @@ export component PlayerWindow inherits Window {
             }
             else if ev.text == "p" && (ev.modifiers.control || ev.modifiers.meta) { root.navigate(5); }
             else if ev.text == "," && (ev.modifiers.control || ev.modifiers.meta) { root.navigate(6); }
+            else if ev.text == "l" && ev.modifiers.control { root.navigate(0); LyricsPanel.show(!LyricsPanel.open); }
             else if ev.text == "e" && ev.modifiers.control { root.navigate(root.eq ? 0 : 2); }
             else if ev.text == Key.Space { root.toggle(); }
             else { return reject; }
@@ -274,10 +340,14 @@ export component PlayerWindow inherits Window {
                 spectrum: root.spectrum;
                 visualizing: root.analyzing && root.playing;
                 chapters: root.chapters;
+                spoken: PlaybackOptions.spoken;
+                speed <=> PlaybackOptions.speed;
+                set-speed(i) => { PlaybackOptions.set-speed(i); }
                 chapter-index <=> root.chapter-index;
                 chapter(i) => { root.chapter(i); }
                 filter(list, query) => { return root.filter(list, query); }
                 titles: root.titles;
+                seekable: root.seekable;
                 library-names: root.library-names;
                 library-index: root.library-index;
                 sidebar: root.wide;
@@ -306,6 +376,8 @@ export component PlayerWindow inherits Window {
                 external(i) => { root.external(i); }
                 disconnect(i, scope) => { root.disconnect(i, scope); }
                 browse(i, scope) => { root.browse(i, scope); root.navigate(1); }
+                browse-local => { LocalPanel.browse(); root.navigate(1); }
+                browse-radio => { RadioPanel.open(); root.navigate(1); }
             }
             if root.page == 5 || root.page == 6 : Collections {
                 settings: root.page == 6;
@@ -347,8 +419,97 @@ export component PlayerWindow inherits Window {
                         HorizontalLayout { height: 48px; Switch { y: 8px; trailing: true; label: I18n.tr("Use artwork colors"); checked <=> Theme.artwork; } }
                         HorizontalLayout { height: 48px; Switch { y: 8px; trailing: true; label: I18n.tr("Scroll long titles"); checked <=> root.motion; } }
                         HorizontalLayout { height: 48px; Switch { y: 8px; trailing: true; label: I18n.tr("Show spectrum"); checked <=> root.show-spectrum; } }
+                        HorizontalLayout {
+                            height: 48px;
+                            Switch {
+                                y: 8px; trailing: true; label: I18n.tr("Show the waveform");
+                                checked <=> PlaybackOptions.waveform;
+                                toggled(on) => { PlaybackOptions.set-waveform(on); }
+                            }
+                        }
                     }
                     Group {
+                        init => { PlaybackOptions.refresh-devices(); }
+                        Choice {
+                            label: I18n.tr("Output device"); options: PlaybackOptions.devices;
+                            index <=> PlaybackOptions.device;
+                            chosen(i) => { PlaybackOptions.set-device(i); }
+                        }
+                        HorizontalLayout {
+                            height: 48px;
+                            Switch {
+                                y: 8px; trailing: true; label: I18n.tr("Use the sample rate of each track");
+                                checked <=> PlaybackOptions.exact;
+                                toggled(on) => { PlaybackOptions.set-exact(on); }
+                            }
+                        }
+                        Choice {
+                            label: I18n.tr("Even volume"); options: [I18n.tr("Off"), I18n.tr("By track"), I18n.tr("By album")];
+                            index <=> PlaybackOptions.loudness;
+                            chosen(i) => { PlaybackOptions.set-loudness(i); }
+                        }
+                        Choice {
+                            private property <[int]> seconds: [0, 2, 4, 6, 8, 12];
+                            label: I18n.tr("Crossfade"); options: [I18n.tr("Off"), "2 s", "4 s", "6 s", "8 s", "12 s"];
+                            index: PlaybackOptions.crossfade > 8 ? 5 : PlaybackOptions.crossfade / 2;
+                            chosen(i) => { PlaybackOptions.set-crossfade(seconds[i]); }
+                        }
+                        Choice {
+                            private property <[int]> limits: [0, 256, 192, 128, 96, 64];
+                            label: I18n.tr("Streaming quality");
+                            options: [I18n.tr("Original"), "256 kbps", "192 kbps", "128 kbps", "96 kbps", "64 kbps"];
+                            index: PlaybackOptions.quality <= 0 ? 0 : PlaybackOptions.quality > 192 ? 1 : PlaybackOptions.quality > 128 ? 2 : PlaybackOptions.quality > 96 ? 3 : PlaybackOptions.quality > 64 ? 4 : 5;
+                            chosen(i) => { PlaybackOptions.set-quality(limits[i]); }
+                        }
+                        Choice {
+                            label: I18n.tr("Sleep timer");
+                            options: [I18n.tr("Off"), I18n.arg("%1 minutes", "15"), I18n.arg("%1 minutes", "30"), I18n.arg("%1 minutes", "45"), I18n.arg("%1 minutes", "60"), I18n.arg("%1 minutes", "90"), I18n.tr("End of track")];
+                            index <=> root.sleep;
+                            chosen(i) => { root.set-sleep-timer(i); }
+                        }
+                        HorizontalLayout {
+                            height: 48px;
+                            Switch {
+                                y: 8px; trailing: true; label: I18n.tr("Go on with similar tracks");
+                                checked <=> PlaybackOptions.endless;
+                                toggled(on) => { PlaybackOptions.set-endless(on); }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 48px;
+                            Switch {
+                                y: 8px; trailing: true; label: I18n.tr("Report plays to the server");
+                                checked <=> PlaybackOptions.report;
+                                toggled(on) => { PlaybackOptions.set-report(on); }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 48px;
+                            Switch {
+                                y: 8px; trailing: true; label: I18n.tr("Continue on other devices");
+                                checked <=> PlaybackOptions.share;
+                                toggled(on) => { PlaybackOptions.set-share(on); }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 48px;
+                            Switch {
+                                y: 8px; trailing: true; label: I18n.tr("Search lyrics on lrclib.net");
+                                checked <=> LyricsPanel.online;
+                                toggled(on) => { LyricsPanel.set-online(on); }
+                            }
+                        }
+                    }
+                    Group { ScrobbleSettings { } }
+                    Group {
+                        HorizontalLayout {
+                            height: 48px;
+                            Switch {
+                                y: 8px; trailing: true; label: I18n.tr("Keep running in the tray when closed");
+                                checked <=> PlaybackOptions.tray;
+                                toggled(on) => { PlaybackOptions.set-tray(on); }
+                            }
+                        }
                         Setting {
                             label: I18n.tr("Offline cache");
                             Button { y: 12px; label: I18n.tr("Open"); outline: true; clicked => { root.navigate(6); } }
@@ -360,6 +521,7 @@ export component PlayerWindow inherits Window {
                             { keys: "Ctrl+Shift+O", label: I18n.tr("Open folder") },
                             { keys: "Ctrl+D", label: "Full / Deck" },
                             { keys: "Ctrl+E", label: I18n.tr("Equalizer") },
+                            { keys: "Ctrl+L", label: I18n.tr("Lyrics") },
                             { keys: "Ctrl+P", label: I18n.tr("Playlists") },
                             { keys: "Space", label: I18n.tr("Play") + " / " + I18n.tr("Pause") },
                             { keys: "Esc", label: I18n.tr("Back to player") },
@@ -386,8 +548,10 @@ export component PlayerWindow inherits Window {
                         toggled(on) => { root.bypass = !on; root.set-bypass(root.bypass); }
                     }
                 }
-                Equalizer {
-                    y: 48px; height: parent.height - self.y;
+                HeadphoneBar { x: 0px; y: parent.height - self.height; width: parent.width; compact: root.compact; }
+                if HeadphonePanel.open : HeadphoneSearch { x: 0px; y: 48px; width: parent.width; height: parent.height - 96px; }
+                if !HeadphonePanel.open : Equalizer {
+                    y: 48px; height: parent.height - 96px;
                     opacity: root.bypass ? 0.5 : 1;
                     compact: root.compact; profile: root.profile; sample-rate: root.rate;
                     adjust(band, gain) => { root.adjust(band, gain); }
@@ -436,7 +600,7 @@ export component PlayerWindow inherits Window {
                 y: root.wide ? 50px : 6px; height: 28px; spacing: 6px;
                 padding-left: root.wide ? 0px : 8px; padding-right: self.padding-left;
                 Small { width: 56px; text: root.time; TouchArea { clicked => { root.show-remaining = !root.show-remaining; } } }
-                Rail { label: I18n.tr("Position"); horizontal-stretch: 1; value: root.progress; enabled: root.seekable; change(v) => { root.seek(v); } }
+                Rail { label: I18n.tr("Position"); horizontal-stretch: 1; wave: PlaybackOptions.wave; value: root.progress; enabled: root.seekable; change(v) => { root.seek(v); } }
                 Small { width: 56px; text: root.total; }
             }
             if root.deck : Rail {
@@ -501,6 +665,12 @@ export component PlayerWindow inherits Window {
                     label: I18n.tr("Equalizer"); icon: "M5 3 V6 M5 10 V21 M12 3 V14 M12 18 V21 M19 3 V4 M19 8 V21 M3 6 H7 V10 H3 Z M10 14 H14 V18 H10 Z M17 4 H21 V8 H17 Z"; ink: Theme.dim;
                     clicked => { root.navigate(2); }
                 }
+                if root.deck : Action {
+                    label: PlaybackOptions.pinned ? I18n.tr("Do not keep on top") : I18n.tr("Keep on top");
+                    ink: PlaybackOptions.pinned ? Theme.accent : Theme.dim;
+                    icon: "M8 3 H16 M9 3 V10 L6 14 H18 L15 10 V3 M12 14 V21";
+                    clicked => { PlaybackOptions.pinned = !PlaybackOptions.pinned; PlaybackOptions.set-pinned(PlaybackOptions.pinned); }
+                }
                 Action {
                     label: root.deck ? "Full" : "Deck"; ink: Theme.dim;
                     icon: root.deck ? "M3 9 V3 H9 M15 3 H21 V9 M21 15 V21 H15 M9 21 H3 V15" : "M2 5 H22 V19 H2 Z M5 10 H19 M5 14 H10";
@@ -530,4 +700,5 @@ export component PlayerWindow inherits Window {
         }
     }
     if CollectionState.picking : PlaylistPicker { }
+    if TagPanel.open : TagEditor { }
 }

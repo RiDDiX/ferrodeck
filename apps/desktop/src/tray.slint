@@ -1,0 +1,26 @@
+// The labels come from outside, because every root has its own globals.
+export component Tray inherits SystemTrayIcon {
+    in property <image> art;
+    in property <string> show-label;
+    in property <string> play-label;
+    in property <string> next-label;
+    in property <string> previous-label;
+    in property <string> quit-label;
+    callback show-window;
+    callback toggle;
+    callback skip(int);
+    callback quit;
+    icon: art;
+    title: "FerroDeck";
+    tooltip: "FerroDeck";
+    clicked => { root.show-window(); }
+    Menu {
+        MenuItem { title: root.show-label; activated => { root.show-window(); } }
+        MenuSeparator { }
+        MenuItem { title: root.play-label; activated => { root.toggle(); } }
+        MenuItem { title: root.next-label; activated => { root.skip(1); } }
+        MenuItem { title: root.previous-label; activated => { root.skip(-1); } }
+        MenuSeparator { }
+        MenuItem { title: root.quit-label; activated => { root.quit(); } }
+    }
+}

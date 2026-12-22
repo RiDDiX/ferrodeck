@@ -158,6 +158,7 @@ private fun Player(service: PlayerService) {
     var library by rememberSaveable { mutableStateOf<LibraryPage?>(null) }
     var deck by rememberSaveable { mutableStateOf(false) }
     var equalizer by rememberSaveable { mutableStateOf(false) }
+    var lyrics by rememberSaveable { mutableStateOf(false) }
     var showSpectrum by rememberSaveable { mutableStateOf(false) }
     var artworkColors by rememberSaveable { mutableStateOf(true) }
     val opaque = highContrast()
@@ -174,7 +175,7 @@ private fun Player(service: PlayerService) {
     val open = { picker.launch(arrayOf("audio/*")) }
     val focused = LocalWindowInfo.current.isWindowFocused
     val motion = ValueAnimator.areAnimatorsEnabled()
-    val analyzing = showSpectrum && motion && focused && !equalizer && library == null
+    val analyzing = showSpectrum && motion && focused && !equalizer && !lyrics && library == null
     val interval = refreshDelay(focused, deck, analyzing)
     // Without focus the player may still be visible in split screen.
     LifecycleStartEffect(service, interval, analyzing) {
@@ -185,7 +186,9 @@ private fun Player(service: PlayerService) {
             service.refreshMs = 0
         }
     }
-    BackHandler(enabled = deck || equalizer) { if (equalizer) equalizer = false else deck = false }
+    BackHandler(enabled = deck || equalizer || lyrics) {
+        if (equalizer) equalizer = false else if (lyrics) lyrics = false else deck = false
+    }
     MaterialTheme(colorScheme = colors) {
         Surface(color = colors.background, contentColor = colors.onBackground) {
             Column(
@@ -211,7 +214,14 @@ private fun Player(service: PlayerService) {
                     TextButton(onClick = open) { Text(stringResource(R.string.open)) }
                     val current = service.current
                     val star = playlistStar(service, listOfNotNull(current))
-                    if (current != null) star(0)
+                    val marks = trackMarks(service, listOfNotNull(current))
+                    if (current != null) {
+                        if (!current.live) star(0)
+                        Heart(service, current, marks.liked.firstOrNull())
+                        TextButton(onClick = { lyrics = !lyrics; equalizer = false }) {
+                            Text(stringResource(if (lyrics && !equalizer) R.string.hide_lyrics else R.string.lyrics))
+                        }
+                    }
                     TextButton(onClick = { deck = !deck }) { Text(stringResource(if (deck) R.string.full_mode else R.string.deck_mode)) }
                     TextButton(onClick = { equalizer = !equalizer }) { Text(stringResource(if (equalizer) R.string.back else R.string.eq)) }
                     if (motion) TextButton(onClick = { showSpectrum = !showSpectrum }) {
@@ -223,10 +233,11 @@ private fun Player(service: PlayerService) {
                     LanguageMenu()
                 }
                 library?.let { LibraryScreen(service, it) { library = null } }
-                service.error?.let { Text(it.localized(), color = colors.error) }
+                (service.error ?: service.notice)?.let { Text(it.localized(), color = colors.error) }
                 BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).glass(dark, opaque, deck).padding(12.dp), contentAlignment = Alignment.Center) {
                     when {
                         equalizer -> Equalizer(service)
+                        lyrics && service.tags != null -> LyricsView(service)
                         service.tags == null -> {
                             if (service.loading) Text(stringResource(R.string.loading_track))
                             else Column(

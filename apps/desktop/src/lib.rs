@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc::Sender,
     },
@@ -17,17 +17,27 @@ use std::{
 
 mod accounts;
 mod collections;
+mod discord;
 mod folder;
+mod headphones;
 mod i18n;
 mod library;
 mod plex;
 use i18n::tr;
+mod cast;
 mod media;
+mod mixes;
+mod offline;
 mod playback;
 mod remote;
+mod retag;
+mod scrobble;
+mod shelf;
 mod state;
+mod system;
 mod tags;
 mod themes;
+mod tray;
 use playback::Command;
 
 slint::include_modules!();
@@ -125,7 +135,7 @@ fn bind_eq(ui: &PlayerWindow, tx: Arc<Sender<Command>>, store: Arc<state::Store>
 fn pick_files(ui: &PlayerWindow, tx: &Sender<Command>) {
     if let Some(paths) = rfd::FileDialog::new()
         .set_title(tr(ui, "Open music"))
-        .add_filter(tr(ui, "Audio"), folder::AUDIO)
+        .add_filter(tr(ui, "Audio"), &[folder::AUDIO, &["cue"]].concat())
         .pick_files()
         .filter(|v| !v.is_empty())
     {
@@ -380,6 +390,200 @@ fn portable_and_installed_data_are_separate() {
     assert_eq!(portable_data(&folder.join("ferrodeck.exe")), None);
 }
 
+/// Bring the window to the front.
+fn raise(ui: &PlayerWindow) {
+    let _ = ui.show();
+    tray::show(ui, true);
+    ui.window().set_minimized(false);
+    let _ = ui.window().with_winit_window(|w| w.focus_window());
+}
+
+const SLEEP_MINUTES: [u64; 5] = [15, 30, 45, 60, 90];
+
+#[derive(Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+enum Output {
+    Device(String),
+    Speaker(ferrodeck_providers::cast::Speaker),
+}
+
+fn bind_playback(ui: &PlayerWindow, tx: Arc<Sender<Command>>, store: Arc<state::Store>) {
+    use state::Loudness;
+    const SPEEDS: [f64; 8] = [0.75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3.];
+    const MODES: [Loudness; 3] = [Loudness::Off, Loudness::Track, Loudness::Album];
+    let saved = store.settings();
+    let panel = ui.global::<PlaybackOptions>();
+    panel.set_loudness(MODES.iter().position(|m| *m == saved.loudness).unwrap_or(0) as i32);
+    panel.set_crossfade(saved.crossfade as i32);
+    panel.set_quality(saved.quality as i32);
+    panel.set_report(saved.report);
+    panel.set_share(saved.share);
+    panel.set_exact(saved.exact);
+    panel.set_waveform(saved.waveform);
+    let speed = SPEEDS.iter().position(|s| *s == saved.speed);
+    panel.set_speed(speed.unwrap_or(1) as i32);
+
+    panel.set_endless(saved.endless);
+    panel.set_pinned(saved.pinned);
+    let update = {
+        let (tx, store) = (tx.clone(), store.clone());
+        move |change: &dyn Fn(&mut state::Settings), command| {
+            store.edit(change);
+            let _ = tx.send(command);
+        }
+    };
+    let update = Rc::new(update);
+    panel.on_set_loudness({
+        let update = update.clone();
+        move |index| {
+            let mode = MODES[index.clamp(0, 2) as usize];
+            update(&|s| s.loudness = mode, Command::Loudness(mode));
+        }
+    });
+    panel.on_set_crossfade({
+        let update = update.clone();
+        move |seconds| {
+            let seconds = seconds.clamp(0, 12) as u32;
+            update(&|s| s.crossfade = seconds, Command::Crossfade(seconds));
+        }
+    });
+    panel.on_set_quality({
+        let update = update.clone();
+        move |kbps| {
+            let kbps = kbps.clamp(0, 512) as u32;
+            update(&|s| s.quality = kbps, Command::Quality(kbps));
+        }
+    });
+    panel.on_set_speed({
+        let update = update.clone();
+        move |index| {
+            let speed = *SPEEDS.get(index as usize).unwrap_or(&1.);
+            update(&|s| s.speed = speed, Command::Speed(speed));
+        }
+    });
+    panel.on_set_waveform({
+        let update = update.clone();
+        move |on| update(&|s| s.waveform = on, Command::ShowWaveform(on))
+    });
+    panel.on_set_report({
+        let update = update.clone();
+        move |on| update(&|s| s.report = on, Command::Report(on))
+    });
+    panel.on_set_exact({
+        let update = update.clone();
+        move |on| update(&|s| s.exact = on, Command::Exact(on))
+    });
+    panel.on_set_share({
+        let update = update.clone();
+        move |on| update(&|s| s.share = on, Command::Share(on))
+    });
+    panel.on_set_endless({
+        let update = update.clone();
+        move |on| update(&|s| s.endless = on, Command::Endless(on))
+    });
+    panel.on_set_pinned({
+        let store = store.clone();
+        move |on| store.edit(|s| s.pinned = on)
+    });
+    let lyrics = ui.global::<LyricsPanel>();
+    lyrics.set_open(saved.lyrics);
+    lyrics.set_online(saved.online_lyrics);
+    lyrics.on_show({
+        let (update, weak) = (update.clone(), ui.as_weak());
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<LyricsPanel>().set_open(on);
+            }
+            update(&|s| s.lyrics = on, Command::ShowLyrics(on));
+        }
+    });
+    lyrics.on_set_online({
+        let (update, weak) = (update.clone(), ui.as_weak());
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<LyricsPanel>().set_online(on);
+            }
+            update(&|s| s.online_lyrics = on, Command::OnlineLyrics(on));
+        }
+    });
+    lyrics.on_jump({
+        let tx = tx.clone();
+        move |seconds| {
+            let _ = tx.send(Command::Jump(f64::from(seconds)));
+        }
+    });
+    // The list can change at any time, and asking for it takes a moment.
+    let outputs = Arc::new(Mutex::new((
+        Vec::new(),
+        None::<ferrodeck_providers::cast::Speaker>,
+    )));
+    panel.on_refresh_devices({
+        let (weak, outputs) = (ui.as_weak(), outputs.clone());
+        move || {
+            let (weak, outputs, store) = (weak.clone(), outputs.clone(), store.clone());
+            thread::spawn(move || {
+                let mut known: Vec<_> = ferrodeck_audio::devices()
+                    .into_iter()
+                    .map(|d| (d.name, Output::Device(d.id)))
+                    .collect();
+                let saved = Output::Device(store.settings().device);
+                let show = |known: &[(String, Output)]| {
+                    let mut outputs = outputs.lock().unwrap();
+                    outputs.0 = known.iter().map(|(_, output)| output.clone()).collect();
+                    let current = outputs.1.clone().map_or(saved.clone(), Output::Speaker);
+                    let index = outputs.0.iter().position(|o| *o == current);
+                    let mut names: Vec<slint::SharedString> =
+                        known.iter().map(|(name, _)| name.into()).collect();
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        let panel = ui.global::<PlaybackOptions>();
+                        names.insert(0, tr(&ui, "System default").into());
+                        panel.set_devices(names.as_slice().into());
+                        panel.set_device(index.map_or(0, |i| i as i32 + 1));
+                    });
+                };
+                let row = |s: ferrodeck_providers::cast::Speaker| {
+                    (format!("{}  ·  {}", s.name, s.address), Output::Speaker(s))
+                };
+                // The current speaker stays in the list, even if it does not answer now.
+                let current = outputs.lock().unwrap().1.clone();
+                let locals = known.len();
+                known.extend(current.clone().map(row));
+                show(&known);
+                let mut found = ferrodeck_providers::cast::speakers(Duration::from_secs(3));
+                found.extend(current.filter(|c| !found.contains(c)));
+                known.truncate(locals);
+                known.extend(found.into_iter().map(row));
+                show(&known);
+            });
+        }
+    });
+    panel.on_set_device(move |index| {
+        let mut outputs = outputs.lock().unwrap();
+        let output = outputs.0.get((index - 1) as usize).cloned();
+        match output.unwrap_or_else(|| Output::Device(String::new())) {
+            // Only for now. After a restart nobody expects sound in another room.
+            Output::Speaker(speaker) => {
+                outputs.1 = Some(speaker.clone());
+                update(&|_| (), Command::Speaker(speaker));
+            }
+            Output::Device(id) => {
+                outputs.1 = None;
+                update(&|s| s.device.clone_from(&id), Command::Device(id.clone()));
+            }
+        }
+    });
+    ui.on_set_sleep_timer(move |index| {
+        let sleep = match index {
+            0 => playback::Sleep::Off,
+            i if (i as usize) <= SLEEP_MINUTES.len() => {
+                playback::Sleep::In(Duration::from_secs(60 * SLEEP_MINUTES[i as usize - 1]))
+            }
+            _ => playback::Sleep::TrackEnd,
+        };
+        let _ = tx.send(Command::Sleep(sleep));
+    });
+}
+
 pub fn create_ui() -> Result<PlayerWindow, slint::PlatformError> {
     let home = std::env::home_dir()
         .ok_or_else(|| slint::PlatformError::from("Home directory unavailable."))?;
@@ -436,8 +640,11 @@ pub fn create_ui_in(
         ui.set_message("Cache unavailable or already in use.".into());
         Default::default()
     });
-    let catalog = Arc::new(playback::Catalog::default());
     let store = Arc::new(state::Store::open(data.clone()));
+    let catalog = Arc::new(playback::Catalog {
+        offline: Arc::new(offline::Offline::open(&data, store.writable())),
+        ..Default::default()
+    });
     let saved = store.settings();
     ui.set_volume(saved.volume);
     ui.set_shuffled(saved.shuffled);
@@ -449,12 +656,28 @@ pub fn create_ui_in(
     ui.global::<Theme>().set_artwork(saved.artwork);
     let tx = playback::start(&ui, cache.clone(), catalog.clone(), store.clone());
     let _ = tx.send(Command::Mode(saved.shuffled, saved.repeat));
+    let _ = tx.send(Command::Volume(saved.volume));
+    bind_playback(&ui, tx.clone(), store.clone());
+    library::bind_menu(&ui, catalog.clone(), tx.clone());
+    retag::bind(&ui, catalog.clone(), tx.clone());
+    headphones::bind(&ui, tx.clone(), store.clone(), cache.clone());
     collections::bind(&ui, data.join("playlists.json"), cache, catalog, tx.clone());
     ui.window().on_winit_window_event({
         let tx = tx.clone();
         let weak = ui.as_weak();
         let mut covered = false;
+        let dropped = Rc::new(RefCell::new(Vec::new()));
         move |window, event| {
+            if let WindowEvent::DroppedFile(path) = event {
+                // Several files arrive one by one.
+                if dropped.borrow().is_empty() {
+                    let (tx, dropped) = (tx.clone(), dropped.clone());
+                    Timer::single_shot(Duration::from_millis(100), move || {
+                        let _ = tx.send(Command::Folder(dropped.take()));
+                    });
+                }
+                dropped.borrow_mut().push(path.clone());
+            }
             if let WindowEvent::Occluded(value) = event {
                 covered = *value;
             }
@@ -475,8 +698,12 @@ pub fn create_ui_in(
             EventResult::Propagate
         }
     });
+    tray::bind(&ui, tx.clone(), store.clone());
     bind_sources(&ui, tx.clone(), store.clone());
     library::bind(&ui, tx.clone());
+    shelf::bind(&ui, tx.clone(), store.clone());
+    mixes::bind(&ui, tx.clone(), store.clone());
+    scrobble::bind(&ui, tx.clone(), store.clone());
     remote::bind(&ui);
     bind_eq(&ui, tx.clone(), store.clone());
     ui.global::<TextDirection>()
@@ -510,7 +737,7 @@ pub fn create_ui_in(
                 .set_title(tr(&ui, "Open folder"))
                 .pick_folder()
             {
-                let _ = tx.send(Command::Folder(path));
+                let _ = tx.send(Command::Folder(vec![path]));
             }
         }
     });

@@ -3,11 +3,13 @@ package app.ferrodeck
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -37,7 +39,13 @@ private val LibraryView.label get() = when (this) {
     LibraryView.ARTISTS -> R.string.artists
     LibraryView.ALBUMS -> R.string.albums
     LibraryView.TRACKS -> R.string.tracks
+    LibraryView.GENRES, LibraryView.GENRE -> R.string.genres
+    LibraryView.FAVORITES -> R.string.favorites
+    LibraryView.PLAYLISTS, LibraryView.PLAYLIST -> R.string.playlists
 }
+
+private val searchable = listOf(LibraryView.ARTISTS, LibraryView.ALBUMS, LibraryView.TRACKS)
+private val tabs = searchable + listOf(LibraryView.GENRES, LibraryView.FAVORITES, LibraryView.PLAYLISTS)
 
 internal data class LibraryResults(
     val selection: MediaLibrary?,
@@ -103,8 +111,10 @@ internal class LibraryBrowser(
         val library = source(item) ?: return
         val next = when (current.view) {
             LibraryView.ARTISTS -> LibraryView.ALBUMS
-            LibraryView.ALBUMS -> LibraryView.TRACKS
-            LibraryView.TRACKS -> return
+            LibraryView.ALBUMS, LibraryView.GENRE -> LibraryView.TRACKS
+            LibraryView.GENRES -> LibraryView.GENRE
+            LibraryView.PLAYLISTS -> LibraryView.PLAYLIST
+            LibraryView.TRACKS, LibraryView.FAVORITES, LibraryView.PLAYLIST -> return
         }
         open(LibraryResults(library, view = next, parent = item,
             previous = current.copy(items = emptyList(), tracks = emptyList(), hasMore = false)))
@@ -165,6 +175,7 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
     val focus = LocalFocusManager.current
     val results = browser.results
     val star = playlistStar(player, results?.tracks.orEmpty())
+    val marks = trackMarks(player, results?.tracks.orEmpty())
     val selection = results?.selection
     var removing by remember { mutableStateOf<MediaLibrary?>(null) }
     removing?.let { library ->
@@ -208,21 +219,12 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
         if (browser.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         LazyColumn(state = scroll) {
             if (results != null && selection?.isMusic == true && results.parent == null) item {
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    for ((i, tab) in LibraryView.entries.withIndex()) {
-                        SegmentedButton(
-                            selected = results.view == tab,
-                            onClick = {
-                                focus.clearFocus()
-                                draft = ""
-                                browser.open(LibraryResults(selection, view = tab))
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(i, LibraryView.entries.size),
-                            icon = {}
-                        ) {
-                            Text(stringResource(tab.label))
-                        }
-                    }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (tab in tabs) FilterChip(results.view == tab, {
+                        focus.clearFocus()
+                        draft = ""
+                        browser.open(LibraryResults(selection, view = tab))
+                    }, { Text(stringResource(tab.label)) })
                 }
             }
             if (available.isNotEmpty() && results?.parent == null) item {
@@ -240,7 +242,7 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
                             ExposedDropdownMenuDefaults.TrailingIcon(expanded)
                         }
                         DropdownMenu(expanded, { expanded = false }) {
-                            for (view in LibraryView.entries) {
+                            for (view in searchable) {
                                 DropdownMenuItem(text = { Text(stringResource(view.label)) },
                                     leadingIcon = { RadioButton(view == target, onClick = null) },
                                     onClick = { target = view; expanded = false })
@@ -286,8 +288,19 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
                     ListItem(
                         headlineContent = { Text(item.title) },
                         supportingContent = if (details.isBlank()) null else ({ Text(details) }),
-                        leadingContent = { Thumbnail(player, library, item, results.view == LibraryView.ARTISTS) },
-                        trailingContent = { Text("›", style = MaterialTheme.typography.titleLarge) },
+                        leadingContent = if (results.view == LibraryView.GENRES) null else ({
+                            Thumbnail(player, library, item, results.view == LibraryView.ARTISTS)
+                        }),
+                        trailingContent = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                val label = stringResource(R.string.download) + " · " + item.title
+                                if (results.view != LibraryView.GENRES) IconButton(
+                                    { player.change { downloadGroup(library, results.view, item.id) } },
+                                    Modifier.description(label)
+                                ) { Text("↓", style = MaterialTheme.typography.titleLarge) }
+                                Text("›", style = MaterialTheme.typography.titleLarge)
+                            }
+                        },
                         modifier = Modifier.clickable(role = Role.Button) {
                             focus.clearFocus()
                             draft = ""
@@ -300,8 +313,8 @@ internal fun Libraries(player: PlayerService, dismiss: () -> Unit, connect: () -
                         .filter(String::isNotBlank).joinToString(" · ")
                     ListItem(
                         headlineContent = { Text(track.title.ifBlank { stringResource(R.string.unknown_track) }) },
-                        supportingContent = { Text(details) },
-                        trailingContent = { star(index) },
+                        supportingContent = { Text(marks.prefix(index) + details) },
+                        trailingContent = { Row { star(index); TrackMenu(player, track, marks, index) } },
                         modifier = Modifier.clickable(role = Role.Button) {
                             player.chooseTracks(results.tracks, index, fromCatalog = true)
                             dismiss()

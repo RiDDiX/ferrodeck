@@ -2,16 +2,21 @@
 
 #[cfg(target_os = "android")]
 mod android;
+mod downloads;
 mod library;
+mod listening;
+mod tags;
 
 use std::path::Path;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ferrodeck_audio::{Player, Prepared, response_db};
 use ferrodeck_cache::Cache;
 use ferrodeck_playlists::Track as MusicTrack;
-use ferrodeck_providers::{Session, Transfer};
+use ferrodeck_providers::{Gain, Session, Transfer};
 use library::MusicLibrary;
+use listening::Note;
 
 uniffi::setup_scaffolding!();
 
@@ -74,6 +79,35 @@ pub struct PlaybackStatus {
     pub interrupted: bool,
     pub peak_left: f32,
     pub peak_right: f32,
+    /// What a radio station plays now.
+    pub live_title: Option<String>,
+}
+
+/// Play every track, or every album, at the same loudness.
+#[derive(Clone, Copy, Default, PartialEq, uniffi::Enum)]
+pub enum Loudness {
+    #[default]
+    Off,
+    Track,
+    Album,
+}
+
+impl Loudness {
+    fn level(self, gain: &Gain) -> f32 {
+        let track = gain.track.map(|db| (db, gain.track_peak));
+        let album = gain.album.map(|db| (db, gain.album_peak));
+        match self {
+            Self::Off => None,
+            Self::Track => track.or(album),
+            Self::Album => album.or(track),
+        }
+        .map_or(1., |(db, peak)| ferrodeck_audio::loudness(db, peak))
+    }
+}
+
+fn clock_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_millis() as u64)
 }
 
 #[uniffi::export(callback_interface)]
@@ -87,7 +121,9 @@ struct Stream {
     session: Session,
     id: String,
     transfer: Transfer,
-    ranges: bool,
+    /// The most that a stream may use, or zero.
+    kbps: u32,
+    seekable: bool,
 }
 
 // Keep the exact playing session until the background save completes.
@@ -117,25 +153,20 @@ impl Drop for Stream {
 impl Stream {
     fn prepare(&mut self, seconds: f64) -> Result<Prepared, PlaybackError> {
         let transfer = Transfer::default();
-        let (input, _, _) = Prepared::cached(
-            &self.cache,
-            &self.session.cache_scope(),
-            &self.id,
-            seconds,
-            || {
-                let stream = self.session.stream(&self.id, transfer.clone())?;
-                self.ranges = stream.supports_ranges();
-                Ok((
-                    stream.byte_len(),
-                    stream.supports_ranges(),
-                    stream.mime().to_owned(),
-                    stream,
-                ))
-            },
-        )?;
+        if self.session.is_live() {
+            let stream = self.session.stream(&self.id, transfer.clone())?;
+            let input = Prepared::from_reader(stream, None, false, 0.)?;
+            self.transfer.cancel();
+            self.transfer = transfer;
+            return Ok(input);
+        }
+        let ready = self
+            .session
+            .prepare(&self.cache, &self.id, seconds, self.kbps, &transfer)?;
         self.transfer.cancel();
         self.transfer = transfer;
-        Ok(input)
+        self.seekable = ready.seekable;
+        Ok(ready.input)
     }
 }
 
@@ -143,12 +174,44 @@ impl Stream {
 struct Engine {
     stream: Option<Stream>,
     player: Player,
+    loudness: Loudness,
+    /// Of the current track.
+    gain: Gain,
+    title: Option<String>,
+    reporting: bool,
+    /// The server that the current track is from.
+    owner: Option<(Session, String)>,
+    /// Books keep a position instead of plays.
+    book: bool,
+    listening: Option<Sender<Note>>,
 }
 
 impl Engine {
     // A lost device or connection leaves the track unfinished.
     fn completed(&self) -> bool {
         self.player.completed() && !self.stream.as_ref().is_some_and(|s| s.transfer.failed())
+    }
+
+    fn end(&self) -> f64 {
+        match self.player.duration() {
+            Some(duration) if self.completed() => duration,
+            _ => self.player.position(),
+        }
+    }
+
+    /// Before another track opens, or none.
+    fn leave(&mut self) {
+        if let Some(listening) = self.listening.take() {
+            let _ = listening.send(Note::End(self.end()));
+        }
+        self.owner = None;
+        self.title = None;
+    }
+
+    fn look(&self) {
+        if let Some(listening) = &self.listening {
+            let _ = listening.send(Note::Look);
+        }
     }
 }
 
@@ -169,12 +232,47 @@ pub fn eq_curve(bands: Vec<f32>, rate: u32) -> Vec<f32> {
 /// Create once per audio session and retain across view changes.
 #[derive(Default, uniffi::Object)]
 pub struct Playback {
-    player: Mutex<Engine>,
+    player: Arc<Mutex<Engine>>,
 }
 
 impl Playback {
     fn lock(&self) -> Result<MutexGuard<'_, Engine>, PlaybackError> {
         self.player.lock().map_err(|_| PlaybackError::Unavailable)
+    }
+
+    fn listen(&self, state: &mut Engine) {
+        if state.reporting
+            && !state.book
+            && state.listening.is_none()
+            && let Some((session, id)) = state.owner.clone()
+        {
+            let weak = Arc::downgrade(&self.player);
+            state.listening = Some(listening::listen(weak, session, id));
+        }
+        state.look();
+    }
+}
+
+impl Playback {
+    fn start_file(
+        &self,
+        state: &mut Engine,
+        path: &Path,
+        seconds: f64,
+    ) -> Result<(), PlaybackError> {
+        state.stream = None;
+        let level = state.loudness.level(&state.gain);
+        state.player.open(path, seconds, level)?;
+        self.listen(state);
+        Ok(())
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.player.lock() {
+            state.leave();
+        }
     }
 }
 
@@ -197,9 +295,9 @@ impl Playback {
             return Err(PlaybackError::invalid("path"));
         }
         let mut state = self.lock()?;
-        state.stream = None;
-        state.player.open(path, 0.)?;
-        Ok(())
+        state.leave();
+        state.gain = tags::gain(path);
+        self.start_file(&mut state, path, 0.)
     }
 
     pub fn open_stream(
@@ -207,57 +305,98 @@ impl Playback {
         library: Arc<MusicLibrary>,
         track: MusicTrack,
         seconds: f64,
+        kbps: u32,
     ) -> Result<(), PlaybackError> {
         if !seconds.is_finite() || seconds < 0. {
             return Err(PlaybackError::invalid("seconds"));
         }
-        let (session, info) = library.find(&track)?;
+        let found = library.find(&track);
+        let book = track.provider.starts_with("Audiobookshelf");
+        let owner = (found.as_ref().ok())
+            .filter(|(session, _)| !session.is_live())
+            .map(|(session, info)| (session.clone(), info.id.clone()));
+        if let Some(file) = library.downloads.file(&track) {
+            let mut state = self.lock()?;
+            state.leave();
+            let served = found.map(|(_, info)| info.gain).unwrap_or_default();
+            state.gain = Some(served)
+                .filter(|gain| *gain != Gain::default())
+                .unwrap_or_else(|| tags::gain(&file));
+            state.owner = owner;
+            state.book = book;
+            return self.start_file(&mut state, &file, seconds);
+        }
+        let (session, mut info) = found?;
+        // Saved tracks and the lists of Plex come without their loudness.
+        if self.lock()?.loudness != Loudness::Off
+            && info.gain == Gain::default()
+            && let Ok(Some(details)) = session.details(&info.id)
+        {
+            info = details;
+        }
         let mut stream = Stream {
             cache: library.cache.clone(),
             session,
             id: info.id,
             transfer: Transfer::default(),
-            ranges: true,
+            kbps,
+            seekable: true,
         };
         let input = stream.prepare(seconds)?;
         let mut state = self.lock()?;
+        state.leave();
+        state.gain = info.gain;
+        state.owner = owner;
+        state.book = book;
         state.stream = Some(stream);
-        state.player.start(input, false)?;
+        let level = state.loudness.level(&state.gain);
+        state.player.start(input.with_gain(level), false)?;
+        self.listen(&mut state);
         Ok(())
     }
 
     pub fn play(&self) -> Result<(), PlaybackError> {
         let mut state = self.lock()?;
         let completed = state.completed();
-        let Engine { stream, player } = &mut *state;
+        let level = state.loudness.level(&state.gain);
+        let Engine { stream, player, .. } = &mut *state;
         if let Some(stream) = stream
             && (player.finished() || player.output_rate().is_none())
         {
-            let seconds = if completed || !stream.ranges {
+            let seconds = if completed || !stream.seekable {
                 0.
             } else {
                 player.position()
             };
-            player.start(stream.prepare(seconds)?, false)?;
+            player.start(stream.prepare(seconds)?.with_gain(level), false)?;
         } else if !player.playing() {
             player.toggle()?;
         }
+        self.listen(&mut state);
         Ok(())
     }
 
     pub fn pause(&self) -> Result<(), PlaybackError> {
         let mut state = self.lock()?;
-        let player = &mut state.player;
-        if player.playing() {
+        let Engine { stream, player, .. } = &mut *state;
+        if let Some(stream) = stream
+            && stream.session.is_live()
+        {
+            // A pause would only collect what is on the air now.
+            stream.transfer.cancel();
+            player.release();
+        } else if player.playing() {
             player.toggle()?;
         }
+        state.look();
         Ok(())
     }
 
     pub fn book_progress(&self) -> Result<Option<Arc<BookProgress>>, PlaybackError> {
         let state = self.lock()?;
         let player = &state.player;
-        let (Some(stream), Some(duration)) = (&state.stream, player.duration().filter(|d| *d > 0.))
+        let (Some((session, id)), Some(duration)) =
+            (&state.owner, player.duration().filter(|d| *d > 0.))
         else {
             return Ok(None);
         };
@@ -267,8 +406,8 @@ impl Playback {
             player.position().clamp(0., duration)
         };
         Ok(Some(Arc::new(BookProgress {
-            session: stream.session.clone(),
-            id: stream.id.clone(),
+            session: session.clone(),
+            id: id.clone(),
             seconds,
             duration,
         })))
@@ -276,6 +415,7 @@ impl Playback {
 
     pub fn stop(&self) -> Result<(), PlaybackError> {
         let mut state = self.lock()?;
+        state.leave();
         state.stream = None;
         state.player.stop();
         Ok(())
@@ -286,9 +426,10 @@ impl Playback {
             return Err(PlaybackError::invalid("seconds"));
         }
         let mut state = self.lock()?;
-        let Engine { stream, player } = &mut *state;
+        let level = state.loudness.level(&state.gain);
+        let Engine { stream, player, .. } = &mut *state;
         if let Some(stream) = stream {
-            let input = stream.prepare(seconds)?;
+            let input = stream.prepare(seconds)?.with_gain(level);
             player.start(input, !player.playing())?;
         } else {
             player.seek(seconds)?;
@@ -302,6 +443,26 @@ impl Playback {
             return Err(PlaybackError::invalid("volume"));
         }
         self.lock()?.player.set_volume(volume);
+        Ok(())
+    }
+
+    pub fn set_loudness(&self, mode: Loudness) -> Result<(), PlaybackError> {
+        let mut state = self.lock()?;
+        state.loudness = mode;
+        let level = mode.level(&state.gain);
+        state.player.set_gain(level);
+        Ok(())
+    }
+
+    /// Tell the server that owns a track about its plays.
+    pub fn set_reporting(&self, on: bool) -> Result<(), PlaybackError> {
+        let mut state = self.lock()?;
+        state.reporting = on;
+        if on {
+            self.listen(&mut state);
+        } else if let Some(listening) = state.listening.take() {
+            let _ = listening.send(Note::End(state.end()));
+        }
         Ok(())
     }
 
@@ -325,7 +486,9 @@ impl Playback {
 
     /// Levels are linear peaks since the last read.
     pub fn status(&self) -> Result<PlaybackStatus, PlaybackError> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
+        let title = state.stream.as_ref().and_then(|s| s.transfer.title());
+        state.title = title.or(state.title.take());
         let player = &state.player;
         let [peak_left, peak_right] = player.peaks();
         let playing = player.playing();
@@ -341,6 +504,7 @@ impl Playback {
             interrupted: finished && state.stream.as_ref().is_some_and(|s| s.transfer.failed()),
             peak_left,
             peak_right,
+            live_title: state.title.clone().filter(|title| !title.is_empty()),
         })
     }
 }

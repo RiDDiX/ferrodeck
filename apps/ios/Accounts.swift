@@ -434,6 +434,29 @@ private extension LibraryView {
         case .artists: Display.text("Artists")
         case .albums: Display.text("Albums")
         case .tracks: Display.text("Tracks")
+        case .genres, .genre: Display.text("Genres")
+        case .favorites: Display.text("Favorites")
+        case .playlists, .playlist: Display.text("Playlists")
+        }
+    }
+
+    /// What an entry of this list opens.
+    var inside: LibraryView {
+        switch self {
+        case .artists: .albums
+        case .genres: .genre
+        case .playlists: .playlist
+        default: .tracks
+        }
+    }
+
+    /// The list with the entry that holds these tracks or albums.
+    var outside: LibraryView? {
+        switch self {
+        case .albums: .artists
+        case .tracks: .albums
+        case .playlist: .playlists
+        default: nil
         }
     }
 }
@@ -487,6 +510,7 @@ private struct LibraryBrowser: View {
     @State private var results = LibraryResults<MusicTrack, LibraryItem>()
     @State private var saving: PlaylistSelection?
     @State private var saved = [Bool]()
+    @State private var marks = TrackMarks()
 
     var body: some View {
         if parent == nil {
@@ -500,8 +524,8 @@ private struct LibraryBrowser: View {
         } else { content }
     }
 
-    private var choices: some View {
-        ForEach([LibraryView.artists, .albums, .tracks], id: \.self) { option in
+    private func choices(_ views: [LibraryView]) -> some View {
+        ForEach(views, id: \.self) { option in
             Text(option.title).tag(option)
         }
     }
@@ -509,14 +533,14 @@ private struct LibraryBrowser: View {
     private var content: some View {
         List {
             if parent == nil, selection?.isMusic ?? libraries.contains(where: \.isMusic) {
-                Picker("Search for", selection: $target) { choices }.pickerStyle(.menu)
+                Picker("Search for", selection: $target) { choices([.artists, .albums, .tracks]) }.pickerStyle(.menu)
             }
             if let selection, selection.isMusic, parent == nil, results.query.isEmpty {
                 Picker("Library", selection: Binding(get: { view }, set: { tab in
                     view = tab
                     draft = ""
                     results.search("")
-                })) { choices }.pickerStyle(.segmented)
+                })) { choices([.artists, .albums, .tracks, .genres, .favorites, .playlists]) }.pickerStyle(.menu)
             }
             if !results.query.isEmpty {
                 Section(view.title + " · " + Display.text("Results for “%@”", results.query)) {
@@ -531,7 +555,7 @@ private struct LibraryBrowser: View {
                 let source = selection ?? libraries[Int(item.libraryIndex)]
                 NavigationLink {
                     LibraryBrowser(library: library, selection: source, libraries: libraries, player: player,
-                                   close: close, parent: item, view: view == .artists ? .albums : .tracks)
+                                   close: close, parent: item, view: view.inside)
                 } label: {
                     LibraryRow(library: library, selection: source, item: item, artist: view == .artists,
                                showSource: selection == nil)
@@ -555,6 +579,7 @@ private struct LibraryBrowser: View {
                     .buttonStyle(.plain)
                     .disabled(player.busy)
                     PlaylistStar(track: track, index: index, selection: $saving, saved: saved)
+                    TrackMenu(player: player, track: track, marks: marks, index: index)
                 }
             }
             if results.request != nil {
@@ -573,6 +598,15 @@ private struct LibraryBrowser: View {
         }
         .navigationTitle(parent?.title ?? selection?.name ?? Display.text("All libraries"))
         .playlistPicker(player, tracks: results.tracks, selection: $saving, saved: $saved)
+        .trackMarks(player, tracks: results.tracks, marks: $marks)
+        .safeAreaInset(edge: .bottom) { ChangeNotice(player: player) }
+        .toolbar {
+            if let selection, let id = parent?.id, let list = view.outside {
+                Button("Download", systemImage: "arrow.down.circle") {
+                    player.change { try $0.downloadGroup(selection: selection, view: list, id: id) }
+                }
+            }
+        }
         .onAppear {
             // Opening a child replaces the server cursor for the previous list.
             if results.hasMore { results.search(results.query) }

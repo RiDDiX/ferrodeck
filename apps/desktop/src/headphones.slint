@@ -1,0 +1,64 @@
+import { I18n } from "i18n.slint";
+import { Theme, Small, Button, Switch } from "controls.slint";
+import { SourceRow } from "sources.slint";
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export struct HeadphoneRow {
+    name: string,
+    source: string,
+}
+
+export global HeadphonePanel {
+    in-out property <bool> open;
+    // The headphone or file in use, or empty.
+    in property <string> name;
+    in-out property <bool> crossfeed;
+    in property <[HeadphoneRow]> rows;
+    in property <string> status;
+    callback find(string);
+    callback choose(int);
+    callback load-file();
+    callback remove();
+    callback set-crossfeed(bool);
+}
+
+export component HeadphoneBar inherits HorizontalLayout {
+    in property <bool> compact;
+    height: 40px; spacing: 8px;
+    Button {
+        y: 4px; compact: root.compact; outline: true; selected: HeadphonePanel.name != "";
+        max-width: root.compact ? 190px : 420px;
+        label: HeadphonePanel.open ? I18n.tr("Back to the equalizer") : HeadphonePanel.name != "" ? HeadphonePanel.name : I18n.tr("Correct headphones");
+        clicked => { HeadphonePanel.open = !HeadphonePanel.open; }
+    }
+    Rectangle { horizontal-stretch: 1; }
+    Switch {
+        y: 4px; max-width: self.min-width; label: I18n.tr("Crossfeed"); checked <=> HeadphonePanel.crossfeed;
+        toggled(on) => { HeadphonePanel.set-crossfeed(on); }
+    }
+}
+
+export component HeadphoneSearch inherits VerticalLayout {
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 8px; height: 34px;
+        search := LineEdit {
+            placeholder-text: I18n.tr("Name of your headphones"); accessible-label: self.placeholder-text;
+            init => { self.focus(); }
+            edited(text) => { HeadphonePanel.find(text); }
+        }
+        Button { label: I18n.tr("Load file"); outline: true; clicked => { HeadphonePanel.load-file(); } }
+        if HeadphonePanel.name != "" : Button { label: I18n.tr("Remove"); outline: true; clicked => { HeadphonePanel.remove(); } }
+    }
+    Text {
+        text: HeadphonePanel.status != "" ? I18n.tr(HeadphonePanel.status) : I18n.tr("The measurements come from the AutoEq project on GitHub. A file needs the format of Equalizer APO.");
+        wrap: word-wrap; font-size: 13px; color: Theme.dim;
+    }
+    ListView {
+        for row[i] in HeadphonePanel.rows : SourceRow {
+            x: 0px; width: parent.width - 12px;
+            name: row.name; status: row.source; current: row.name + " (" + row.source + ")" == HeadphonePanel.name;
+            chosen => { HeadphonePanel.choose(i); }
+        }
+    }
+}
